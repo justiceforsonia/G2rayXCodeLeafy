@@ -306,6 +306,9 @@ disables MPTCP by default on listeners. The image keeps the checksum-verified
 official binary of the same version for controlled rollback. Updating a
 checkout does not update a running core; validate a rebuilt image separately.
 Android native pins, transport defaults, and existing configs are unchanged.
+Route readiness requires HTTP 200 from an XHTTP preflight. If you use the
+optional Worker, update its probe before rebuilding against Xray 26.10.31;
+the newer core does not treat bare OPTIONS as a preflight.
 
 ## License
 

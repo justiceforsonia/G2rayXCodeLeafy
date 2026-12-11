@@ -14,8 +14,9 @@ import uuid
 
 def request(port, path, method="OPTIONS", body=None, timeout=5):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    headers = {"Access-Control-Request-Method": "POST"} if method == "OPTIONS" else {}
     try:
-        connection.request(method, path + "?x_padding=X", body=body)
+        connection.request(method, path + "?x_padding=X", body=body, headers=headers)
         response = connection.getresponse()
         response.read()
         return response.status
@@ -56,16 +57,18 @@ def validate(core):
                                        stdout=log, stderr=subprocess.STDOUT)
             try:
                 deadline = time.monotonic() + 5
+                status = None
                 while True:
                     if process.poll() is not None:
                         raise RuntimeError("Fixture core exited before opening its loopback listener")
                     try:
-                        if request(port, "/queue-validation/") == 200:
+                        status = request(port, "/queue-validation/")
+                        if status == 200:
                             break
                     except OSError:
                         pass
                     if time.monotonic() >= deadline:
-                        raise RuntimeError("Fixture loopback listener did not become ready")
+                        raise RuntimeError(f"Fixture XHTTP preflight did not succeed (last HTTP status: {status})")
                     time.sleep(0.05)
 
                 session = str(uuid.uuid4())

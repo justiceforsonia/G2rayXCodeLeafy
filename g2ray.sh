@@ -1624,18 +1624,16 @@ xhttp_probe_metrics() {
             timeout_sec="$EXTERNAL_PROBE_TIMEOUT_SEC"
             ;;
     esac
-    if [[ "$target" == "local" || -z "$address" ]]; then
-        raw=$(curl -sS --connect-timeout "$CONNECT_TIMEOUT_SEC" -m "$timeout_sec" -X OPTIONS -o /dev/null -w "%{http_code} %{time_total}" "$url" 2>/dev/null) || {
-            curl_rc=$?
-            raw="0 0"
-        }
-    else
-        raw=$(curl -sS --connect-timeout "$CONNECT_TIMEOUT_SEC" -m "$timeout_sec" --resolve "${PORT_DOMAIN}:${CODESPACES_EDGE_PORT}:${address}" \
-            -X OPTIONS -o /dev/null -w "%{http_code} %{time_total}" "$url" 2>/dev/null) || {
-            curl_rc=$?
-            raw="0 0"
-        }
+    # Newer Xray treats bare OPTIONS as uplink traffic, not a preflight.
+    local -a curl_args=(-sS --connect-timeout "$CONNECT_TIMEOUT_SEC" -m "$timeout_sec"
+        -X OPTIONS -H 'Access-Control-Request-Method: POST' -o /dev/null -w "%{http_code} %{time_total}")
+    if [[ "$target" != "local" && -n "$address" ]]; then
+        curl_args+=(--resolve "${PORT_DOMAIN}:${CODESPACES_EDGE_PORT}:${address}")
     fi
+    raw=$(curl "${curl_args[@]}" "$url" 2>/dev/null) || {
+        curl_rc=$?
+        raw="0 0"
+    }
     code=${raw%% *}
     elapsed=${raw#* }
     [[ "$code" =~ ^[0-9]{3}$ ]] || code=0
@@ -1663,8 +1661,7 @@ xhttp_probe_status() {
 
 xhttp_status_usable() {
     local code="${1:-0}"
-    # The pinned Xray XHTTP handler answers OPTIONS with 200 before parsing a
-    # tunnel request. A 400 therefore proves an error path, not readiness.
+    # A successful XHTTP preflight returns 200. Treat 400 as an error, not readiness.
     [[ "$code" == "200" ]]
 }
 

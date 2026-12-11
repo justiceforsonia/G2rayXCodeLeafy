@@ -1762,6 +1762,35 @@ test_xhttp_probe_metrics_reports_curl_failure_reason() {
     pass "xhttp probe metrics reports curl failure reason"
 }
 
+test_xhttp_probe_sends_preflight_for_every_route() {
+    (
+        reset_runtime_paths
+        PORT_DOMAIN="behavior-space-443.app.github.dev"
+        XRAY_PORT=443
+        write_test_vless_config
+        curl() {
+            local preflight=false method=false
+            while (( $# )); do
+                case "$1" in
+                    -H|--header) [[ "${2:-}" != 'Access-Control-Request-Method: POST' ]] || preflight=true ;;
+                    -X) [[ "${2:-}" != OPTIONS ]] || method=true ;;
+                esac
+                shift
+            done
+            if [[ "$preflight" == true && "$method" == true ]]; then
+                printf '200 0.010\n'
+            else
+                printf '400 0.010\n'
+            fi
+        }
+        [[ "$(xhttp_probe_status local)" == 200 ]] || fail "local probe omitted the XHTTP preflight header"
+        [[ "$(xhttp_probe_status external)" == 200 ]] || fail "domain probe omitted the XHTTP preflight header"
+        [[ "$(xhttp_probe_status external 20.0.0.9)" == 200 ]] \
+            || fail "pinned-IP probe omitted the XHTTP preflight header"
+    )
+    pass "XHTTP probes identify preflight on local, domain and pinned-IP routes"
+}
+
 test_xhttp_options_requires_handler_success() {
     xhttp_status_usable 200 || fail "HTTP 200 from the XHTTP OPTIONS handler was not accepted"
     if xhttp_status_usable 400; then
@@ -5841,6 +5870,7 @@ test_route_failure_reason_classifier
 test_edge_origin_errors_enter_candidate_cooldown
 test_xhttp_external_probe_uses_strict_tls_by_default
 test_xhttp_probe_metrics_reports_curl_failure_reason
+test_xhttp_probe_sends_preflight_for_every_route
 test_xhttp_options_requires_handler_success
 test_legacy_http_400_cache_rows_are_never_exported
 test_future_state_timestamps_are_treated_as_stale

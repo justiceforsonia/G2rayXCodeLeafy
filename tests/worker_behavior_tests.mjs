@@ -2568,6 +2568,7 @@ async function testSecondRouteProbeAfterDeadlineIsNotCounted() {
   globalThis.fetch = async (url, init) => {
     if (String(url).includes("api.github.com")) return new Response(JSON.stringify({ state: "Available" }));
     assert.equal(init.method, "OPTIONS");
+    assert.equal(new Headers(init.headers).get("access-control-request-method"), "POST");
     now += ++calls === 1 ? 250 : 251;
     return new Response("", { status: 200 });
   };

@@ -1770,7 +1770,11 @@ async function probeXhttpRoute(name, port, attempts = 1, startedAt = Date.now(),
   if (remaining <= 0) return { ...timedOut, waited_ms: probeStartedAt - startedAt };
   try {
     const timeoutMs = Math.min(remaining, configuredMs(env, "ROUTE_FETCH_TIMEOUT_MS", ROUTE_FETCH_TIMEOUT_MS, 100, 30000));
-    const res = await fetchWithTimeout(url, { method: "OPTIONS", redirect: "manual" }, timeoutMs);
+    const res = await fetchWithTimeout(url, {
+      method: "OPTIONS",
+      headers: { "Access-Control-Request-Method": "POST" },
+      redirect: "manual"
+    }, timeoutMs);
     if (isRouteStatusUsable(res.status) && Date.now() >= deadline) {
       return { ...timedOut, http_status: res.status, waited_ms: Date.now() - startedAt };
     }
@@ -1880,7 +1884,7 @@ function codespacesForwardingDomain(env = {}) {
 }
 
 function isRouteStatusUsable(status) {
-  // The pinned Xray XHTTP handler returns 200 for OPTIONS before parsing a
+  // The pinned Xray XHTTP handler returns 200 for a preflight before parsing a
   // tunnel request. HTTP 400 is an error/generic edge response, not readiness.
   return status === 200;
 }
