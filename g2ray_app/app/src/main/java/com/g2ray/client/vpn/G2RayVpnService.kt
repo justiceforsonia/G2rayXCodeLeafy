@@ -1402,7 +1402,8 @@ class G2RayVpnService : VpnService() {
                             tun,
                             lifecycleToken,
                             route.error ?: "Tunnel route check failed",
-                            route.failureScope
+                            route.failureScope,
+                            startupRecovery = true
                         )
                     }
 
@@ -2564,7 +2565,7 @@ class G2RayVpnService : VpnService() {
         }
         if (outcome is CodespaceWakeOutcome.Ready && isTunnelCurrent(lifecycleToken, tun)) {
             activeAccountId?.let { id ->
-                runCatching { com.g2ray.client.data.QuotaEstimateStore(secureStore).clearConfirmedBlock(id) }
+                runCatching { (application as G2RayApplication).quotaEstimates.clearConfirmedBlock(id) }
             }
             val keyId = when (outcome.backend) {
                 WakeControlBackend.WORKER -> wake.workerApiKeyId
@@ -2799,13 +2800,14 @@ class G2RayVpnService : VpnService() {
         tun: ParcelFileDescriptor,
         lifecycleToken: Long,
         initialError: String,
-        initialFailureScope: RouteFailureScope = RouteFailureScope.Unknown
+        initialFailureScope: RouteFailureScope = RouteFailureScope.Unknown,
+        startupRecovery: Boolean = false
     ): RunningRouteResult {
         val deadlineMs = SystemClock.elapsedRealtime() + WORKER_ROUTE_RECOVERY_TIMEOUT_MS
         val retryCooldown = WakeRetryCooldown(SystemClock::elapsedRealtime)
         return withTimeoutOrNull(WORKER_ROUTE_RECOVERY_TIMEOUT_MS) {
             recoverRouteWithinDeadline(
-                profile, tun, lifecycleToken, initialError, initialFailureScope, retryCooldown, deadlineMs
+                profile, tun, lifecycleToken, initialError, initialFailureScope, retryCooldown, deadlineMs, startupRecovery
             )
         } ?: RunningRouteResult(
             false, "Tunnel recovery deadline reached; automatic retry remains enabled",
@@ -2820,9 +2822,11 @@ class G2RayVpnService : VpnService() {
         initialError: String,
         initialFailureScope: RouteFailureScope,
         retryCooldown: WakeRetryCooldown,
-        deadlineMs: Long
+        deadlineMs: Long,
+        startupRecovery: Boolean
     ): RunningRouteResult {
         var recoveryError = initialError
+        var checkStartupOrigin = startupRecovery
         while (isTunnelCurrent(lifecycleToken, tun)) {
             if (!awaitUnderlyingNetwork(lifecycleToken, tun)) {
                 break
@@ -2835,8 +2839,10 @@ class G2RayVpnService : VpnService() {
                 initialError = recoveryError,
                 initialFailureScope = initialFailureScope,
                 retryCooldown = retryCooldown,
-                deadlineMs = deadlineMs
+                deadlineMs = deadlineMs,
+                checkStartupOrigin = checkStartupOrigin
             )
+            checkStartupOrigin = false
             val route = if (recovered.success) routeOnCurrentNetwork(
                 recovered, recovered.verifiedNetworkGeneration ?: recoveryNetworkGeneration
             ) else recovered
@@ -2862,21 +2868,35 @@ class G2RayVpnService : VpnService() {
         initialError: String,
         initialFailureScope: RouteFailureScope,
         retryCooldown: WakeRetryCooldown,
-        deadlineMs: Long
+        deadlineMs: Long,
+        checkStartupOrigin: Boolean = false
     ): RunningRouteResult {
         var lastError = initialError
-        val nowMs = SystemClock.elapsedRealtime()
+        val nearIdle = codespaceIdleWakeTimer.isNear(SystemClock.elapsedRealtime())
         val earlyWake = if (initialFailureScope == RouteFailureScope.XrayRoute &&
-            codespaceIdleWakeTimer.isNear(nowMs) && !waitingForUnderlyingNetwork &&
+            (nearIdle || checkStartupOrigin) && !waitingForUnderlyingNetwork &&
             isTunnelCurrent(lifecycleToken, tun)
         ) {
             val wake = activeWakeRecoveryConfig()
             val target = wake?.let { idleWakeTarget(profile, lifecycleToken, it) }
-            val wakeBudgetMs = minOf(IDLE_PRIORITY_WAKE_TIMEOUT_MS, deadlineMs - nowMs)
-            if (wake != null && target != null && wakeBudgetMs > 0 &&
-                codespaceIdleWakeTimer.claimIfNear(target, nowMs)
-            ) {
-                markTunnelUnverified("The route failed near the estimated Codespace idle timeout. Checking GitHub first...")
+            val shouldWake = if (wake == null || target == null) false else if (nearIdle) {
+                codespaceIdleWakeTimer.claimIfNear(target, SystemClock.elapsedRealtime())
+            } else {
+                // No GitHub dependency on a healthy startup. An exact, stopped
+                // origin gets priority over repeating a failed local tunnel.
+                val generation = underlyingNetworkGeneration.get()
+                val status = wake.request.githubToken?.let { githubCoordinator.readIdleStatus(target.codespaceName, it) }
+                currentCoroutineContext().ensureActive()
+                isTunnelCurrent(lifecycleToken, tun) && routeNetworkIsCurrent(generation) &&
+                    activeWakeRecoveryConfig() == wake && status != null && status.name == target.codespaceName &&
+                    status.pending_operation != true && status.state?.trim()?.lowercase() in setOf("shutdown", "stopped")
+            }
+            val wakeBudgetMs = minOf(IDLE_PRIORITY_WAKE_TIMEOUT_MS, deadlineMs - SystemClock.elapsedRealtime())
+            if (wake != null && shouldWake && wakeBudgetMs > 0) {
+                markTunnelUnverified(
+                    if (nearIdle) "The route failed near the estimated Codespace idle timeout. Checking GitHub first..."
+                    else "GitHub reports that this Codespace is stopped. Waking it now..."
+                )
                 requestRecoveryWake(wake, profile, tun, lifecycleToken, wakeBudgetMs, retryCooldown, prioritizeIdleWake = true)
             } else null
         } else null
@@ -2953,7 +2973,7 @@ class G2RayVpnService : VpnService() {
             is CodespaceWakeOutcome.Failed -> {
                 if (outcome.httpCode == 402 || outcome.workerResponse?.quota_blocked == true) {
                     activeAccountId?.let { id ->
-                        runCatching { com.g2ray.client.data.QuotaEstimateStore(secureStore).recordConfirmedBlock(id) }
+                        runCatching { (application as G2RayApplication).quotaEstimates.recordConfirmedBlock(id) }
                     }
                 }
                 if (outcome.retryAllowed) retryCooldown.record(outcome.retryAfterMs)

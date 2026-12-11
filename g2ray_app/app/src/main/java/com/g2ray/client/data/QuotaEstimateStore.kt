@@ -1,7 +1,12 @@
 package com.g2ray.client.data
 
+import com.g2ray.client.model.G2RayAccount
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import org.json.JSONObject
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
@@ -29,7 +34,27 @@ internal fun quotaCycle(nowMs: Long): String = SimpleDateFormat("yyyy-MM", Local
     timeZone = TimeZone.getTimeZone("UTC")
 }.format(Date(nowMs))
 
+internal fun quotaMonthRefreshDelayMs(nowMs: Long): Long {
+    val next = Calendar.getInstance(TimeZone.getTimeZone("UTC"), Locale.US).apply {
+        timeInMillis = nowMs
+        set(Calendar.DAY_OF_MONTH, 1)
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+        add(Calendar.MONTH, 1)
+    }
+    return (next.timeInMillis - nowMs).coerceAtLeast(1L)
+}
+
+internal data class QuotaSnapshot(val estimate: QuotaEstimate?, val blockedCycle: String?) {
+    fun isBlockedAt(nowMs: Long): Boolean = blockedCycle == quotaCycle(nowMs)
+}
+
 internal class QuotaEstimateStore(private val store: SecureKeyValueStore) {
+    private val _changes = MutableStateFlow(0L)
+    val changes = _changes.asStateFlow()
+
     fun read(accountId: String): QuotaEstimate? = store.getString(key(accountId), null)?.let { text ->
         runCatching { fromJson(JSONObject(text)) }.getOrNull()
     }
@@ -43,16 +68,27 @@ internal class QuotaEstimateStore(private val store: SecureKeyValueStore) {
             put("cycle", estimate.cycle)
             put("assumed_running", estimate.assumedRunning)
         }.toString())
+        _changes.update { it + 1 }
     }
 
     fun recordConfirmedBlock(accountId: String, nowMs: Long = System.currentTimeMillis()) {
         store.putString("${key(accountId)}_blocked", quotaCycle(nowMs))
+        _changes.update { it + 1 }
     }
     fun clearConfirmedBlock(accountId: String) {
         store.putString("${key(accountId)}_blocked", "")
+        _changes.update { it + 1 }
     }
     fun isConfirmedBlocked(accountId: String, nowMs: Long = System.currentTimeMillis()): Boolean =
         store.getString("${key(accountId)}_blocked", null) == quotaCycle(nowMs)
+
+    fun snapshot(accountId: String) = QuotaSnapshot(read(accountId), store.getString("${key(accountId)}_blocked", null))
+
+    fun orderAccounts(accounts: List<G2RayAccount>, nowMs: Long): List<G2RayAccount> {
+        val cycle = quotaCycle(nowMs)
+        val blocked = accounts.filter { store.getString("${key(it.id)}_blocked", null) == cycle }.mapTo(hashSetOf()) { it.id }
+        return accounts.sortedWith(compareBy<G2RayAccount> { it.id in blocked }.thenBy { it.priority })
+    }
 
     private fun key(id: String): String { require(id.isNotBlank() && id.length <= 200); return "quota_estimate_$id" }
 

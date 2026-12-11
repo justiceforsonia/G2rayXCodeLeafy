@@ -176,6 +176,23 @@ class ProfileHealthTest {
     }
 
     @Test
+    fun recentTransferFailureRanksBelowAnUntestedTransferOnTheSameNetwork() {
+        val now = 30_000_000L
+        val failed = profile(now, 3, 3).copy(id = "failed", lastDelayMs = 80,
+            lastThroughputTestedAt = now, lastThroughputError = "timeout", lastThroughputNetworkKey = networkKey)
+        val untested = profile(now, 3, 3).copy(id = "untested", lastDelayMs = 150)
+        assertEquals(listOf("untested", "failed"),
+            ProfileHealth.sortForBrowsing(listOf(failed, untested), now, networkKey).map { it.id })
+        assertEquals("Route sample: transfer failed", ProfileHealth.transferLabel(failed, networkKey, now))
+        for (sample in listOf(failed.copy(lastThroughputNetworkKey = "other-network"),
+            failed.copy(lastThroughputTestedAt = now - ProfileHealth.THROUGHPUT_FRESHNESS_MS - 1))) {
+            assertEquals(listOf("failed", "untested"),
+                ProfileHealth.sortForBrowsing(listOf(untested, sample), now, networkKey).map { it.id })
+            assertEquals("Route sample: stale; run Optimize", ProfileHealth.transferLabel(sample, networkKey, now))
+        }
+    }
+
+    @Test
     fun anotherNetworksFreshSuccessIsRetainedButNeverRankedOrDisplayedAsCurrent() {
         val now = 1_000_000L
         val stored = profile(now, 3, 3)

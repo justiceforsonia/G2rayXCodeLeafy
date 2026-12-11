@@ -187,7 +187,19 @@ class G2RayViewModel internal constructor(
     val routingPolicy = _routingPolicy.asStateFlow()
     private val _diagnosticsEnabled = MutableStateFlow(initialSettings.diagnosticsEnabled)
     val diagnosticsEnabled = _diagnosticsEnabled.asStateFlow()
-    internal val quotaEstimates = com.g2ray.client.data.QuotaEstimateStore((application as G2RayApplication).secureStore)
+    internal val quotaEstimates = (application as G2RayApplication).quotaEstimates
+    val quotaOrderedAccounts = combine(accounts, quotaEstimates.changes, flow {
+        while (true) {
+            emit(Unit)
+            delay(com.g2ray.client.data.quotaMonthRefreshDelayMs(System.currentTimeMillis()))
+        }
+    }) { candidates, _, _ ->
+        try {
+            quotaEstimates.orderAccounts(candidates, System.currentTimeMillis())
+        } catch (_: IllegalStateException) {
+            candidates.sortedBy { it.priority }
+        }
+    }.flowOn(Dispatchers.IO).stateIn(viewModelScope, SharingStarted.WhileSubscribed(), accounts.value)
     private var accountSwitchJob: Job? = null
     internal fun saveQuotaFromBundle(accountId: String, input: String) =
         viewModelScope.launch(Dispatchers.IO) {

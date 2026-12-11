@@ -79,7 +79,7 @@ fun HomeScreen(
     val activeProfile by viewModel.activeProfile.collectAsStateWithLifecycle()
     val activeApiKey by viewModel.activeApiKey.collectAsStateWithLifecycle()
     val activeGitHubToken by viewModel.activeGitHubToken.collectAsStateWithLifecycle()
-    val accounts by viewModel.accounts.collectAsStateWithLifecycle()
+    val accounts by viewModel.quotaOrderedAccounts.collectAsStateWithLifecycle()
     val codespaceProfiles by viewModel.activeCodespaceProfiles.collectAsStateWithLifecycle()
     val delayStates by viewModel.profileDelayStates.collectAsStateWithLifecycle()
     val measurementNetworkKey by viewModel.measurementNetworkKey.collectAsStateWithLifecycle()
@@ -563,16 +563,7 @@ fun HomeScreen(
                                     Text(label, style = MaterialTheme.typography.bodySmall,
                                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 }
-                                profile.lastDownloadBps?.takeIf { it > 0L }?.let { downloadBps ->
-                                    val sampleText = if (ProfileHealth.isThroughputFresh(profile, networkKey = measurementNetworkKey)) {
-                                        val uploadText = profile.lastUploadBps
-                                            ?.takeIf { it > 0L }
-                                            ?.let { "  UL ${SpeedFormatter.formatBps(it)}" }
-                                            .orEmpty()
-                                        "Route sample: DL ${SpeedFormatter.formatBps(downloadBps)}$uploadText"
-                                    } else {
-                                        "Route sample: stale; run Optimize"
-                                    }
+                                ProfileHealth.transferLabel(profile, measurementNetworkKey)?.let { sampleText ->
                                     Text(
                                         sampleText,
                                         style = MaterialTheme.typography.bodySmall,
@@ -661,7 +652,7 @@ fun HomeScreen(
             title = { Text("Choose Codespace") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    accounts.filter { it.enabled }.sortedBy { it.priority }.forEach { account ->
+                    accounts.filter { it.enabled }.forEach { account ->
                         TextButton(
                             onClick = {
                                 if (account.id != activeAccount?.id) {

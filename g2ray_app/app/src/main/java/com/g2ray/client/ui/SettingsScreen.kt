@@ -32,7 +32,6 @@ import androidx.compose.ui.unit.dp
 import com.g2ray.client.model.*
 import com.g2ray.client.parser.CodespaceProfileIdentity
 import com.g2ray.client.parser.VlessUriParser
-import com.g2ray.client.vpn.SpeedFormatter
 
 sealed interface SettingsDest {
     object Accounts : SettingsDest
@@ -244,7 +243,7 @@ fun AccountsScreen(
     onManageVersions: (String) -> Unit,
     onManageProfiles: (String) -> Unit
 ) {
-    val accounts by viewModel.accounts.collectAsStateWithLifecycle()
+    val accounts by viewModel.quotaOrderedAccounts.collectAsStateWithLifecycle()
     val activeSelection by viewModel.activeSelection.collectAsStateWithLifecycle()
     val keys by viewModel.apiKeys.collectAsStateWithLifecycle()
     val profiles by viewModel.profiles.collectAsStateWithLifecycle()
@@ -977,16 +976,7 @@ fun ProfilesScreen(
                                 }
                                 Text("Address: ${profile.address}:${profile.port}", style = MaterialTheme.typography.bodySmall)
                                 Text("Transport: ${profile.transport.name} (${profile.path})", style = MaterialTheme.typography.bodySmall)
-                                profile.lastDownloadBps?.takeIf { it > 0L }?.let { downloadBps ->
-                                    val sampleText = if (ProfileHealth.isThroughputFresh(profile, networkKey = measurementNetworkKey)) {
-                                        val uploadText = profile.lastUploadBps
-                                            ?.takeIf { it > 0L }
-                                            ?.let { "  UL ${SpeedFormatter.formatBps(it)}" }
-                                            .orEmpty()
-                                        "Route sample: DL ${SpeedFormatter.formatBps(downloadBps)}$uploadText"
-                                    } else {
-                                        "Route sample: stale; run Optimize"
-                                    }
+                                ProfileHealth.transferLabel(profile, measurementNetworkKey)?.let { sampleText ->
                                     Text(
                                         sampleText,
                                         style = MaterialTheme.typography.bodySmall,

@@ -300,12 +300,12 @@ to enable production use on Codespaces. Transport defaults are unchanged.
 
 ## Maintained Core
 
-The maintained image builds pinned Xray 26.10.21 with the tested final-byte,
-reader-close and per-session handshake corrections. Its build script, source
-patches, Go version and native receipts remain pinned. The image keeps the
-checksum-verified official binary for controlled rollback. None of the transport
-defaults, Android native patches or user configurations are retuned by this
-hosting-policy change.
+The maintained image builds pinned Xray 26.10.31 with the final-byte,
+reader-close and per-session handshake corrections. The upstream release
+disables MPTCP by default on listeners. The image keeps the checksum-verified
+official binary of the same version for controlled rollback. Updating a
+checkout does not update a running core; validate a rebuilt image separately.
+Android native pins, transport defaults, and existing configs are unchanged.
 
 ## License
 

@@ -6,7 +6,7 @@ RUN GOTOOLCHAIN=local bash /build/build-xray.sh /out
 
 FROM debian:bookworm-slim
 
-ARG XRAY_VERSION=v26.10.21
+ARG XRAY_VERSION=v26.10.31
 
 LABEL maintainer="G2rayXCodeLeafy" \
       description="Educational G2rayXCodeLeafy Codespaces environment"
@@ -35,6 +35,7 @@ RUN wget -qO xray.zip "https://github.com/XTLS/Xray-core/releases/download/${XRA
 
 COPY --from=xray-build /out/xray /usr/local/bin/xray
 COPY --from=xray-build /out/xray-build.properties /usr/local/share/g2ray/xray-build.properties
-RUN test "$XRAY_VERSION" = v26.10.21 && chmod +x /usr/local/bin/xray
+RUN grep -Fqx "xray.version=${XRAY_VERSION#v}" /usr/local/share/g2ray/xray-build.properties \
+    && chmod +x /usr/local/bin/xray
 
 EXPOSE 443

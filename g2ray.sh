@@ -207,7 +207,7 @@ SELF_HEAL_RECONNECT_COOLDOWN_SEC="${G2RAY_RECONNECT_COOLDOWN_SEC:-300}"
 ROUTE_WAIT_SEC="${G2RAY_ROUTE_WAIT_SEC:-120}"
 FORCE_RECONNECT_ROUTE_WAIT_SEC="${G2RAY_FORCE_RECONNECT_ROUTE_WAIT_SEC:-60}"
 HEADLESS_ROUTE_SETTLE_WAIT_SEC="${G2RAY_HEADLESS_ROUTE_SETTLE_WAIT_SEC:-180}"
-HEADLESS_ROUTE_SETTLE_INITIAL_DELAY_SEC="${G2RAY_HEADLESS_ROUTE_SETTLE_INITIAL_DELAY_SEC:-5}"
+HEADLESS_ROUTE_SETTLE_INITIAL_DELAY_SEC="${G2RAY_HEADLESS_ROUTE_SETTLE_INITIAL_DELAY_SEC:-1}"
 ROUTE_READY_STABLE_PROBES="${G2RAY_ROUTE_READY_STABLE_PROBES:-2}"
 ROUTE_READY_STABLE_SLEEP_SEC="${G2RAY_ROUTE_READY_STABLE_SLEEP_SEC:-1}"
 ROUTE_HEALTH_TTL_SEC="${G2RAY_ROUTE_HEALTH_TTL_SEC:-300}"
@@ -279,7 +279,7 @@ XRAY_CONFIGTEST_LOG_MAX_AGE_MIN="${G2RAY_XRAY_CONFIGTEST_LOG_MAX_AGE_MIN:-1440}"
 (( G2RAY_SILENT_START_VERIFY_SEC > 10 )) && G2RAY_SILENT_START_VERIFY_SEC=10
 [[ "$HEADLESS_ROUTE_SETTLE_WAIT_SEC" =~ ^[0-9]+$ && "$HEADLESS_ROUTE_SETTLE_WAIT_SEC" -ge 15 ]] || HEADLESS_ROUTE_SETTLE_WAIT_SEC=180
 (( HEADLESS_ROUTE_SETTLE_WAIT_SEC > 300 )) && HEADLESS_ROUTE_SETTLE_WAIT_SEC=300
-[[ "$HEADLESS_ROUTE_SETTLE_INITIAL_DELAY_SEC" =~ ^[0-9]+$ ]] || HEADLESS_ROUTE_SETTLE_INITIAL_DELAY_SEC=5
+[[ "$HEADLESS_ROUTE_SETTLE_INITIAL_DELAY_SEC" =~ ^[0-9]+$ ]] || HEADLESS_ROUTE_SETTLE_INITIAL_DELAY_SEC=1
 (( HEADLESS_ROUTE_SETTLE_INITIAL_DELAY_SEC > 30 )) && HEADLESS_ROUTE_SETTLE_INITIAL_DELAY_SEC=30
 [[ "$ROUTE_HEALTH_TTL_SEC" =~ ^[0-9]+$ && "$ROUTE_HEALTH_TTL_SEC" -ge 30 ]] || ROUTE_HEALTH_TTL_SEC=300
 [[ "$ROUTE_HEALTH_EXPORT_MAX_AGE_SEC" =~ ^[0-9]+$ && "$ROUTE_HEALTH_EXPORT_MAX_AGE_SEC" -ge "$ROUTE_HEALTH_TTL_SEC" ]] || ROUTE_HEALTH_EXPORT_MAX_AGE_SEC=21600
@@ -2981,7 +2981,7 @@ route_settle_monitor_status() {
 }
 
 run_headless_route_settle() {
-    local reason="${1:-silent_start}" xcode=0 xms=0 probe_reason=""
+    local reason="${1:-silent_start}" xcode=0 xms=0 probe_reason="" listener_grace
     [[ -f "$CONFIG_FILE" ]] || return 0
     if [[ -n "${G2RAY_ROUTE_SETTLE_TOKEN:-}" ]] && ! route_settle_token_current; then
         log_event WARN "route_settle superseded reason=${reason} pid=$$"
@@ -2989,13 +2989,24 @@ run_headless_route_settle() {
     fi
 
     sleep "$HEADLESS_ROUTE_SETTLE_INITIAL_DELAY_SEC"
-    if ! xray_listener_ready; then
-        read -r xcode xms probe_reason < <(xhttp_probe_metrics external)
-        write_boot_status "needs_attention" "$reason" "Xray listener was unavailable while background route settling started." "${xcode:-0}" "${xms:-0}" \
-            || log_event WARN "boot_status nonfatal_write_failed reason=${reason}"
-        log_event ERROR "route_settle reason=${reason} listener_unavailable xhttp_probe=${xcode:-0} xhttp_probe_ms=${xms:-0}"
-        return 1
-    fi
+    # Probe early on a quick boot without shortening the old listener grace.
+    listener_grace=$((5 - 10#$HEADLESS_ROUTE_SETTLE_INITIAL_DELAY_SEC))
+    while true; do
+        if [[ -n "${G2RAY_ROUTE_SETTLE_TOKEN:-}" ]] && ! route_settle_token_current; then
+            log_event WARN "route_settle superseded reason=${reason} pid=$$"
+            return 0
+        fi
+        if xray_listener_ready; then break; fi
+        if (( listener_grace <= 0 )); then
+            read -r xcode xms probe_reason < <(xhttp_probe_metrics external)
+            write_boot_status "needs_attention" "$reason" "Xray listener was unavailable while background route settling started." "${xcode:-0}" "${xms:-0}" \
+                || log_event WARN "boot_status nonfatal_write_failed reason=${reason}"
+            log_event ERROR "route_settle reason=${reason} listener_unavailable xhttp_probe=${xcode:-0} xhttp_probe_ms=${xms:-0}"
+            return 1
+        fi
+        sleep 1
+        listener_grace=$((listener_grace - 1))
+    done
 
     publish_runtime_ports_with_retry "route_settle_start" >/dev/null 2>&1 || true
     if wait_for_xhttp_route_ready "$reason" "$HEADLESS_ROUTE_SETTLE_WAIT_SEC"; then
@@ -3084,7 +3095,33 @@ route_settling_history_summary() {
 }
 
 xray_stats_inbound_totals() {
-    awk '
+    local payload totals
+    payload=$(cat) || return 1
+    payload="${payload#"${payload%%[![:space:]]*}"}"
+    case "$payload" in
+        '{'*|'['*)
+            # Malformed JSON is a missed sample, not a reset of the counters.
+            totals=$(jq -ser '
+                select(length == 1) | .[0] | select(type == "object") |
+                (if has("stat") then .stat else [] end) | select(type == "array") |
+                reduce (.[] | select(.name == "inbound>>>vless-in>>>traffic>>>downlink"
+                    or .name == "inbound>>>vless-ws>>>traffic>>>downlink"
+                    or .name == "inbound>>>vless-in>>>traffic>>>uplink"
+                    or .name == "inbound>>>vless-ws>>>traffic>>>uplink")) as $row ([0, 0];
+                    ($row | if has("value") then .value | tonumber else 0 end) as $count |
+                    if $count < 0 or ($count | floor) != $count then error("invalid counter")
+                    elif ($row.name | endswith(">>>downlink")) then .[0] += $count
+                    else .[1] += $count end
+                ) | "\(.[0]) \(.[1])"
+            ' <<< "$payload" 2>/dev/null) || return 1
+            [[ "$totals" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+            printf '%s\n' "$totals"
+            return 0
+            ;;
+        stat:*) ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "$payload" | awk '
         /name[": ]/ {
             name = $0
             next
@@ -3111,11 +3148,11 @@ xray_stats_inbound_totals() {
 
 _save_xray_stats_impl() {
     xray_running || return 0
-    local stats sd su bd bu svd svu dd du
+    local stats totals sd su bd bu svd svu dd du
     stats=$(sudo timeout 3 "$XRAY_BIN" api statsquery -server=127.0.0.1:10085 -pattern 'inbound>>>vless-' 2>/dev/null) || return 0
     [[ -z "$stats" ]] && return 0
-    read -r sd su < <(printf '%s\n' "$stats" | xray_stats_inbound_totals)
-    sd=${sd:-0}; su=${su:-0}
+    totals=$(xray_stats_inbound_totals <<< "$stats") || return 0
+    read -r sd su <<< "$totals"
     bd=$(jq -r '.down//0' "$SESSION_BYTES_FILE" 2>/dev/null || echo 0)
     bu=$(jq -r '.up//0'   "$SESSION_BYTES_FILE" 2>/dev/null || echo 0)
     dd=$(awk -v s="$sd" -v b="$bd" 'BEGIN{d=s-b; printf "%.0f",(d<0?0:d)}')
@@ -3138,13 +3175,13 @@ save_xray_stats() {
 }
 
 get_data_usage() {
-    local svd svu sd=0 su=0 stats fd fu bd bu
+    local svd svu sd=0 su=0 stats totals fd fu bd bu
     svd=$(jq -r '.down//0' "$SAVED_BYTES_FILE" 2>/dev/null || echo 0)
     svu=$(jq -r '.up//0'   "$SAVED_BYTES_FILE" 2>/dev/null || echo 0)
     if xray_running; then
         stats=$(sudo timeout 3 "$XRAY_BIN" api statsquery -server=127.0.0.1:10085 -pattern 'inbound>>>vless-' 2>/dev/null) || true
-        if [[ -n "$stats" ]]; then
-            read -r fd fu < <(printf '%s\n' "$stats" | xray_stats_inbound_totals)
+        if [[ -n "$stats" ]] && totals=$(xray_stats_inbound_totals <<< "$stats"); then
+            read -r fd fu <<< "$totals"
             bd=$(jq -r '.down//0' "$SESSION_BYTES_FILE" 2>/dev/null || echo 0)
             bu=$(jq -r '.up//0'   "$SESSION_BYTES_FILE" 2>/dev/null || echo 0)
             sd=$(awk -v s="${fd:-0}" -v b="$bd" 'BEGIN{d=s-b; printf "%.0f",(d<0?0:d)}')

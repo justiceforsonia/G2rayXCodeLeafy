@@ -1497,6 +1497,33 @@ SH
     pass "traffic accounting counts only the XHTTP and WebSocket VLESS inbounds"
 }
 
+test_compact_xray_stats_and_failed_samples_preserve_accounting() (
+    reset_runtime_paths
+    local payload
+    xray_running() { return 0; }
+    sudo() { printf '%s\n' "$payload"; }
+    payload='{"stat":[{"value":"1000","name":"inbound>>>vless-in>>>traffic>>>downlink"},{"name":"inbound>>>vless-ws>>>traffic>>>downlink","value":500},{"value":300,"name":"inbound>>>vless-ws>>>traffic>>>uplink"},{"name":"inbound>>>api>>>traffic>>>downlink","value":9999}]}'
+    [[ "$(xray_stats_inbound_totals <<< "$payload")" == "1500 300" ]] ||
+        fail "compact/reordered JSON did not count only the tunnel inbounds"
+    save_xray_stats || fail "could not persist compact stats"
+    [[ "$(get_data_usage)" == "1500 300" ]] || fail "compact stats were not persisted"
+
+    payload='{"stat":[{"name":"inbound>>>vless-in>>>traffic>>>downlink","value":1500}'
+    save_xray_stats || fail "transient malformed sample did not skip safely"
+    [[ "$(get_data_usage)" == "1500 300" ]] || fail "malformed sample changed usage"
+    [[ "$(jq -r '[.down,.up] | join(" ")' "$SESSION_BYTES_FILE")" == "1500 300" ]] ||
+        fail "malformed stats reset the accounting baseline"
+
+    payload='{"stat":[{"name":"inbound>>>vless-in>>>traffic>>>downlink","value":1700},{"name":"inbound>>>vless-in>>>traffic>>>uplink","value":"600"}]}'
+    save_xray_stats || fail "could not resume accounting after a missed sample"
+    [[ "$(get_data_usage)" == "1700 600" ]] || fail "a missed sample double-counted usage"
+    [[ "$(xray_stats_inbound_totals <<< '{}')" == "0 0" ]] || fail "empty JSON stats should be zero"
+    if xray_stats_inbound_totals <<< '{"stat":[{"name":"inbound>>>vless-in>>>traffic>>>uplink","value":-1}]}' >/dev/null; then
+        fail "negative stats counter was accepted"
+    fi
+    pass "compact JSON counters are parsed and invalid samples do not reset the traffic baseline"
+)
+
 test_stats_api_calls_do_not_mark_tunnel_active() (
     reset_runtime_paths
     local calls="$TMP_ROOT/stats-query.calls"
@@ -4273,6 +4300,30 @@ test_headless_route_settle_records_background_ready_state() {
     pass "headless route settle records background ready state"
 }
 
+test_headless_route_settle_probes_early_and_keeps_slow_listener_grace() (
+    reset_runtime_paths
+    unset G2RAY_ROUTE_SETTLE_TOKEN
+    HEADLESS_ROUTE_SETTLE_INITIAL_DELAY_SEC=1
+    printf '{}' > "$CONFIG_FILE"
+    local clock=0 listener_at=1 checked_at=""
+    sleep() { clock=$((clock + $1)); }
+    xray_listener_ready() { (( clock >= listener_at )); }
+    publish_runtime_ports_with_retry() { return 0; }
+    wait_for_xhttp_route_ready() { checked_at="$clock"; }
+    xhttp_probe_metrics() { printf '200 9 ready\n'; }
+    reset_route_bad_count() { return 0; }
+    reset_edge_bad_count() { return 0; }
+    run_headless_route_settle "fast" || fail "ready listener did not settle"
+    [[ "$checked_at" == 1 ]] || fail "first edge check waited for the old fixed delay"
+    clock=0 listener_at=5 checked_at=""
+    run_headless_route_settle "slow" || fail "slow listener was declared unavailable too early"
+    [[ "$checked_at" == 5 ]] || fail "ready listener was not detected by the existing grace boundary"
+    clock=0 listener_at=6 checked_at=""
+    if run_headless_route_settle "not_ready"; then fail "missing local listener was reported ready"; fi
+    [[ "$clock" == 5 && -z "$checked_at" ]] || fail "edge wait ran without a local listener"
+    pass "headless route settling starts early and retains the slow listener grace"
+)
+
 test_diagnostic_snapshot_writes_readable_history() {
     reset_runtime_paths
     CODESPACE_NAME="behavior-space"
@@ -5781,6 +5832,7 @@ test_route_candidate_stats_track_average_and_success_rate
 test_route_candidate_stats_reset_expired_target_history
 test_route_candidate_stats_prune_expired_non_target_rows
 test_xray_stats_use_inbound_counters_only
+test_compact_xray_stats_and_failed_samples_preserve_accounting
 test_stats_api_calls_do_not_mark_tunnel_active
 test_save_xray_stats_marks_active_traffic_when_counters_increase
 test_atomic_write_handles_mktemp_failure
@@ -5917,6 +5969,7 @@ test_headless_start_prepares_listener_without_waiting_for_edge
 test_headless_start_command_preserves_failures
 test_generate_config_feedback_preserves_failure_status
 test_headless_route_settle_records_background_ready_state
+test_headless_route_settle_probes_early_and_keeps_slow_listener_grace
 test_diagnostic_snapshot_writes_readable_history
 test_diagnostic_log_rotation_keeps_readable_history
 test_structured_log_jsonl_is_parseable_with_special_chars

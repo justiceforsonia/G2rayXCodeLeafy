@@ -3,6 +3,7 @@ package com.g2ray.client.ui
 import com.g2ray.client.model.StoredG2RayProfile
 import com.g2ray.client.network.RouteMeasurementContext
 import com.g2ray.client.vpn.RoutePerformanceSummary
+import com.g2ray.client.vpn.SpeedFormatter
 
 object ProfileHealth {
     const val DELAY_FRESHNESS_MS = 15 * 60 * 1000L
@@ -130,6 +131,29 @@ object ProfileHealth {
         return RoutePerformanceSummary(true, profile.lastDownloadBps, profile.lastUploadBps, profile.lastThroughputError)
     }
 
+    private fun hasFreshTransferFailure(profile: StoredG2RayProfile, now: Long, networkKey: String?): Boolean {
+        val testedAt = profile.lastThroughputTestedAt ?: return false
+        return profile.lastDownloadBps?.let { it > 0L } != true && !profile.lastThroughputError.isNullOrBlank() &&
+            now - testedAt in 0..THROUGHPUT_FRESHNESS_MS &&
+            RouteMeasurementContext.matches(profile.lastThroughputNetworkKey, networkKey)
+    }
+
+    internal fun transferLabel(
+        profile: StoredG2RayProfile, networkKey: String?, now: Long = System.currentTimeMillis()
+    ): String? {
+        val sample = freshPerformance(profile, now, networkKey)
+        return when {
+            sample != null -> {
+                val upload = sample.uploadBps?.takeIf { it > 0L }
+                    ?.let { "  UL ${SpeedFormatter.formatBps(it)}" }.orEmpty()
+                "Route sample: DL ${SpeedFormatter.formatBps(requireNotNull(sample.downloadBps))}$upload"
+            }
+            hasFreshTransferFailure(profile, now, networkKey) -> "Route sample: transfer failed"
+            profile.lastThroughputTestedAt != null -> "Route sample: stale; run Optimize"
+            else -> null
+        }
+    }
+
     internal fun sortForBrowsing(
         profiles: List<StoredG2RayProfile>, now: Long = System.currentTimeMillis(), networkKey: String?
     ): List<StoredG2RayProfile> {
@@ -138,6 +162,7 @@ object ProfileHealth {
             .mapNotNull { profile -> freshPerformance(profile, now, networkKey)?.let { profile.id to it } }
             .toMap()
         return profiles.sortedWith(compareBy<StoredG2RayProfile> { rank(it, now, networkKey) }
+            .thenBy { hasFreshTransferFailure(it, now, networkKey) }
             .thenBy { profile ->
                 val delay = delays.getValue(profile.id)
                 if (delay == Long.MAX_VALUE) delay else delay + (

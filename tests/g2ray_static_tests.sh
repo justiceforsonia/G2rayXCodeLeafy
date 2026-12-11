@@ -368,7 +368,7 @@ test_xray_version_can_be_pinned() {
         || fail 'container rebuild does not retain the tested WebSocket reader correction'
     grep_fixed '/usr/local/lib/g2ray/xray-official' "$DOCKERFILE" \
         || fail 'maintained server image does not preserve the verified official binary for rollback'
-    grep_fixed 'pin=1b1647cd9ddf0abc34b981d4611fc03bcac1ca74' "$ROOT_DIR/.devcontainer/build-xray.sh" \
+    grep_fixed 'pin=a4a3dff5b20c2faae567b742c172c7b95e75c083' "$ROOT_DIR/.devcontainer/build-xray.sh" \
         || fail 'maintained server source is not pinned to the reviewed release commit'
     grep_fixed 'go test -race ./transport/internet/websocket' "$ROOT_DIR/.devcontainer/build-xray.sh" \
         || fail 'maintained server build does not run reader regression tests before compiling'

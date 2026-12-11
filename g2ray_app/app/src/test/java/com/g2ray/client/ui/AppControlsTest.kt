@@ -168,6 +168,36 @@ class AppControlsTest {
         assertFalse(store.isConfirmedBlocked("one", now))
     }
 
+    @Test fun quotaUpdatesAreObservableAndPickerOrderReturnsAtUtcMonthRollover() {
+        val nextMonth = java.time.Instant.parse("2027-01-01T00:00:00Z").toEpochMilli()
+        val now = nextMonth - 5_000L
+        val store = QuotaEstimateStore(MemoryStore())
+        val first = com.g2ray.client.model.G2RayAccount(
+            id = "one", displayName = "One", workerBaseUrl = "", codespaceName = "fixture-one",
+            priority = 1, isDefault = true, createdAt = 1L, updatedAt = 1L
+        )
+        val second = first.copy(id = "two", displayName = "Two", priority = 2)
+        val accounts = listOf(first, second)
+
+        val revision = store.changes.value
+        store.recordConfirmedBlock(first.id, now)
+        assertEquals(revision + 1, store.changes.value)
+        val snapshot = store.snapshot(first.id)
+        assertTrue(snapshot.isBlockedAt(now))
+        assertEquals(listOf(second, first), store.orderAccounts(accounts, now))
+        assertEquals(5_000L, com.g2ray.client.data.quotaMonthRefreshDelayMs(now))
+        assertEquals(1L, com.g2ray.client.data.quotaMonthRefreshDelayMs(nextMonth - 1))
+        assertFalse(snapshot.isBlockedAt(nextMonth))
+        assertEquals(accounts, store.orderAccounts(accounts, nextMonth))
+
+        store.clearConfirmedBlock(first.id)
+        assertEquals(revision + 2, store.changes.value)
+        assertEquals(accounts, store.orderAccounts(accounts, now))
+        store.save(first.id, QuotaEstimate(60, 3_600, now, quotaCycle(now), false))
+        assertEquals(revision + 3, store.changes.value)
+        assertEquals(60L, store.snapshot(first.id).estimate?.usedSeconds)
+    }
+
     @Test fun quotaStoppedSnapshotDoesNotConsumeMoreHours() {
         val now = 1_760_659_200_000L
         assertEquals(3600L, QuotaEstimate(3600, 216000, now, quotaCycle(now), false).projectedUsedSeconds(now + 3600_000))

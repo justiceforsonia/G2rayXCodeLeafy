@@ -368,7 +368,7 @@ class G2RayVpnServiceStartupTest {
                 val result = invokeRoute(
                     service, "recoverRouteWithWorkerAttempt", profile("front.example"), tun, 0L,
                     "Primary DNS unavailable", RouteFailureScope.XrayRoute,
-                    WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L
+                    WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L, false
                 )
                 assertTrue(result.success)
                 assertEquals(listOf("203.0.113.2"), bridge.addresses)
@@ -403,7 +403,7 @@ class G2RayVpnServiceStartupTest {
             val result = invokeRoute(
                 service, "recoverRouteWithWorkerAttempt", profile, tun, 0L,
                 "Full route failed", RouteFailureScope.XrayRoute,
-                WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L
+                WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L, false
             )
 
             assertFalse(result.success)
@@ -456,7 +456,7 @@ class G2RayVpnServiceStartupTest {
             val result = invokeRoute(
                 service, "recoverRouteWithWorkerAttempt", profile, tun, 0L,
                 "Full route failed", RouteFailureScope.XrayRoute,
-                WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L
+                WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L, false
             )
 
             assertTrue(result.error, result.success)
@@ -487,7 +487,7 @@ class G2RayVpnServiceStartupTest {
                 val result = invokeRoute(
                     service, "recoverRouteWithWorkerAttempt", profile, tun, 0L,
                     "Initial route failed", failure,
-                    WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L
+                    WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L, false
                 )
 
                 if (origin == "other-space-443.app.github.dev") {
@@ -524,12 +524,70 @@ class G2RayVpnServiceStartupTest {
             val result = invokeRoute(
                 service, "recoverRouteWithWorkerAttempt", profile, tun, 0L,
                 "Full route failed", RouteFailureScope.XrayRoute,
-                WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L
+                WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L, false
             )
 
             assertTrue(result.success)
             assertEquals(1, wakeCalls)
             assertEquals(1, bridge.starts)
+        }
+    }
+
+    @Test
+    fun failedStartupWakesOnlyAConfirmedStoppedOriginBeforeLocalRepair() = runTest {
+        data class Case(val name: String?, val state: String, val pending: Boolean?, val wake: Boolean)
+        val cases = listOf(
+            Case("fixture-space", "Shutdown", false, true),
+            Case("fixture-space", "Available", false, false),
+            Case("fixture-space", "Stopped", true, false),
+            Case("other-space", "Stopped", false, false),
+            Case(null, "Stopped", false, false)
+        )
+        for (case in cases) {
+            withRejectedConfigService(RunningRouteProbe { RunningRouteResult(true) }) { service, tun, bridge ->
+                val profile = timedCodespaceProfile(service, 83)
+                bridge.rejectedAddresses = emptySet()
+                setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                    override suspend fun probe() = if (bridge.running) RunningRouteResult(true)
+                    else RunningRouteResult(false, "No running core", failureScope = RouteFailureScope.XrayRoute)
+                })
+                var reads = 0
+                var wakes = 0
+                val github = GitHubCodespaceCoordinator(object : GitHubCodespacesApiService {
+                    override suspend fun getCodespace(
+                        codespaceName: String, authorization: String
+                    ): Response<GitHubCodespaceResponse> {
+                        assertEquals("fixture-space", codespaceName)
+                        assertEquals(0, bridge.starts)
+                        reads++
+                        return Response.success(GitHubCodespaceResponse(
+                            name = case.name, state = case.state, pending_operation = case.pending
+                        ))
+                    }
+
+                    override suspend fun startCodespace(codespaceName: String, authorization: String):
+                        Response<GitHubCodespaceResponse> = error("The status check must not start a host")
+                })
+                setField(service, "githubCoordinator\$delegate", lazyOf(github))
+                setField(service, "codespaceWakeCoordinator\$delegate", lazyOf(CodespaceWakeCoordinator(
+                    workerWake = { _, _ -> error("Direct GitHub mode does not contact the Worker") },
+                    githubWake = { request, _ ->
+                        assertEquals(0, bridge.starts)
+                        assertTrue(request.prioritizeIdleWake)
+                        wakes++
+                        GitHubCodespaceOutcome.Ready(GitHubCodespaceResponse(name = "fixture-space", state = "Available"))
+                    }
+                )))
+                val result = invokeRoute(
+                    service, "recoverRouteWithWorkerAttempt", profile, tun, 0L,
+                    "Initial route failed", RouteFailureScope.XrayRoute,
+                    WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L, true
+                )
+                assertTrue(result.error, result.success)
+                assertEquals(1, reads)
+                assertEquals(if (case.wake) 1 else 0, wakes)
+                assertEquals(1, bridge.starts)
+            }
         }
     }
 
@@ -601,7 +659,7 @@ class G2RayVpnServiceStartupTest {
                 val result = invokeRoute(
                     service, "recoverRouteWithWorkerAttempt", profile("front.example"), tun, 0L,
                     "Primary DNS unavailable", RouteFailureScope.EndpointResolution,
-                    WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L
+                    WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L, false
                 )
                 assertTrue(result.success)
                 assertEquals(listOf("203.0.113.3"), bridge.addresses)
@@ -634,7 +692,7 @@ class G2RayVpnServiceStartupTest {
                 val result = invokeRoute(
                     service, "recoverRouteWithWorkerAttempt", profile("front.example"), tun, 0L,
                     "Primary DNS unavailable", RouteFailureScope.EndpointResolution,
-                    WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L
+                    WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L, false
                 )
                 assertFalse(result.success)
                 assertTrue(result.retryAllowed)
@@ -823,7 +881,7 @@ class G2RayVpnServiceStartupTest {
             val result = invokeRoute(
                 service, "recoverRouteWithWorkerAttempt", profile(), tun, 0L,
                 "Initial route timed out", RouteFailureScope.XrayRoute,
-                WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L
+                WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L, false
             )
 
             assertFalse(result.retryAllowed)

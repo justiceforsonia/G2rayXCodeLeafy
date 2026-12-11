@@ -3,7 +3,9 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 output="${1:?Pass a new output directory}"
-pin=1b1647cd9ddf0abc34b981d4611fc03bcac1ca74
+version=26.10.31
+pin=a4a3dff5b20c2faae567b742c172c7b95e75c083
+# These lifecycle backports first landed on our 26.10.21 build.
 patch="$root/patches/xray-websocket-reader-26.10.21.patch"
 handshake_patch="$root/patches/xray-xhttp-handshake-26.10.21.patch"
 [[ "$(go env GOVERSION)" == go1.27.3 ]] || { printf 'Go 1.27.3 is required.\n' >&2; exit 1; }
@@ -31,11 +33,11 @@ output="$(cd "$output" && pwd)"
     go test -race ./transport/internet/websocket -run '^TestG2RayWS(ReadPreservesDataWithEOF|RealFramePreservesDataWithEOF)$' -count=3 -timeout=60s
     go test -race ./transport/internet/splithttp -run '^TestG2RayXHTTP' -count=3 -timeout=60s
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false \
-        -ldflags '-s -w -buildid= -X github.com/xtls/xray-core/core.build=1b1647c-g2ray-lifecycle' \
+        -ldflags "-s -w -buildid= -X github.com/xtls/xray-core/core.build=${pin:0:7}-g2ray-lifecycle" \
         -o "$output/xray" ./main
 )
 {
-    printf 'xray.version=26.10.21\nxray.ref=%s\nxray.go=go1.27.3\n' "$pin"
+    printf 'xray.version=%s\nxray.ref=%s\nxray.go=go1.27.3\n' "$version" "$pin"
     printf 'xray.websocket.patch.sha256=%s\n' "$(sha256sum "$patch" | cut -d' ' -f1)"
     printf 'xray.xhttp.handshake.patch.sha256=%s\n' "$(sha256sum "$handshake_patch" | cut -d' ' -f1)"
     printf 'xray.sha256=%s\n' "$(sha256sum "$output/xray" | cut -d' ' -f1)"

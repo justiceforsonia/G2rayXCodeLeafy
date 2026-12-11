@@ -642,6 +642,22 @@ uses `liveOptimize=true` and `expectedCodespace` to run the manual Optimize
 action. It may add verified discoveries and save measurement history, but
 requires each existing config, the active selection, and routing to survive.
 
+## Direct Wake And Quota
+
+Test a known-running and an explicitly stopped development Codespace using
+the same saved profile, Direct GitHub wake, and the same physical network.
+A healthy startup must not wait for GitHub status. After a failed route
+check, priority wake requires an exact stopped Codespace status; an
+unavailable, mismatched, or transitioning status leaves local recovery in
+charge. Measure time to a completed tunneled HTTPS request, not an API
+success or an HTTP status from the bare forwarding hostname. A provider
+cold start and a local core restart are separate tests.
+
+The account picker moves accounts with a current-cycle provider block below
+other accounts without changing the active selection. The displayed quota
+is an estimate; UTC month rollover clears the old local warning, not a live
+billing restriction. No account is started or stopped by quota ordering.
+
 ## Phone Exit and Streaming Acceptance
 
 The opt-in `LiveVpnDeviceTest#selectedProfileChangesIpv4EgressAndCapturesUdpDns`
