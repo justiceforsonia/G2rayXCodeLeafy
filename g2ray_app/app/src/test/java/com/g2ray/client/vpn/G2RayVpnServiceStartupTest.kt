@@ -540,6 +540,7 @@ class G2RayVpnServiceStartupTest {
             Case("fixture-space", "Shutdown", false, true),
             Case("fixture-space", "Available", false, false),
             Case("fixture-space", "Stopped", true, false),
+            Case("fixture-space", "Stopped", null, false),
             Case("other-space", "Stopped", false, false),
             Case(null, "Stopped", false, false)
         )

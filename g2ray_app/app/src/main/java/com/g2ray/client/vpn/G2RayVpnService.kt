@@ -45,6 +45,7 @@ import com.g2ray.client.network.CodespaceWakeOutcome
 import com.g2ray.client.network.CodespaceWakeRequest
 import com.g2ray.client.network.GitHubCodespaceCoordinator
 import com.g2ray.client.network.GitHubNetwork
+import com.g2ray.client.network.confirmsStoppedCodespace
 import com.g2ray.client.network.MAX_WAKE_RETRY_DELAY_MS
 import com.g2ray.client.network.RouteMeasurementContext
 import com.g2ray.client.network.WakeBackendSelector
@@ -2888,8 +2889,7 @@ class G2RayVpnService : VpnService() {
                 val status = wake.request.githubToken?.let { githubCoordinator.readIdleStatus(target.codespaceName, it) }
                 currentCoroutineContext().ensureActive()
                 isTunnelCurrent(lifecycleToken, tun) && routeNetworkIsCurrent(generation) &&
-                    activeWakeRecoveryConfig() == wake && status != null && status.name == target.codespaceName &&
-                    status.pending_operation != true && status.state?.trim()?.lowercase() in setOf("shutdown", "stopped")
+                    activeWakeRecoveryConfig() == wake && status.confirmsStoppedCodespace(target.codespaceName)
             }
             val wakeBudgetMs = minOf(IDLE_PRIORITY_WAKE_TIMEOUT_MS, deadlineMs - SystemClock.elapsedRealtime())
             if (wake != null && shouldWake && wakeBudgetMs > 0) {
@@ -2940,8 +2940,8 @@ class G2RayVpnService : VpnService() {
         ) return fastAlternative
         lastError = fastAlternative?.error ?: lastError
 
-        // A timed-out initial GET could not have started the host. Only this
-        // case can proceed to the usual wake after local alternatives fail.
+        // An inconclusive priority status check did not send a start request.
+        // The usual wake can still run after local alternatives fail.
         val outcome = earlyWake?.takeUnless {
             it is CodespaceWakeOutcome.TimedOut && it.idlePreflightOnly && it.retryAfterMs == null
         } ?: run {

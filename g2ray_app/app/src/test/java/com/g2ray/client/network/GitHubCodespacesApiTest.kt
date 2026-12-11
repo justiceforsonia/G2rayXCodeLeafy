@@ -270,7 +270,7 @@ class GitHubCodespacesApiTest {
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun idleWakeDeadlineDuringStartIsNotAReadOnlyTimeout() = runTest {
         val api = FakeGitHubApi(ArrayDeque(listOf(
-            Response.success(GitHubCodespaceResponse(name = "demo", state = "Shutdown"))
+            Response.success(GitHubCodespaceResponse(name = "demo", state = "Shutdown", pending_operation = false))
         ))).apply { startDelayMs = 10_000L }
         val github = GitHubCodespaceCoordinator(api, nowMs = { testScheduler.currentTime })
         val wake = CodespaceWakeCoordinator(
@@ -311,7 +311,9 @@ class GitHubCodespacesApiTest {
     @Test
     fun idlePriorityOnlyStartsAfterMatchingStoppedStatus() = runTest {
         val api = FakeGitHubApi(
-            ArrayDeque(listOf(Response.success(GitHubCodespaceResponse(name = "demo", state = "Shutdown")))),
+            ArrayDeque(listOf(Response.success(
+                GitHubCodespaceResponse(name = "demo", state = "Shutdown", pending_operation = false)
+            ))),
             ArrayDeque(listOf(Response.success(GitHubCodespaceResponse(name = "demo", state = "Available"))))
         )
         val outcome = GitHubCodespaceCoordinator(api, nowMs = { 0L })
@@ -320,6 +322,21 @@ class GitHubCodespacesApiTest {
         assertEquals(false, outcome.alreadyAvailable)
         assertEquals(1, api.getCallsAtFirstStart)
         assertEquals(1, api.startCalls)
+    }
+
+    @Test
+    fun idlePriorityDefersWhenAStoppedHostMayHaveAPendingOperation() = runTest {
+        for (pending in listOf(null, true)) {
+            val api = FakeGitHubApi(ArrayDeque(listOf(
+                Response.success(GitHubCodespaceResponse(name = "demo", state = "Shutdown", pending_operation = pending))
+            )))
+            val outcome = GitHubCodespaceCoordinator(api, nowMs = { 0L })
+                .ensureAvailable("demo", "token", prioritizeIdleWake = true, maxAttempts = 1)
+
+            assertEquals(0, api.startCalls)
+            assertEquals(1, api.getCalls)
+            assertTrue(outcome is GitHubCodespaceOutcome.TimedOut && outcome.idlePreflightOnly)
+        }
     }
 
     @Test
@@ -634,7 +651,7 @@ class GitHubCodespacesApiTest {
     fun retryNowAfterAnUncertainStartOnlyRepeatsStatusChecks() = runTest {
         val api = FakeGitHubApi(
             ArrayDeque(listOf(
-                Response.success(GitHubCodespaceResponse(name = "demo", state = "Shutdown")),
+                Response.success(GitHubCodespaceResponse(name = "demo", state = "Shutdown", pending_operation = false)),
                 Response.success(GitHubCodespaceResponse(name = "demo", state = "Shutdown")),
                 Response.success(GitHubCodespaceResponse(name = "demo", state = "Available"))
             )),

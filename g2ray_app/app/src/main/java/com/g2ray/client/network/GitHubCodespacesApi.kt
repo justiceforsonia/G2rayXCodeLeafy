@@ -50,6 +50,10 @@ data class GitHubCodespaceResponse(
     val retention_expires_at: String? = null
 )
 
+internal fun GitHubCodespaceResponse?.confirmsStoppedCodespace(expectedName: String): Boolean =
+    this != null && name == expectedName && pending_operation == false &&
+        state?.trim()?.lowercase() in setOf("shutdown", "stopped")
+
 private data class GitHubErrorResponse(
     val message: String? = null,
     val documentation_url: String? = null
@@ -330,6 +334,12 @@ class GitHubCodespaceCoordinator(
                     )
                 }
                 "shutdown", "stopped" -> {
+                    if (prioritizeIdleWake && !startRequested && !codespace.confirmsStoppedCodespace(normalizedName)) {
+                        return GitHubCodespaceOutcome.TimedOut(
+                            "GitHub did not confirm that the Codespace has finished stopping.",
+                            idlePreflightOnly = true
+                        )
+                    }
                     if (uncertainStartFailure != null && codespace.pending_operation != true) {
                         uncertainStoppedChecks++
                         if (uncertainStoppedChecks >= 2) {

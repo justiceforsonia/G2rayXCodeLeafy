@@ -647,9 +647,11 @@ requires each existing config, the active selection, and routing to survive.
 Test a known-running and an explicitly stopped development Codespace using
 the same saved profile, Direct GitHub wake, and the same physical network.
 A healthy startup must not wait for GitHub status. After a failed route
-check, priority wake requires an exact stopped Codespace status; an
-unavailable, mismatched, or transitioning status leaves local recovery in
-charge. Measure time to a completed tunneled HTTPS request, not an API
+check, priority wake requires the exact Codespace name, a stopped state,
+and `pending_operation: false`. Test a stopped response with the pending
+flag omitted or true: it must not send a priority start or block local
+recovery. Ordinary recovery remains available. Measure time to a completed
+tunneled HTTPS request, not an API
 success or an HTTP status from the bare forwarding hostname. A provider
 cold start and a local core restart are separate tests.
 

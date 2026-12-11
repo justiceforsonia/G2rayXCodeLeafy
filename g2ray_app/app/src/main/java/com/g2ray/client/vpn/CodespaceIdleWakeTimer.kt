@@ -1,6 +1,7 @@
 package com.g2ray.client.vpn
 
 import com.g2ray.client.network.GitHubCodespaceResponse
+import com.g2ray.client.network.confirmsStoppedCodespace
 import java.text.SimpleDateFormat
 import java.util.Locale
 
@@ -61,8 +62,7 @@ internal class CodespaceIdleWakeTimer {
 
     @Synchronized
     fun confirmsShutdown(requested: IdleWakeTarget, status: GitHubCodespaceResponse?, elapsedMs: Long): Boolean =
-        target == requested && isNear(elapsedMs) && status != null && status.name == requested.codespaceName &&
-            status.pending_operation != true && status.state?.trim()?.lowercase() in setOf("shutdown", "stopped")
+        target == requested && isNear(elapsedMs) && status.confirmsStoppedCodespace(requested.codespaceName)
 
     @Synchronized
     fun observe(requested: IdleWakeTarget, status: GitHubCodespaceResponse, wallMs: Long, elapsedMs: Long) {
