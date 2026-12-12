@@ -24,6 +24,8 @@ import retrofit2.http.Path
 import java.io.IOException
 import java.net.InetAddress
 import java.net.Socket
+import java.text.SimpleDateFormat
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 interface GitHubCodespacesApiService {
@@ -61,6 +63,34 @@ data class GitHubCodespaceResponse(
 internal fun GitHubCodespaceResponse?.confirmsStoppedCodespace(expectedName: String): Boolean =
     this != null && name == expectedName && pending_operation == false &&
         state?.trim()?.lowercase() in setOf("shutdown", "stopped")
+
+private val githubTimestamp = Regex("""(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d{1,9})?(Z|[+-]\d\d:\d\d)""")
+
+internal fun GitHubCodespaceResponse.lastUsedEpochMs(): Long? {
+    val match = last_used_at?.let(githubTimestamp::matchEntire) ?: return null
+    val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.ROOT).apply { isLenient = false }
+    return runCatching { format.parse(match.groupValues[1] + match.groupValues[2])?.time }.getOrNull()
+}
+
+// GitHub can return HTTP 200 with a new last_used_at but the *old* Shutdown
+// state. Only a later, matching Available session can complete this evidence.
+private fun pendingStartSession(
+    name: String,
+    before: GitHubCodespaceResponse,
+    reply: Response<GitHubCodespaceResponse>
+): String? {
+    if (reply.code() != 200 || !before.confirmsStoppedCodespace(name)) return null
+    val body = reply.body() ?: return null
+    if (body.name != name || body.state?.lowercase() !in setOf("shutdown", "stopped", "queued")) return null
+    val previous = before.lastUsedEpochMs() ?: return null
+    val started = body.lastUsedEpochMs() ?: return null
+    val providerTime = reply.headers().getDate("Date")?.time ?: return null
+    return body.last_used_at?.takeIf { started > previous && providerTime - started in -2_000L..15_000L }
+}
+
+internal fun GitHubCodespaceResponse?.confirmsRunningSession(name: String, session: String): Boolean =
+    this != null && this.name == name && pending_operation == false && last_used_at == session &&
+        state?.trim()?.lowercase() in setOf("available", "running")
 
 private data class GitHubErrorResponse(
     val message: String? = null,
@@ -290,6 +320,7 @@ class GitHubCodespaceCoordinator(
         var uncertainStoppedChecks = 0
         var consecutiveServerErrors = 0
         var firstRegularPollAtMs: Long? = null
+        var pendingSession: String? = null
         suspend fun sleepBeforePoll(requestedMs: Long) {
             val remainingMs = (maxWaitMs - (nowMs() - startedAt)).coerceAtLeast(0L)
             val delayMs = minOf(requestedMs, remainingMs)
@@ -366,6 +397,13 @@ class GitHubCodespaceCoordinator(
                 )
             }
             val state = codespace.state.orEmpty().trim().lowercase()
+            pendingSession?.let { session ->
+                if (codespace.confirmsRunningSession(normalizedName, session)) {
+                    recordStartProvenance(GitHubStartProvenance.START_SENT_ACKNOWLEDGED)
+                } else if (codespace.last_used_at != session) {
+                    pendingSession = null
+                }
+            }
             if (uncertainStartFailure != null &&
                 (codespace.pending_operation == true || state !in setOf("shutdown", "stopped"))
             ) uncertainStoppedChecks = 0
@@ -448,7 +486,12 @@ class GitHubCodespaceCoordinator(
                             startRequested = true
                             val started = startResponse.body()
                             val startedState = started?.state.orEmpty().trim().lowercase()
-                            if (started == null || !identifiesCodespace(started, normalizedName) ||
+                            pendingSession = if (requireExactIdentity) {
+                                pendingStartSession(normalizedName, codespace, startResponse)
+                            } else null
+                            if (pendingSession != null) {
+                                recordStartProvenance(GitHubStartProvenance.START_OUTCOME_AMBIGUOUS)
+                            } else if (started == null || !identifiesCodespace(started, normalizedName) ||
                                 (requireExactIdentity && started.name != normalizedName) ||
                                 startedState !in setOf("starting", "available", "running")
                             ) {

@@ -16,6 +16,7 @@ import java.io.IOException
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
@@ -77,9 +78,10 @@ internal class StandbyRoundTripAcceptance(
         val realStop = GitHubNetwork.createStopApiService(false, SocketProtector::protectControlPlane, SocketProtector::lookupControlPlane)
         val anchor = requireNotNull(GitHubCodespaceCoordinator(api).readIdleStatus(primaryName, primaryToken))
         check(anchor.name == primaryName && anchor.state == "Available" && anchor.pending_operation == false)
-        suspend fun requireStandbyStopped(token: String) {
+        suspend fun requireStandbyStopped(token: String): GitHubCodespaceResponse {
             val status = GitHubCodespaceCoordinator(api).readIdleStatus(backup.codespaceName, token)
             check(status.confirmsStoppedCodespace(backup.codespaceName)) { "Standby shutdown not confirmed" }
+            return requireNotNull(status)
         }
         if (coldStandbyToken != null) {
             requireStandbyStopped(coldStandbyToken)
@@ -95,16 +97,30 @@ internal class StandbyRoundTripAcceptance(
         val startCount = AtomicInteger()
         val peerStart = AtomicBoolean()
         val peerAck = AtomicBoolean()
+        val pendingPeerSession = AtomicReference<String?>()
         val peerStop = AtomicBoolean()
         val socksPort = requireNotNull((read("core") as XrayCoreManager).activeSocksPort())
         val observations = AtomicInteger()
         val approvals = AtomicInteger()
         val first = SystemClock.elapsedRealtime()
         fun elapsed() = SystemClock.elapsedRealtime() - first
+        report("event=round_trip_begin elapsed_ms=$first")
+        val exits = mutableMapOf<String, Int>()
+        // Per-run ordinals let us distinguish old sockets from newly routed
+        // requests without writing any client or exit address to the log.
+        fun exitId(address: String) = synchronized(exits) { exits.getOrPut(address) { exits.size + 1 } }
         val controlled = object : GitHubCodespacesApiService {
             override suspend fun getCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
                 check(codespaceName == primaryName || codespaceName == backup.codespaceName)
                 val response = api.getCodespace(codespaceName, authorization)
+                if (codespaceName == backup.codespaceName && response.isSuccessful) {
+                    val status = response.body()
+                    val pending = pendingPeerSession.get()
+                    if (pending != null && status?.name == codespaceName && status.state == "Available" &&
+                        status.pending_operation == false && status.last_used_at == pending &&
+                        peerAck.compareAndSet(false, true)
+                    ) report("event=standby_session_confirmed t_ms=${elapsed()}")
+                }
                 if (codespaceName == primaryName && stopCount.get() == 0 && response.isSuccessful) {
                     check(response.body() == anchor) { "Primary session changed during preflight" }
                     approvals.incrementAndGet()
@@ -116,14 +132,23 @@ internal class StandbyRoundTripAcceptance(
             override suspend fun startCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
                 if (codespaceName == backup.codespaceName) {
                     check(coldStandbyToken != null && route() == "primary" && stopCount.get() == 0)
-                    requireStandbyStopped(coldStandbyToken)
+                    val before = requireStandbyStopped(coldStandbyToken)
                     check(peerStart.compareAndSet(false, true))
                     report("event=standby_start t_ms=${elapsed()}")
                     val response = api.startCodespace(codespaceName, authorization)
                     val body = response.body()
                     peerAck.set(response.isSuccessful && body?.name == codespaceName &&
                         body.state.equals("starting", ignoreCase = true))
-                    report("event=standby_start_reply http=${response.code()} acknowledged=${peerAck.get()} t_ms=${elapsed()}")
+                    val state = body?.state?.takeIf { it in setOf("Shutdown", "Queued", "Starting", "Available") }
+                    if (response.code() == 200 && body?.name == codespaceName && state in setOf("Shutdown", "Queued")) {
+                        val prior = Instant.parse(requireNotNull(before.last_used_at))
+                        val started = Instant.parse(requireNotNull(body.last_used_at))
+                        val date = requireNotNull(response.headers().getDate("Date")).time
+                        if (started > prior && date - started.toEpochMilli() in -2_000L..15_000L) {
+                            pendingPeerSession.set(body.last_used_at)
+                        }
+                    }
+                    report("event=standby_start_reply http=${response.code()} state=$state acknowledged=${peerAck.get()} t_ms=${elapsed()}")
                     return response
                 }
                 check(codespaceName == primaryName && stopCount.get() == 1 && startCount.incrementAndGet() == 1)
@@ -160,14 +185,15 @@ internal class StandbyRoundTripAcceptance(
             while (isActive) {
                 val before = route()
                 val start = elapsed()
+                var exit = 0
                 val result = try {
-                    request()
+                    exit = exitId(request())
                     if (kind == "round_trip_https") observations.incrementAndGet()
                     "ok"
                 } catch (error: IOException) {
                     error.javaClass.simpleName
                 }
-                report("event=$kind start_ms=$start end_ms=${elapsed()} result=$result from=$before to=${route()}")
+                report("event=$kind start_ms=$start end_ms=${elapsed()} result=$result from=$before to=${route()} exit=$exit")
                 delay(300L)
             }
         }

@@ -2,8 +2,7 @@ package com.g2ray.client.vpn
 
 import com.g2ray.client.network.GitHubCodespaceResponse
 import com.g2ray.client.network.confirmsStoppedCodespace
-import java.text.SimpleDateFormat
-import java.util.Locale
+import com.g2ray.client.network.lastUsedEpochMs
 
 internal data class IdleWakeTarget(val lifecycleToken: Long, val accountId: String, val codespaceName: String)
 
@@ -98,13 +97,7 @@ internal class CodespaceIdleWakeTimer {
             status.state?.trim()?.lowercase() !in setOf("available", "running")
         ) return
         val minutes = status.idle_timeout_minutes?.takeIf { it in 5..240 } ?: return
-        val timestamp = status.last_used_at?.let(TIMESTAMP::matchEntire) ?: return
-        val lastUsed = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.ROOT).apply {
-            isLenient = false
-        }.let { format ->
-            // Fractions are immaterial to the minute-scale window. Accept both UTC and signed offsets.
-            runCatching { format.parse(timestamp.groupValues[1] + timestamp.groupValues[2])?.time }.getOrNull()
-        } ?: return
+        val lastUsed = status.lastUsedEpochMs() ?: return
         if (lastUsed !in 1..wallMs) return
         if (target != requested) beginObservation(requested, elapsedMs)
         val previous = estimate
@@ -185,7 +178,6 @@ internal class CodespaceIdleWakeTimer {
     }
 
     private companion object {
-        val TIMESTAMP = Regex("""(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d{1,9})?(Z|[+-]\d\d:\d\d)""")
         const val WINDOW_MS = 5 * 60_000L
         const val FAILURE_STATUS_CHECK_INTERVAL_MS = 15_000L
         const val STANDBY_PREWARM_LEAD_MS = 3 * 60_000L

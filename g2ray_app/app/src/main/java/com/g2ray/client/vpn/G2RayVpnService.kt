@@ -47,6 +47,7 @@ import com.g2ray.client.network.GitHubCodespaceCoordinator
 import com.g2ray.client.network.GitHubCodespaceOutcome
 import com.g2ray.client.network.GitHubNetwork
 import com.g2ray.client.network.GitHubStartProvenance
+import com.g2ray.client.network.confirmsRunningSession
 import com.g2ray.client.network.confirmsStoppedCodespace
 import com.g2ray.client.network.MAX_WAKE_RETRY_DELAY_MS
 import com.g2ray.client.network.RouteMeasurementContext
@@ -2696,6 +2697,7 @@ class G2RayVpnService : VpnService() {
             var needsRecoveryAfterRollbackFailure = false
             val owner = currentCoroutineContext()[Job]
             val peerStartProvenance = java.util.concurrent.atomic.AtomicReference(GitHubStartProvenance.NO_START_SENT)
+            var peerSession: String? = null
 
             fun peerStillConfigured(): Boolean {
                 val latestStandbyId = runCatching { vpnPreferences.getStandbyAccountId() }.getOrNull()
@@ -2761,6 +2763,7 @@ class G2RayVpnService : VpnService() {
                 )
                 rememberBillingDenial(peer.accountId, outcome)
                 val startConfirmed = outcome.startProvenance == GitHubStartProvenance.START_SENT_ACKNOWLEDGED
+                peerSession = (outcome as? GitHubCodespaceOutcome.Ready)?.response?.last_used_at
                 val startAmbiguous = outcome.startProvenance == GitHubStartProvenance.START_OUTCOME_AMBIGUOUS
                 if (BuildConfig.DEBUG) Log.i("G2RayVpnService", "standby_start=${outcome.startProvenance}")
                 if (!currentOperation()) {
@@ -2821,6 +2824,13 @@ class G2RayVpnService : VpnService() {
             suspend fun stopPeerCodespace(peer: StandbyBackupCandidate): Boolean {
                 // Never let late cleanup from an old job stop a current or newly selected route.
                 if (peerStartProvenance.get() != GitHubStartProvenance.START_SENT_ACKNOWLEDGED ||
+                    !canStopInactiveOrigin(target.accountId, currentProfile)
+                ) return false
+                // A user may have opened or restarted the standby while the
+                // primary was down. Never stop a newer or unverifiable session.
+                val session = peerSession?.takeIf { it.isNotBlank() } ?: return false
+                val status = githubCoordinator.readIdleStatus(peer.codespaceName, peer.githubToken)
+                if (!status.confirmsRunningSession(peer.codespaceName, session) ||
                     !canStopInactiveOrigin(target.accountId, currentProfile)
                 ) return false
                 return StandbyBackupShutdownCoordinator.stopAndConfirm(
@@ -2900,7 +2910,7 @@ class G2RayVpnService : VpnService() {
                 } finally {
                     // A cancelled probe must not leave the native selector pointing
                     // at a different account than the one recovery will verify.
-                    if (switched && direction != null && needsRecoveryAfterRollbackFailure) {
+                    if (switched && needsRecoveryAfterRollbackFailure) {
                         reverted = runCatching { core.selectPairedRoute(!direction) }.getOrDefault(false)
                     }
                 }

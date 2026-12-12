@@ -11,9 +11,11 @@ import com.g2ray.client.network.GitHubCodespaceOutcome
 import com.g2ray.client.network.GitHubCodespaceResponse
 import com.g2ray.client.network.GitHubCodespacesApiService
 import com.g2ray.client.network.GitHubStartProvenance
+import com.g2ray.client.network.confirmsRunningSession
 import com.g2ray.client.parser.VlessUriParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import okhttp3.Headers.Companion.headersOf
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
@@ -605,6 +607,73 @@ class StandbyBackupCyclingTest {
         )
         assertTrue(confirmed)
         assertEquals(2, reads)
+    }
+
+    @Test
+    fun coldStartReturningShutdownRequiresNewProviderTimeAndMatchingAvailableRead() = runBlocking {
+        val previous = "2026-12-12T20:45:49Z"
+        val started = "2026-12-13T00:20:11+03:30"
+        val httpDate = "Sat, 12 Dec 2026 20:50:12 GMT"
+        suspend fun runCase(
+            postState: String = "Shutdown",
+            postTime: String? = started,
+            session: String? = started,
+            postName: String? = "cs-backup",
+            serverDate: String = httpDate,
+            pending: Boolean? = false,
+            queuedTime: String? = started
+        ): GitHubStartProvenance {
+            var clock = 0L
+            var starts = 0
+            var reads = 0
+            val events = mutableListOf<GitHubStartProvenance>()
+            val api = object : GitHubCodespacesApiService {
+                override suspend fun getCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
+                    assertFalse(events.contains(GitHubStartProvenance.START_SENT_ACKNOWLEDGED))
+                    return Response.success(when (++reads) {
+                        1 -> GitHubCodespaceResponse(codespaceName, "Shutdown", false, previous)
+                        2 -> GitHubCodespaceResponse(codespaceName, "Queued", false, queuedTime)
+                        else -> GitHubCodespaceResponse(codespaceName, "Available", pending, session)
+                    })
+                }
+                override suspend fun startCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
+                    starts++
+                    return Response.success(GitHubCodespaceResponse(postName, postState, false, postTime),
+                        headersOf("Date", serverDate))
+                }
+            }
+            val result = GitHubCodespaceCoordinator(api, nowMs = { clock }, sleep = { clock += it })
+                .ensureAvailable("cs-backup", "fixture", requireExactIdentity = true, maxAttempts = 4,
+                    onStartProvenance = { events.add(it) })
+            assertEquals(1, starts)
+            return result.startProvenance
+        }
+        assertEquals(GitHubStartProvenance.START_SENT_ACKNOWLEDGED, runCase())
+        assertEquals(GitHubStartProvenance.START_SENT_ACKNOWLEDGED, runCase(postState = "Queued"))
+        val ambiguous = GitHubStartProvenance.START_OUTCOME_AMBIGUOUS
+        assertEquals(ambiguous, runCase(postTime = previous))
+        assertEquals(ambiguous, runCase(postTime = null))
+        assertEquals(ambiguous, runCase(postName = "wrong"))
+        assertEquals(ambiguous, runCase(postState = "Available"))
+        assertEquals(ambiguous, runCase(postState = "ShuttingDown"))
+        assertEquals(ambiguous, runCase(pending = null))
+        assertEquals(ambiguous, runCase(pending = true))
+        assertEquals(ambiguous, runCase(session = "2026-12-12T20:52:01Z"))
+        assertEquals(ambiguous, runCase(queuedTime = previous))
+        assertEquals(ambiguous, runCase(serverDate = "Sat, 12 Dec 2026 21:50:12 GMT"))
+        assertEquals(ambiguous, runCase(serverDate = "invalid"))
+    }
+
+    @Test
+    fun standbyCleanupRejectsSupersededOrUnknownSession() {
+        val session = "2026-12-12T20:50:11Z"
+        val running = GitHubCodespaceResponse("cs-backup", "Available", false, session)
+        assertTrue(running.confirmsRunningSession("cs-backup", session))
+        for (status in listOf(null, running.copy(state = "Shutdown"), running.copy(pending_operation = true),
+            running.copy(pending_operation = null), running.copy(name = "another"), running.copy(last_used_at = null),
+            running.copy(last_used_at = "2026-12-12T20:51:11Z"))) {
+            assertFalse(status.confirmsRunningSession("cs-backup", session))
+        }
     }
 
     @Test
