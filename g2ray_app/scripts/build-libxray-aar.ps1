@@ -230,6 +230,15 @@ $libXrayMeasurePatchHash = (Get-FileHash $LibXrayMeasurePatch -Algorithm SHA256)
 Write-Host "Applied libXray measurement-status patch $libXrayMeasurePatchHash at $resolvedRef"
 Copy-Item -LiteralPath $LibXrayMeasureTests -Destination (Join-Path $WorkDir "nodep\g2ray_measure_status_test.go")
 Copy-Item -LiteralPath $LibXrayBatchTests -Destination (Join-Path $WorkDir "xray\g2ray_batch_policy_test.go")
+git -C $WorkDir apply --check $AndroidControllerPatch
+if ($LASTEXITCODE -ne 0) {
+    throw "The pinned libXray source no longer accepts the Android controller patch."
+}
+git -C $WorkDir apply $AndroidControllerPatch
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not apply the Android controller patch."
+}
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "fixtures\libxray_route_test.go") -Destination (Join-Path $WorkDir "xray\g2ray_route_test.go")
 Push-Location $WorkDir
 try {
     go mod edit '-replace=github.com/xtls/xray-core=../Xray-core'
@@ -240,20 +249,12 @@ try {
     }
     go test ./nodep ./xray -run TestG2Ray -count=1
     if ($LASTEXITCODE -ne 0) {
-        throw "The patched native measurement failed its HTTP status, redirect, timeout or cancellation fixtures."
+        throw "The patched native measurement or route-switch fixtures failed."
     }
 } finally {
     Pop-Location
 }
 
-git -C $WorkDir apply --check $AndroidControllerPatch
-if ($LASTEXITCODE -ne 0) {
-    throw "The pinned libXray source no longer accepts the Android controller patch."
-}
-git -C $WorkDir apply $AndroidControllerPatch
-if ($LASTEXITCODE -ne 0) {
-    throw "Could not apply the Android controller patch."
-}
 $androidWrapper = Join-Path $WorkDir "android_wrapper.go"
 if (-not (Test-Path -LiteralPath $androidWrapper -PathType Leaf)) {
     throw "The pinned libXray source is missing android_wrapper.go after patching."

@@ -82,12 +82,14 @@ object XrayConfigBuilder {
         tunFd: Int? = null,
         fallbackProfiles: List<G2RayProfile> = emptyList(),
         routingPolicy: RoutingPolicy = RoutingPolicy(),
-        assetDirectory: String? = null
+        assetDirectory: String? = null,
+        standbyProfile: G2RayProfile? = null
     ): String {
         require(healthSocksPort in 1..65535) { "Health SOCKS port must be valid" }
         val root = JSONObject()
         val routeProfiles = compatibleRouteProfiles(profile, fallbackProfiles)
-        val balancedRoutes = routeProfiles.size > 1
+        val observePrimaryRoutes = routeProfiles.size > 1
+        val balancedRoutes = observePrimaryRoutes || standbyProfile != null
         val customRules = routingPolicy.activeRules
         val sniffForRouting = routingPolicy.hasDomainBypass || customRules.isNotEmpty()
 
@@ -137,9 +139,9 @@ object XrayConfigBuilder {
         })
 
         root.put("outbounds", JSONArray().apply {
-            routeProfiles.forEachIndexed { index, routeProfile ->
+            fun addProxy(routeProfile: G2RayProfile, tag: String) {
                 put(buildVlessOutbound(routeProfile, dpiCompatibilityEnabled).apply {
-                    put("tag", if (balancedRoutes) "$PROXY_OUTBOUND_PREFIX$index" else "proxy")
+                    put("tag", tag)
                     // XHTTP already manages its own multiplexing. Keep classic Mux
                     // disabled to avoid stream contention and configuration drift.
                     put("mux", JSONObject().apply {
@@ -148,6 +150,12 @@ object XrayConfigBuilder {
                     })
                 })
             }
+            routeProfiles.forEachIndexed { index, routeProfile ->
+                addProxy(routeProfile, if (balancedRoutes) "$PROXY_OUTBOUND_PREFIX$index" else "proxy")
+            }
+            // Outside the "proxy-" prefix: never probe or select an inactive
+            // peer. Only the native balancer override can route traffic here.
+            standbyProfile?.let { addProxy(it, "g2ray-standby") }
             // There is no direct egress unless the user opted in to bypass.
             if (routingPolicy.hasDomainBypass || customRules.any { it.action == RoutingAction.Direct }) put(JSONObject().apply {
                 put("tag", "bypass")
@@ -166,7 +174,7 @@ object XrayConfigBuilder {
             })
         })
 
-        if (balancedRoutes) {
+        if (observePrimaryRoutes) {
             root.put("observatory", JSONObject().apply {
                 put("subjectSelector", JSONArray().put(PROXY_OUTBOUND_PREFIX))
                 put("probeURL", "https://cp.cloudflare.com/generate_204")
@@ -184,10 +192,14 @@ object XrayConfigBuilder {
                 put("balancers", JSONArray().put(JSONObject().apply {
                     put("tag", PROXY_BALANCER_TAG)
                     put("selector", JSONArray().put(PROXY_OUTBOUND_PREFIX))
-                    put("strategy", JSONObject().put("type", "leastPing"))
-                    // Observatory starts asynchronously. Keep the user's selected
-                    // route usable until the first concurrent probe set completes.
-                    put("fallbackTag", "${PROXY_OUTBOUND_PREFIX}0")
+                    if (observePrimaryRoutes) {
+                        put("strategy", JSONObject().put("type", "leastPing"))
+                        put("fallbackTag", "${PROXY_OUTBOUND_PREFIX}0")
+                    } else {
+                        // Exactly one eligible primary. No observatory or fallback
+                        // tag (Xray requires an observatory if fallback is set).
+                        put("strategy", JSONObject().put("type", "random"))
+                    }
                 }))
             }
             put("rules", JSONArray().apply {

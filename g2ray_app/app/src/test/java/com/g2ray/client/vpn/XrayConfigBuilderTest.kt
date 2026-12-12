@@ -14,6 +14,53 @@ import org.robolectric.RobolectricTestRunner
 @RunWith(RobolectricTestRunner::class)
 class XrayConfigBuilderTest {
     @Test
+    fun pairedStandbyIsNeverSelectedByOrdinaryBalancingOrHealthProbes() {
+        val primary = testXhttpProfile().copy(address = "203.0.113.1")
+        val standby = primary.copy(address = "203.0.113.2", sni = "standby.example.com")
+        for (engine in ActiveVpnEngine.entries) for (balanced in listOf(false, true)) {
+            val config = JSONObject(XrayConfigBuilder.buildVpnConfig(
+                primary, engine = engine, standbyProfile = standby,
+                fallbackProfiles = if (balanced) listOf(primary.copy(address = "203.0.113.3")) else emptyList(),
+                routingPolicy = RoutingPolicy(false, listOf("cloudflare.com"))
+            ))
+            val outbounds = config.getJSONArray("outbounds")
+            val peer = outbounds.getJSONObject(if (balanced) 2 else 1)
+            assertEquals("g2ray-standby", peer.getString("tag"))
+            assertFalse(peer.getJSONObject("mux").getBoolean("enabled"))
+            assertEquals("proxy-0", outbounds.getJSONObject(0).getString("tag"))
+            val routing = config.getJSONObject("routing")
+            val balancer = routing.getJSONArray("balancers").getJSONObject(0)
+            assertEquals("proxy-balancer", balancer.getString("tag"))
+            assertEquals("""["proxy-"]""", balancer.getJSONArray("selector").toString())
+            assertEquals(if (balanced) "leastPing" else "random", balancer.getJSONObject("strategy").getString("type"))
+            assertEquals(balanced, balancer.has("fallbackTag"))
+            assertEquals(balanced, config.has("observatory"))
+            if (balanced) assertEquals("""["proxy-"]""", config.getJSONObject("observatory")
+                .getJSONArray("subjectSelector").toString())
+            val rules = routing.getJSONArray("rules")
+            assertEquals("dns-out", rules.getJSONObject(0).getString("outboundTag"))
+            assertEquals("bypass", rules.getJSONObject(3).getString("outboundTag"))
+            assertEquals("block", rules.getJSONObject(4).getString("outboundTag"))
+            for (i in listOf(1, 2) + (5 until rules.length())) {
+                assertEquals("proxy-balancer", rules.getJSONObject(i).getString("balancerTag"))
+            }
+        }
+    }
+
+    @Test
+    fun loadedRoutePairRequiresBothOriginalAccountsAndExactProfilesInEitherDirection() {
+        val primary = testXhttpProfile()
+        val backup = primary.copy(address = "203.0.113.2", sni = "backup.example.com")
+        val pair = LoadedStandbyPair("p", primary, CodespaceStandby("b", "backup", "B", backup))
+        assertEquals(true, pair.direction("p", primary, "b", backup))
+        assertEquals(false, pair.direction("b", backup, "p", primary))
+        assertEquals(null, pair.direction("q", primary, "b", backup))
+        assertEquals(null, pair.direction("p", primary, "c", backup))
+        assertEquals(null, pair.direction("p", primary, "b", backup.copy(path = "/new")))
+        assertEquals(null, pair.direction("b", backup, "p", primary.copy(uuid = "changed")))
+    }
+
+    @Test
     fun overlappingDomainBypassesNeverCertifyADirectHealthReply() {
         val selected = testXhttpProfile().copy(address = "203.0.113.1")
         for (engine in ActiveVpnEngine.entries) for (balanced in listOf(false, true)) {

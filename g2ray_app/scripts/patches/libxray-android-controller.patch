@@ -66,3 +66,107 @@ index b7f3d39..4ce62a6 100644
 +		})
  	})
  }
+diff --git a/invoke.go b/invoke.go
+--- a/invoke.go
++++ b/invoke.go
+@@ -56,4 +56,12 @@ func Invoke(requestJSON string) string {
+ 	case LibXrayMethodStopXray:
+ 		return encodeInvokeNoDataResponse(xray.StopXray())
++	case "g2rayWarmStandby":
++		return encodeInvokeNoDataResponse(xray.WarmG2RayRoute(true))
++	case "g2rayWarmPrimary":
++		return encodeInvokeNoDataResponse(xray.WarmG2RayRoute(false))
++	case "g2rayUseStandby":
++		return encodeInvokeNoDataResponse(xray.SelectG2RayStandby(true))
++	case "g2rayUsePrimary":
++		return encodeInvokeNoDataResponse(xray.SelectG2RayStandby(false))
+ 	case LibXrayMethodXrayVersion:
+ 		return encodeInvokeResponse(&XrayVersionResponse{Version: xray.XrayVersion()}, nil)
+diff --git a/xray/g2ray_route.go b/xray/g2ray_route.go
+new file mode 100644
+--- /dev/null
++++ b/xray/g2ray_route.go
+@@ -0,0 +1,83 @@
++package xray
++
++import (
++	"context"
++	"crypto/tls"
++	"errors"
++	"net"
++	"time"
++
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/core"
++	"github.com/xtls/xray-core/features/outbound"
++	"github.com/xtls/xray-core/features/routing"
++)
++
++const (
++	g2rayBalancer = "proxy-balancer"
++	g2rayPrimary  = "proxy-0"
++	g2rayStandby  = "g2ray-standby"
++)
++
++// Only the two preconfigured routes can be selected. Never add/remove live
++// handlers or expose a management listener.
++func g2rayRouter() (routing.BalancerOverrider, error) {
++	if coreServer == nil || !coreServer.IsRunning() {
++		return nil, errors.New("core is not running")
++	}
++	manager, ok := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
++	if !ok || manager.GetHandler(g2rayPrimary) == nil || manager.GetHandler(g2rayStandby) == nil {
++		return nil, errors.New("paired outbounds unavailable")
++	}
++	router, ok := coreServer.GetFeature(routing.RouterType()).(routing.BalancerOverrider)
++	if !ok {
++		return nil, errors.New("no balancer override")
++	}
++	return router, nil
++}
++
++func SelectG2RayStandby(standby bool) error {
++	coreServerMu.Lock()
++	defer coreServerMu.Unlock()
++	router, err := g2rayRouter()
++	if err != nil {
++		return err
++	}
++	from, to := g2rayStandby, ""
++	if standby {
++		from, to = to, from
++	}
++	current, err := router.GetOverrideTarget(g2rayBalancer)
++	if err != nil || current != from {
++		return errors.New("unexpected active route")
++	}
++	return router.SetOverrideTarget(g2rayBalancer, to)
++}
++
++func dialG2RayRoute(ctx context.Context, standby bool, dest xnet.Destination) (net.Conn, error) {
++	coreServerMu.Lock()
++	defer coreServerMu.Unlock()
++	if _, err := g2rayRouter(); err != nil {
++		return nil, err
++	}
++	tag := g2rayPrimary
++	if standby {
++		tag = g2rayStandby
++	}
++	return core.Dial(session.SetForcedOutboundTagToContext(ctx, tag), coreServer, dest)
++}
++
++// Warm XHTTP before changing the default. This is never the proof used to
++// stop a workspace: Android must still verify a fresh request over the VPN.
++func WarmG2RayRoute(standby bool) error {
++	const host = "cp.cloudflare.com"
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++	conn, err := dialG2RayRoute(ctx, standby, xnet.TCPDestination(xnet.DomainAddress(host), 443))
++	if err != nil {
++		return err
++	}
++	defer conn.Close()
++	return tls.Client(conn, &tls.Config{ServerName: host}).HandshakeContext(ctx)
++}

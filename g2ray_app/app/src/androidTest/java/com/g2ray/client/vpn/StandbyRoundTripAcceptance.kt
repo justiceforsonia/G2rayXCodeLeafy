@@ -11,8 +11,10 @@ import com.g2ray.client.network.GitHubCodespaceResponse
 import com.g2ray.client.network.GitHubCodespaceStopApiService
 import com.g2ray.client.network.GitHubCodespacesApiService
 import com.g2ray.client.network.GitHubNetwork
+import com.g2ray.client.network.confirmsStoppedCodespace
 import java.io.IOException
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,7 +29,8 @@ import retrofit2.Response
 /**
  * Instrumentation only. Shorten just the local estimate for one unchanged idle
  * session. Both routes, provider operations, health proofs and the TUN are real.
- * Refuse a second reset, a standby mutation, or a change in developer activity.
+ * Refuse a second reset or a change in developer activity. Cold mode also
+ * permits exactly one acknowledged standby start and post-handback stop.
  */
 internal class StandbyRoundTripAcceptance(
     private val service: G2RayVpnService,
@@ -61,12 +64,27 @@ internal class StandbyRoundTripAcceptance(
         }
     }
 
-    suspend fun run(primaryToken: String, checkBackup: () -> Unit, probe: () -> String) = coroutineScope {
+    suspend fun run(
+        primaryToken: String,
+        coldStandbyToken: String?,
+        checkBackup: () -> Unit,
+        checkHandback: () -> Unit,
+        probe: () -> String,
+        freshProbe: () -> String
+    ) = coroutineScope {
         check(route() == "primary" && read("standbyHandoffJob") == null)
         val api = GitHubNetwork.createApiService(false, SocketProtector::protectControlPlane, SocketProtector::lookupControlPlane)
         val realStop = GitHubNetwork.createStopApiService(false, SocketProtector::protectControlPlane, SocketProtector::lookupControlPlane)
         val anchor = requireNotNull(GitHubCodespaceCoordinator(api).readIdleStatus(primaryName, primaryToken))
         check(anchor.name == primaryName && anchor.state == "Available" && anchor.pending_operation == false)
+        suspend fun requireStandbyStopped(token: String) {
+            val status = GitHubCodespaceCoordinator(api).readIdleStatus(backup.codespaceName, token)
+            check(status.confirmsStoppedCodespace(backup.codespaceName)) { "Standby shutdown not confirmed" }
+        }
+        if (coldStandbyToken != null) {
+            requireStandbyStopped(coldStandbyToken)
+            report("event=cold_standby_initial shutdown_confirmed=true")
+        }
         val ageMs = System.currentTimeMillis() - Instant.parse(requireNotNull(anchor.last_used_at)).toEpochMilli()
         val shortened = (ageMs / 60_000L).toInt() + 3
         require(shortened in 5..(requireNotNull(anchor.idle_timeout_minutes) - 5)) {
@@ -75,6 +93,10 @@ internal class StandbyRoundTripAcceptance(
         val near = anchor.copy(idle_timeout_minutes = shortened)
         val stopCount = AtomicInteger()
         val startCount = AtomicInteger()
+        val peerStart = AtomicBoolean()
+        val peerAck = AtomicBoolean()
+        val peerStop = AtomicBoolean()
+        val socksPort = requireNotNull((read("core") as XrayCoreManager).activeSocksPort())
         val observations = AtomicInteger()
         val approvals = AtomicInteger()
         val first = SystemClock.elapsedRealtime()
@@ -92,6 +114,18 @@ internal class StandbyRoundTripAcceptance(
             }
 
             override suspend fun startCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
+                if (codespaceName == backup.codespaceName) {
+                    check(coldStandbyToken != null && route() == "primary" && stopCount.get() == 0)
+                    requireStandbyStopped(coldStandbyToken)
+                    check(peerStart.compareAndSet(false, true))
+                    report("event=standby_start t_ms=${elapsed()}")
+                    val response = api.startCodespace(codespaceName, authorization)
+                    val body = response.body()
+                    peerAck.set(response.isSuccessful && body?.name == codespaceName &&
+                        body.state.equals("starting", ignoreCase = true))
+                    report("event=standby_start_reply http=${response.code()} acknowledged=${peerAck.get()} t_ms=${elapsed()}")
+                    return response
+                }
                 check(codespaceName == primaryName && stopCount.get() == 1 && startCount.incrementAndGet() == 1)
                 report("event=primary_start t_ms=${elapsed()}")
                 return api.startCodespace(codespaceName, authorization)
@@ -99,7 +133,16 @@ internal class StandbyRoundTripAcceptance(
         }
         val gatedStop = object : GitHubCodespaceStopApiService {
             override suspend fun stopCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
+                if (codespaceName == backup.codespaceName) {
+                    check(coldStandbyToken != null && peerAck.get() && stopCount.get() == 1 && startCount.get() == 1)
+                    check(route() == "primary")
+                    checkHandback()
+                    check(route() == "primary" && peerStop.compareAndSet(false, true))
+                    report("event=standby_stop primary_exit_verified=true t_ms=${elapsed()}")
+                    return realStop.stopCodespace(codespaceName, authorization)
+                }
                 check(codespaceName == primaryName && route() == "standby" && approvals.get() >= 2)
+                check(coldStandbyToken == null || peerAck.get()) { "Not risking a reset with ambiguous standby ownership" }
                 checkBackup()
                 check(api.getCodespace(primaryName, authorization).body() == anchor && route() == "standby")
                 check(stopCount.incrementAndGet() == 1)
@@ -113,21 +156,23 @@ internal class StandbyRoundTripAcceptance(
         val originalStop = stopDelegate.get(service)
         val timer = read("codespaceIdleWakeTimer") as CodespaceIdleWakeTimer
         val target = IdleWakeTarget(read("activeLifecycleToken") as Long, primaryAccount, primaryName)
-        val monitor = launch(Dispatchers.IO) {
+        fun monitor(kind: String, request: () -> String) = launch(Dispatchers.IO) {
             while (isActive) {
                 val before = route()
                 val start = elapsed()
                 val result = try {
-                    probe()
-                    observations.incrementAndGet()
+                    request()
+                    if (kind == "round_trip_https") observations.incrementAndGet()
                     "ok"
                 } catch (error: IOException) {
                     error.javaClass.simpleName
                 }
-                report("event=round_trip_https start_ms=$start end_ms=${elapsed()} result=$result from=$before to=${route()}")
+                report("event=$kind start_ms=$start end_ms=${elapsed()} result=$result from=$before to=${route()}")
                 delay(300L)
             }
         }
+        val retained = monitor("round_trip_https", probe)
+        val fresh = monitor("fresh_https", freshProbe)
         var active: Job? = null
         try {
             withTimeout(15_000L) { while (observations.get() < 3) delay(100L) }
@@ -146,6 +191,12 @@ internal class StandbyRoundTripAcceptance(
             val returned = observations.get()
             withTimeout(15_000L) { while (observations.get() < returned + 3) delay(100L) }
             check(!operation.isCancelled && stopCount.get() == 1 && startCount.get() == 1 && route() == "primary")
+            if (coldStandbyToken != null) {
+                check(peerStart.get() && peerAck.get() && peerStop.get())
+                requireStandbyStopped(coldStandbyToken)
+                report("event=cold_standby_final shutdown_confirmed=true t_ms=${elapsed()}")
+            }
+            report("event=core_continuity same_listener=${socksPort == (read("core") as XrayCoreManager).activeSocksPort()}")
             report("event=round_trip_complete tun_retained=true stops=1 starts=1 t_ms=${elapsed()}")
         } finally {
             active?.cancel()
@@ -154,7 +205,8 @@ internal class StandbyRoundTripAcceptance(
                 delegate.set(service, original)
                 stopDelegate.set(service, originalStop)
             }
-            monitor.cancelAndJoin()
+            retained.cancelAndJoin()
+            fresh.cancelAndJoin()
         }
     }
 }

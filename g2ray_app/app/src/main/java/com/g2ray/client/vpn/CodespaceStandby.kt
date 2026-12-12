@@ -15,6 +15,20 @@ internal data class CodespaceStandby(
     val profile: G2RayProfile
 )
 
+// Bound to a single loaded core, never persisted. Either profile may have
+// changed since startup, even if the two account IDs are unchanged.
+internal class LoadedStandbyPair(
+    private val primaryId: String,
+    private val primary: G2RayProfile,
+    private val backup: CodespaceStandby
+) {
+    fun direction(fromId: String, from: G2RayProfile, toId: String, to: G2RayProfile): Boolean? = when {
+        fromId == primaryId && from == primary && toId == backup.accountId && to == backup.profile -> true
+        fromId == backup.accountId && from == backup.profile && toId == primaryId && to == primary -> false
+        else -> null
+    }
+}
+
 // A failing tunnel can lose its listener long before GitHub finishes shutting down.
 // This authorizes trying an existing route only, never sending a start or stop.
 internal fun GitHubCodespaceResponse?.allowsRunningStandby(expectedName: String): Boolean =

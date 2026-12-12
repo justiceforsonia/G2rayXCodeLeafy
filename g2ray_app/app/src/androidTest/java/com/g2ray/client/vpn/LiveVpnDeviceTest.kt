@@ -832,8 +832,11 @@ class LiveVpnDeviceTest {
             accountId, primary, profile, settings.standbyAccountId, repo.accounts.value, repo.profiles.value
         ))
         require(secondary == backup.codespaceName && secondary != primary)
+        val coldToken = if (args.getString("coldStandby") == "true") {
+            requireNotNull(repo.enabledApiKey(backup.accountId, ApiKeyKind.GITHUB_TOKEN)?.encryptedValue)
+        } else null
         var standbyExit: String? = null
-        runLiveTest(standbyControl = backup, acceptanceCheck = { _, client ->
+        if (coldToken == null) runLiveTest(standbyControl = backup, acceptanceCheck = { _, client ->
             standbyExit = observeIpv4Egress(client).ip
             report("event=standby_control_verified")
         })
@@ -847,18 +850,31 @@ class LiveVpnDeviceTest {
             val probe = client.newBuilder().callTimeout(4, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(false).connectionPool(ConnectionPool(1, 20, TimeUnit.SECONDS)).build()
             val initialExit = observeIpv4Egress(probe).ip
-            report("event=round_trip_control distinct_exits=${initialExit != standbyExit}")
+            val fresh = probe.newBuilder().connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS)).build()
+            val control = fresh.newBuilder().connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
+                .callTimeout(8, TimeUnit.SECONDS).build()
+            report("event=round_trip_control cold=${coldToken != null} numeric_peer=${SocketProtector.isNumericAddress(backup.profile.address)}")
             try {
                 StandbyRoundTripAcceptance(
                     requireNotNull(SocketProtector.vpnService), context.getSystemService(ConnectivityManager::class.java),
                     accountId, primary, profile, backup, ::report
                 ).run(
                     primaryToken = requireNotNull(selectedWakeRequest(context).githubToken),
+                    coldStandbyToken = coldToken,
                     checkBackup = {
-                        probe.connectionPool.evictAll()
-                        check(observeIpv4Egress(probe).ip == standbyExit) { "Standby exit did not match the control" }
+                        val liveExit = observeIpv4Egress(control).ip
+                        if (coldToken != null) {
+                            check(liveExit != initialExit) { "Cannot distinguish standby from initial exit" }
+                            standbyExit = liveExit
+                        } else check(liveExit == standbyExit) { "Standby exit did not match the control" }
                     },
-                    probe = { observeIpv4Egress(probe).ip }
+                    checkHandback = {
+                        check(standbyExit != null && observeIpv4Egress(control).ip != standbyExit) {
+                            "Cannot distinguish restored primary from standby exit"
+                        }
+                    },
+                    probe = { observeIpv4Egress(probe).ip },
+                    freshProbe = { observeIpv4Egress(fresh).ip }
                 )
                 client.connectionPool.evictAll()
                 val finalExit = observeIpv4Egress(client).ip

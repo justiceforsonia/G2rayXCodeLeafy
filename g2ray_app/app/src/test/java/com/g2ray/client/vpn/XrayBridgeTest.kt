@@ -11,6 +11,21 @@ import org.robolectric.RobolectricTestRunner
 @RunWith(RobolectricTestRunner::class)
 class XrayBridgeTest {
     @Test
+    fun pairedRouteCallsUseFixedMethodsAndFailClosedOnOlderBridges() {
+        val modern = ReflectionXrayBridge(ModernLibXray::class.java)
+        for (standby in listOf(true, false)) {
+            val destination = if (standby) "Standby" else "Primary"
+            assertTrue(modern.warmPairedRoute(standby))
+            assertEquals("g2rayWarm$destination", org.json.JSONObject(ModernLibXray.lastRequest!!).getString("method"))
+            assertTrue(modern.selectPairedRoute(standby))
+            assertEquals("g2rayUse$destination", org.json.JSONObject(ModernLibXray.lastRequest!!).getString("method"))
+        }
+        val legacy = ReflectionXrayBridge(Any::class.java)
+        assertFalse(legacy.warmPairedRoute(true))
+        assertFalse(legacy.selectPairedRoute(false))
+    }
+
+    @Test
     fun invokePingResponse_parsesStructuredDelayObject() {
         val result = XrayPingResult.fromJson(
             """{"success":true,"data":{"delay":321},"error":""}"""

@@ -123,6 +123,7 @@ jobs:
             --profile balanced --loopback-baseline --idle-seconds 0
           cp g2ray_app/scripts/fixtures/libxray_measure_status_test.go "$tmp/libxray-src/nodep/g2ray_measure_status_test.go"
           cp g2ray_app/scripts/fixtures/libxray_batch_policy_test.go "$tmp/libxray-src/xray/g2ray_batch_policy_test.go"
+          cp g2ray_app/scripts/fixtures/libxray_route_test.go "$tmp/libxray-src/xray/g2ray_route_test.go"
           cd "$tmp/libxray-src"
           go mod edit -replace=github.com/xtls/xray-core=../Xray-core
           [[ "$(go list -m -f '{{.Replace.Dir}}' github.com/xtls/xray-core)" == "$tmp/Xray-core" ]]

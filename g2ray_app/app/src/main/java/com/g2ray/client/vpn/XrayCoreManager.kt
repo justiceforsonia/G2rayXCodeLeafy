@@ -864,7 +864,8 @@ class XrayCoreManager : TunnelCore {
         ipv4Only: Boolean = false,
         dpiCompatibilityEnabled: Boolean = false,
         fallbackProfiles: List<G2RayProfile> = emptyList(),
-        routingPolicy: RoutingPolicy = RoutingPolicy()
+        routingPolicy: RoutingPolicy = RoutingPolicy(),
+        standbyProfile: G2RayProfile? = null
     ) {
         startupRetryAllowed = true
         if (!bridge.isAvailable()) {
@@ -918,6 +919,7 @@ class XrayCoreManager : TunnelCore {
                     tunFd = tunFd.takeIf { engine == ActiveVpnEngine.XrayNative },
                     fallbackProfiles = fallbackProfiles,
                     routingPolicy = routingPolicy,
+                    standbyProfile = standbyProfile,
                     // invoke(runXrayFromJson) does not have a data-directory field.
                     assetDirectory = datDir.takeIf { RoutingGeoData.isRequired(routingPolicy) }
                 )
@@ -973,6 +975,12 @@ class XrayCoreManager : TunnelCore {
     }
 
     fun activeSocksPort(): Int? = healthSocksPort
+
+    internal fun warmPairedRoute(standby: Boolean): Boolean =
+        nativeLease != null && _state.value == TunnelCoreState.Connected && bridge.warmPairedRoute(standby)
+
+    internal fun selectPairedRoute(standby: Boolean): Boolean =
+        nativeLease != null && _state.value == TunnelCoreState.Connected && bridge.selectPairedRoute(standby)
 
     private fun logCoreStartupPhase(phase: String, engine: ActiveVpnEngine, startedAt: Long, success: Boolean) {
         if (BuildConfig.DEBUG) {

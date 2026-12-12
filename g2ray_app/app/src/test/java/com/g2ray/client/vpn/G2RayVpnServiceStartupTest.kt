@@ -1222,6 +1222,48 @@ class G2RayVpnServiceStartupTest {
     }
 
     @Test
+    fun optionalStandbyNeedsCredentialsAndInvalidPeerCannotBreakPrimaryStartup() = runTest {
+        withRejectedConfigService { service, tun, bridge ->
+            val store = InMemorySecureStore()
+            val repo = AccountRepository(store)
+            val primary = repo.addAccount("Primary", "", "fixture-primary", wakeMode = CodespaceWakeMode.GITHUB_DIRECT)
+            val peer = repo.addAccount("Standby", "", "fixture-backup")
+            repo.addApiKey(primary.id, "Primary", "fixture-key", kind = ApiKeyKind.GITHUB_TOKEN)
+            val selected = profile(origin = "fixture-primary-443.app.github.dev")
+            val backup = profile("203.0.113.3", origin = "fixture-backup-443.app.github.dev")
+            val saved = repo.importProfile(primary.id, "Primary", selected.rawUri, selected)
+            repo.importProfile(peer.id, "Peer", backup.rawUri, backup)
+            repo.selectProfile(saved.id)
+            val preferences = VpnEnginePreferences(store).apply { setStandbyAccountId(peer.id) }
+            setField(service, "vpnPreferences\$delegate", lazyOf(preferences))
+            setField(service, "accountRepository\$delegate", lazyOf(repo))
+            setField(service, "activeAccountId", primary.id)
+            setField(service, "activeProfile", selected)
+            setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                override suspend fun probe() = RunningRouteResult(true)
+            })
+            val preload = G2RayVpnService::class.java.getDeclaredMethod(
+                "standbyForCore", G2RayProfile::class.java, Long::class.javaPrimitiveType
+            ).apply { isAccessible = true }
+            assertNull(preload.invoke(service, selected, 0L))
+            repo.addApiKey(peer.id, "Peer", "fixture-key-2", kind = ApiKeyKind.GITHUB_TOKEN)
+            assertEquals(backup, (preload.invoke(service, selected, 0L) as CodespaceStandby).profile)
+            setField(service, "diagnosticLifecycleToken", 0L)
+            assertNull(preload.invoke(service, selected, 0L))
+            setField(service, "diagnosticLifecycleToken", null)
+            bridge.rejectedAddresses = emptySet()
+            bridge.rejectStandby = true
+            val result = withContext(Dispatchers.Default) {
+                invokeRoute(service, "startEngineAndVerify", selected, tun, ActiveVpnEngine.XrayNative, 0L, null)
+            }
+            assertTrue(result.success)
+            assertEquals(listOf(selected.address, selected.address), bridge.addresses)
+            assertNull(G2RayVpnService::class.java.getDeclaredField("loadedStandbyPair")
+                .apply { isAccessible = true }.get(service))
+        }
+    }
+
+    @Test
     fun sameCodespaceAliasesAndDisagreeingHttpHostsCannotBeStandby() = runTest {
         val repository = AccountRepository(InMemorySecureStore())
         val primary = repository.addAccount("Primary", "", "fixture-primary")
@@ -1414,6 +1456,7 @@ class G2RayVpnServiceStartupTest {
         var starts = 0
         val addresses = mutableListOf<String>()
         var rejectedAddresses: Set<String>? = null
+        var rejectStandby = false
         var rejectionError = "infra/conf: Failed to build transport config"
         var running = false
         override fun isAvailable() = true
@@ -1427,7 +1470,8 @@ class G2RayVpnServiceStartupTest {
             val address = JSONObject(base64Request).getJSONArray("outbounds").getJSONObject(0)
                 .getJSONObject("settings").getJSONArray("vnext").getJSONObject(0).getString("address")
             addresses += address
-            running = rejectedAddresses?.contains(address) == false
+            running = rejectedAddresses?.contains(address) == false &&
+                !(rejectStandby && base64Request.contains("g2ray-standby"))
             return XrayCallResult(running, if (running) null else rejectionError)
         }
         override fun ping(base64Request: String): XrayPingResult = error("Unexpected ping")
