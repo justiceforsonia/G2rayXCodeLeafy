@@ -653,9 +653,12 @@ class G2RayViewModel internal constructor(
             activeProfileId: String?,
             routeReady: Boolean
         ): AppConnectionState {
-            // A wake/discovery update cannot verify or release a retained TUN.
-            // Keep the service's blocked status visible until an actual retry.
-            if (previous.tunnelState == TunnelState.Blocked) return previous
+            // A manual wake describes the saved selection, not necessarily the
+            // live route. Only the service can report a running or retained TUN.
+            when (previous.tunnelState) {
+                TunnelState.Starting, TunnelState.Connected, TunnelState.Stopping, TunnelState.Blocked -> return previous
+                else -> Unit
+            }
             return previous.copy(
                 routeState = routeState,
                 message = message,
@@ -1022,7 +1025,7 @@ class G2RayViewModel internal constructor(
                                 routeReady = true
                             )
                         } else {
-                            _statusMessage.value = "Codespace is available. Start VPN to verify the selected route."
+                            _statusMessage.value = "Codespace is available. Wake alone does not verify the VPN route."
                             publishRouteState(
                                 routeState = RouteState.Settling,
                                 message = "Codespace available; route verification pending",

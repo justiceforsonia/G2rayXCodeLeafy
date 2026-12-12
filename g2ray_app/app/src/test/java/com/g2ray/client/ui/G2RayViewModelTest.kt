@@ -169,9 +169,33 @@ class G2RayViewModelTest {
         assertEquals(9000, updated.totalRxBytes)
         assertEquals(8000, updated.totalTxBytes)
         assertEquals("profile-1", updated.activeProfileId)
-        assertEquals("account-2", updated.activeAccountId)
-        assertFalse(updated.routeReady)
+        assertEquals("old-account", updated.activeAccountId)
+        assertTrue(updated.routeReady)
         assertTrue(updated.tunnelVerified)
+        assertEquals(previous, updated)
+    }
+
+    @Test
+    fun manualWakeDoesNotReplaceStandbyOrHandoffButDoesUpdateDisconnectedUi() {
+        for (state in listOf(TunnelState.Starting, TunnelState.Connected, TunnelState.Stopping)) {
+            val running = AppConnectionState(
+                RouteState.Settling, state, "Standby in use", "standby", "standby-profile"
+            )
+            for (event in listOf(RouteState.Waking, RouteState.Ready, RouteState.Error)) {
+                val result = G2RayViewModel.mergeRouteStateVisibleForTesting(
+                    running, event, "Primary update", "primary", "primary-profile", event == RouteState.Ready
+                )
+                assertEquals(running, result)
+            }
+        }
+        val idle = AppConnectionState(RouteState.Unknown, TunnelState.Disconnected, "Disconnected")
+        val updated = G2RayViewModel.mergeRouteStateVisibleForTesting(
+            idle, RouteState.Waking, "Waking primary", "primary", "primary-profile", false
+        )
+        assertEquals(RouteState.Waking, updated.routeState)
+        assertEquals("primary", updated.activeAccountId)
+        assertEquals("primary-profile", updated.activeProfileId)
+        assertFalse(updated.tunnelVerified)
     }
 
     @Test

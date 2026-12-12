@@ -2578,14 +2578,19 @@ class G2RayVpnService : VpnService() {
         scope.launch {
             if (!isTunnelCurrent(target.lifecycleToken, tun) || waitingForUnderlyingNetwork) return@launch
             if (!codespaceIdleWakeTimer.beginObservation(target, SystemClock.elapsedRealtime())) return@launch
-            val status = githubCoordinator.readIdleStatus(target.codespaceName, githubToken) ?: return@launch
+            val status = githubCoordinator.readIdleStatus(target.codespaceName, githubToken)
             synchronized(this@G2RayVpnService) {
                 // Lifecycle and account bind this metadata; LTE/Wi-Fi handoffs do not invalidate it.
                 if (isTunnelCurrent(target.lifecycleToken, tun)) {
                     val currentWake = activeWakeRecoveryConfig() ?: return@synchronized
                     val currentProfile = activeProfile ?: return@synchronized
                     if (idleWakeTarget(currentProfile, target.lifecycleToken, currentWake) == target) {
-                        codespaceIdleWakeTimer.observe(target, status, System.currentTimeMillis(), SystemClock.elapsedRealtime())
+                        val nowMs = SystemClock.elapsedRealtime()
+                        if (status != null) codespaceIdleWakeTimer.observe(target, status, System.currentTimeMillis(), nowMs)
+                        if (BuildConfig.DEBUG) {
+                            val remaining = codespaceIdleWakeTimer.confirmedRemainingMs(target, nowMs)
+                            Log.i("G2RayVpnService", "idle_read received=${status != null} remaining_ms=$remaining")
+                        }
                     }
                 }
             }
@@ -2690,6 +2695,14 @@ class G2RayVpnService : VpnService() {
                 )
             }
 
+            fun publishHandoffStatus(phase: StandbyBackupPhase, message: String) {
+                if (BuildConfig.DEBUG) Log.i("G2RayVpnService", "standby_phase=$phase returning=$runningOnStandby")
+                if (message.isNotBlank() && !needsRecoveryAfterRollbackFailure && currentOperation()) {
+                    updateNotification(message)
+                    VpnStateRepository.state.update { it.copy(message = message) }
+                }
+            }
+
             suspend fun preparePeerCodespace(peer: StandbyBackupCandidate): BackupPreparationOutcome {
                 if (!currentOperation() || (!runningOnStandby && !primaryStillIdle())) {
                     return BackupPreparationOutcome.NotStarted
@@ -2704,6 +2717,7 @@ class G2RayVpnService : VpnService() {
                 )
                 val startConfirmed = outcome.startProvenance == GitHubStartProvenance.START_SENT_ACKNOWLEDGED
                 val startAmbiguous = outcome.startProvenance == GitHubStartProvenance.START_OUTCOME_AMBIGUOUS
+                if (BuildConfig.DEBUG) Log.i("G2RayVpnService", "standby_start=${outcome.startProvenance}")
                 if (!currentOperation()) {
                     return BackupPreparationOutcome.Cancelled(startConfirmedByHandoff = startConfirmed)
                 }
@@ -2778,6 +2792,7 @@ class G2RayVpnService : VpnService() {
                 val previousProfile = activeProfile ?: return@withLock false
                 val previousStandbyName = activeStandbyName
                 val binding = RouteBinding(targetAccountId, useLiveSiblingRoutes)
+                val swapStartedAt = SystemClock.elapsedRealtime()
                 markTunnelUnverified("Checking the replacement VPN route...")
                 needsRecoveryAfterRollbackFailure = true
                 val result = restartRouteOnce(targetProfile, tun, lifecycleToken, binding)
@@ -2791,6 +2806,10 @@ class G2RayVpnService : VpnService() {
                         activeStandbyName = targetStandbyName
                         if (markTunnelVerified(successMsg, initialGeneration)) {
                             needsRecoveryAfterRollbackFailure = false
+                            if (BuildConfig.DEBUG) {
+                                val elapsed = SystemClock.elapsedRealtime() - swapStartedAt
+                                Log.i("G2RayVpnService", "standby_swap verified=true backup=${targetStandbyName != null} elapsed_ms=$elapsed")
+                            }
                             return@withLock true
                         }
                         activeAccountId = previousAccountId
@@ -2821,12 +2840,7 @@ class G2RayVpnService : VpnService() {
                     val returnedToPrimary = StandbyBackupHandoff.executeReturnToPrimary(
                         targetPrimary = candidate,
                         callbacks = StandbyReturnToPrimaryCallbacks(
-                            onStatus = { _, message ->
-                                if (message.isNotBlank() && !needsRecoveryAfterRollbackFailure && currentOperation()) {
-                                    updateNotification(message)
-                                    VpnStateRepository.state.update { it.copy(message = message) }
-                                }
-                            },
+                            onStatus = ::publishHandoffStatus,
                             preparePrimary = { preparePeerCodespace(it) },
                             hotSwapToPrimary = { targetPrimary, successMsg ->
                                 swapActiveRoute(
@@ -2857,12 +2871,7 @@ class G2RayVpnService : VpnService() {
                         primaryProfile = currentProfile,
                         backup = candidate,
                         callbacks = StandbyHandoffCallbacks(
-                            onStatus = { _, message ->
-                                if (message.isNotBlank() && !needsRecoveryAfterRollbackFailure && currentOperation()) {
-                                    updateNotification(message)
-                                    VpnStateRepository.state.update { it.copy(message = message) }
-                                }
-                            },
+                            onStatus = ::publishHandoffStatus,
                             prepareBackup = { preparePeerCodespace(it) },
                             hotSwapToBackup = { backup, successMsg ->
                                 swapActiveRoute(
@@ -2918,6 +2927,10 @@ class G2RayVpnService : VpnService() {
                                     if (currentOperation()) codespaceIdleWakeTimer.resetForFreshCycle(
                                         target, response, System.currentTimeMillis(), SystemClock.elapsedRealtime()
                                     )
+                                    if (BuildConfig.DEBUG) {
+                                        val remaining = codespaceIdleWakeTimer.confirmedRemainingMs(target, SystemClock.elapsedRealtime())
+                                        Log.i("G2RayVpnService", "standby_reset remaining_ms=$remaining")
+                                    }
                                 }
                             },
                             stopBackupCodespace = { stopPeerCodespace(it) },

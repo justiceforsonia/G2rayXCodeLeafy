@@ -13,6 +13,7 @@ internal class CodespaceIdleWakeTimer {
         val lastUsedMs: Long,
         val minutes: Int,
         val dueMs: Long,
+        val provisional: Boolean = false,
         var claimed: Boolean = false,
         var dueProbeClaimed: Boolean = false,
         var refreshRequested: Boolean = false,
@@ -21,11 +22,15 @@ internal class CodespaceIdleWakeTimer {
 
     private var target: IdleWakeTarget? = null
     private var estimate: Estimate? = null
+    private var readAttempts = 0
+    private var retryAtMs: Long? = null
 
     @Synchronized
     fun clear() {
         target = null
         estimate = null
+        readAttempts = 0
+        retryAtMs = null
     }
 
     @Synchronized
@@ -38,18 +43,31 @@ internal class CodespaceIdleWakeTimer {
         if (target == requested) {
             estimate?.refreshRequested = true
         } else {
+            clear()
             target = requested
-            estimate = null
+        }
+        // A null, malformed or stale response never reaches the success path.
+        // Retry only on existing healthy route ticks, not via alarms or new jobs.
+        retryAtMs = when (++readAttempts) {
+            1 -> elapsedMs + 30_000L
+            2 -> elapsedMs + 120_000L
+            else -> null
         }
         return true
     }
 
     @Synchronized
-    fun needsRefresh(elapsedMs: Long): Boolean = estimate?.let { elapsedMs >= it.dueMs && !it.refreshRequested } == true
+    fun needsRefresh(elapsedMs: Long): Boolean =
+        retryAtMs?.let { elapsedMs >= it } == true ||
+            estimate?.let { elapsedMs >= it.dueMs && !it.refreshRequested } == true
 
     @Synchronized
     fun isNear(elapsedMs: Long): Boolean =
         estimate?.let { !it.claimed && elapsedMs - it.dueMs in -WINDOW_MS..WINDOW_MS } == true
+
+    @Synchronized
+    fun confirmedRemainingMs(requested: IdleWakeTarget, elapsedMs: Long): Long? =
+        estimate?.takeIf { target == requested && !it.provisional }?.let { it.dueMs - elapsedMs }
 
     /** Advance one ordinary health check to the first monitor tick at the estimate. No wake is claimed. */
     @Synchronized
@@ -91,6 +109,9 @@ internal class CodespaceIdleWakeTimer {
         if (target != requested) beginObservation(requested, elapsedMs)
         val previous = estimate
         if (previous != null && lastUsed < previous.lastUsedMs) return
+        if (previous?.provisional == true && lastUsed == previous.lastUsedMs) return
+        retryAtMs = null
+        readAttempts = 0
         if (previous != null && lastUsed == previous.lastUsedMs) {
             // Do not re-arm this window or move it on a wall-clock correction.
             estimate = previous.copy(minutes = minutes, dueMs = previous.dueMs + (minutes - previous.minutes) * 60_000L)
@@ -121,7 +142,7 @@ internal class CodespaceIdleWakeTimer {
         fresh.observe(requested, status, wallMs, elapsedMs)
         val observed = fresh.estimate ?: return false
         val current = estimate ?: return false
-        return observed.lastUsedMs == current.lastUsedMs && observed.minutes == current.minutes &&
+        return !current.provisional && observed.lastUsedMs == current.lastUsedMs && observed.minutes == current.minutes &&
             fresh.isInStandbyPrewarmWindow(requested, elapsedMs)
     }
 
@@ -132,18 +153,19 @@ internal class CodespaceIdleWakeTimer {
         wallMs: Long,
         elapsedMs: Long
     ) {
-        val previousMinutes = estimate?.minutes
-        target = requested
-        estimate = null
+        val previous = estimate?.takeIf { target == requested }
+        val minutes = status.idle_timeout_minutes?.takeIf { it in 5..240 } ?: previous?.minutes ?: DEFAULT_IDLE_MINUTES
+        clear()
+        beginObservation(requested, elapsedMs)
+        // An Available response may still describe the pre-restart session.
+        // Preserve its timestamp as a floor, never as permission to stop again.
+        estimate = Estimate(
+            lastUsedMs = previous?.lastUsedMs ?: 0L,
+            minutes = minutes,
+            dueMs = elapsedMs + minutes * 60_000L,
+            provisional = true
+        )
         observe(requested, status, wallMs, elapsedMs)
-        if (estimate == null) {
-            val minutes = status.idle_timeout_minutes?.takeIf { it in 5..240 } ?: previousMinutes ?: DEFAULT_IDLE_MINUTES
-            estimate = Estimate(
-                lastUsedMs = wallMs,
-                minutes = minutes,
-                dueMs = elapsedMs + minutes * 60_000L
-            )
-        }
     }
 
     @Synchronized

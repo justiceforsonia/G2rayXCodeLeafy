@@ -1,7 +1,9 @@
 package com.g2ray.client.vpn
 
 import com.g2ray.client.network.GitHubCodespaceResponse
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -20,6 +22,64 @@ class CodespaceIdleWakeTimerTest {
 
     private fun timer() = CodespaceIdleWakeTimer().apply {
         observe(target, initialStatus, wallMs, elapsedMs)
+    }
+
+    @Test
+    fun unavailableMetadataRetriesOnHealthyTicksOnlyAndStopsAfterSuccessOrBudget() {
+        val timer = CodespaceIdleWakeTimer()
+        assertTrue(timer.beginObservation(target, elapsedMs))
+        assertFalse(timer.needsRefresh(elapsedMs + 29_999L))
+        assertFalse(timer.beginObservation(target, elapsedMs + 1L))
+        val retry = elapsedMs + 30_000L
+        assertTrue(timer.needsRefresh(retry))
+        assertTrue(timer.beginObservation(target, retry))
+        timer.observe(target, initialStatus.copy(pending_operation = true), wallMs + 30_000L, retry)
+        assertFalse(timer.needsRefresh(retry + 30_000L))
+        assertTrue(timer.beginObservation(target, retry + 120_000L))
+        assertFalse(timer.needsRefresh(due))
+        assertFalse(timer.claimIfNear(target, due))
+        timer.clear()
+        assertFalse(timer.needsRefresh(due))
+        assertTrue(timer.beginObservation(target, elapsedMs))
+        assertTrue(timer.beginObservation(target, retry))
+        timer.observe(target, initialStatus, wallMs + 30_000L, retry)
+        assertFalse(timer.needsRefresh(retry + 120_000L))
+        assertTrue(timer.isNear(due))
+    }
+
+    @Test
+    fun missedDueRefreshCanRecoverNewActivityWithoutRearmingTheOldWindow() {
+        val timer = timer()
+        assertTrue(timer.beginObservation(target, due))
+        assertTrue(timer.claimIfNear(target, due))
+        assertTrue(timer.beginObservation(target, due + 30_000L))
+        val fresh = initialStatus.copy(last_used_at = "2030-01-01T01:20:00Z")
+        timer.observe(target, fresh, wallMs + 89 * minuteMs + 30_000L, due + 30_000L)
+        assertFalse(timer.isNear(due))
+        assertTrue(timer.isNear(due + 80 * minuteMs))
+    }
+
+    @Test
+    fun staleRestartTimestampCannotAuthorizeAnotherResetAndNewEvidenceCanCorrectTheEstimate() {
+        val timer = timer()
+        val previous = initialStatus.copy(pending_operation = false)
+        val reset = due - minuteMs
+        val resetWall = wallMs + 88 * minuteMs
+        timer.resetForFreshCycle(target, previous, resetWall, reset)
+        assertNull(timer.confirmedRemainingMs(target, reset))
+        assertFalse(timer.confirmsIdleWindow(target, previous, resetWall, reset))
+        assertFalse(timer.isNear(reset))
+        assertTrue(timer.beginObservation(target, reset + 30_000L))
+        timer.observe(target, previous, resetWall + 30_000L, reset + 30_000L)
+        assertFalse(timer.isNear(reset))
+        val fresh = previous.copy(last_used_at = "2030-01-01T01:27:55Z")
+        assertTrue(timer.beginObservation(target, reset + 150_000L))
+        timer.observe(target, fresh, resetWall + 150_000L, reset + 150_000L)
+        val later = 86 * minuteMs
+        assertEquals(175_000L, timer.confirmedRemainingMs(target, reset + later))
+        assertNull(timer.confirmedRemainingMs(target.copy(lifecycleToken = 2L), reset + later))
+        assertTrue(timer.confirmsIdleWindow(target, fresh, resetWall + later, reset + later))
+        assertFalse(timer.confirmsIdleWindow(target, previous, resetWall + later, reset + later))
     }
 
     @Test
