@@ -319,6 +319,32 @@ class StandbyBackupCyclingTest {
     }
 
     @Test
+    fun onlyAnAcknowledgedFreshBootCanSupplyTheStandbyTimeFloor() {
+        val peer = sampleCandidate().first
+        val now = 1_893_456_000_000L
+        val stale = GitHubCodespaceResponse(
+            name = peer.codespaceName, state = "Available", pending_operation = false,
+            last_used_at = "2029-12-31T20:00:00Z", idle_timeout_minutes = 89
+        )
+        fun owned(doc: GitHubCodespaceResponse, spent: Long = 42_000L) =
+            StandbyBackupHandoff.canCoverReset(peer, doc, now, BackupOrigin.STARTED_BY_HANDOFF, spent)
+        val skewed = stale.copy(last_used_at = "2030-01-01T00:00:02Z")
+        assertTrue(owned(stale))
+        assertTrue(owned(skewed))
+        assertFalse(StandbyBackupHandoff.canCoverReset(peer, stale, now))
+        assertFalse(StandbyBackupHandoff.canCoverReset(peer, skewed, now))
+        assertFalse(owned(stale.copy(name = "wrong")))
+        assertFalse(owned(stale.copy(pending_operation = true)))
+        assertFalse(owned(stale.copy(pending_operation = null)))
+        assertFalse(owned(stale.copy(state = "ShuttingDown")))
+        assertFalse(owned(stale.copy(idle_timeout_minutes = null)))
+        assertFalse(owned(stale.copy(idle_timeout_minutes = 5)))
+        assertFalse(owned(stale.copy(idle_timeout_minutes = 6), 60_000L))
+        assertFalse(owned(stale, -1L))
+        assertFalse(owned(stale, 89 * 60_000L))
+    }
+
+    @Test
     fun simulatedHandoffFromClosingPeerRequiresVerifiedReturnBeforeCleanup() = runBlocking {
         val backup = sampleCandidate().first
         val primary = samplePrimaryCandidate()

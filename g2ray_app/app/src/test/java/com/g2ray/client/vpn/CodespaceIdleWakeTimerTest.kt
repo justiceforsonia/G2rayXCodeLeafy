@@ -83,6 +83,52 @@ class CodespaceIdleWakeTimerTest {
     }
 
     @Test
+    fun liveConfirmationCanRecoverAfterBothPostRestartReadsMissed() {
+        val timer = timer()
+        val old = initialStatus.copy(pending_operation = false)
+        val reset = due - minuteMs
+        val resetWall = wallMs + 88 * minuteMs
+        timer.resetForFreshCycle(target, old, resetWall, reset)
+        assertTrue(timer.beginObservation(target, reset + 30_000L))
+        timer.observe(target, old, resetWall + 30_000L, reset + 30_000L)
+        assertTrue(timer.beginObservation(target, reset + 150_000L))
+        val later = 86 * minuteMs
+        val now = reset + later
+        val fresh = old.copy(last_used_at = "2030-01-01T01:27:55Z")
+        fun confirm(status: GitHubCodespaceResponse) =
+            timer.confirmsIdleWindow(target, status, resetWall + later, now)
+        assertFalse(timer.needsRefresh(now))
+        assertNull(timer.confirmedRemainingMs(target, now))
+        assertFalse(confirm(old))
+        assertFalse(confirm(fresh.copy(pending_operation = null)))
+        assertFalse(confirm(fresh.copy(pending_operation = true)))
+        assertFalse(confirm(fresh.copy(name = "other")))
+        assertFalse(confirm(fresh.copy(state = "Starting")))
+        assertFalse(confirm(fresh.copy(idle_timeout_minutes = 88)))
+        assertNull(timer.confirmedRemainingMs(target, now))
+        assertTrue(confirm(fresh))
+        assertEquals(175_000L, timer.confirmedRemainingMs(target, now))
+        assertTrue(confirm(fresh))
+        assertFalse(confirm(old))
+        assertTrue(timer.claimIfNear(target, now))
+        assertFalse(confirm(fresh))
+    }
+
+    @Test
+    fun newerDeveloperActivityRebasesProvisionalWindowWithoutAuthorizingAStop() {
+        val timer = timer()
+        val reset = due - minuteMs
+        val resetWall = wallMs + 88 * minuteMs
+        timer.resetForFreshCycle(target, initialStatus, resetWall, reset)
+        val later = 86 * minuteMs
+        val recent = initialStatus.copy(last_used_at = "2030-01-01T02:53:00Z", pending_operation = false)
+        assertFalse(timer.confirmsIdleWindow(target, recent, resetWall + later, reset + later))
+        assertFalse(timer.isInStandbyPrewarmWindow(target, reset + later))
+        assertEquals(88 * minuteMs, timer.confirmedRemainingMs(target, reset + later))
+        assertFalse(timer.needsRefresh(reset + later))
+    }
+
+    @Test
     fun staleLocalEstimateCannotAuthorizeAStopAfterActivityOrAnAmbiguousRead() {
         val timer = timer()
         val confirmed = initialStatus.copy(pending_operation = false)

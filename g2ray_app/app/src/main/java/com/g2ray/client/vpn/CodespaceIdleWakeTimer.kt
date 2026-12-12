@@ -142,6 +142,14 @@ internal class CodespaceIdleWakeTimer {
         fresh.observe(requested, status, wallMs, elapsedMs)
         val observed = fresh.estimate ?: return false
         val current = estimate ?: return false
+        if (current.provisional && observed.lastUsedMs > current.lastUsedMs && observed.minutes == current.minutes) {
+            // Both early post-restart reads can miss. Reuse this already-required
+            // live read; newer activity outside the window only moves the timer.
+            estimate = observed
+            retryAtMs = null
+            readAttempts = 0
+            return fresh.isInStandbyPrewarmWindow(requested, elapsedMs)
+        }
         return !current.provisional && observed.lastUsedMs == current.lastUsedMs && observed.minutes == current.minutes &&
             fresh.isInStandbyPrewarmWindow(requested, elapsedMs)
     }

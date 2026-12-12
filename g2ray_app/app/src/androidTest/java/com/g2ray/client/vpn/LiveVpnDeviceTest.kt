@@ -810,6 +810,71 @@ class LiveVpnDeviceTest {
     }
 
     @Test
+    fun selectedProfileMakesOneLiveStandbyRoundTrip() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Requires explicit approval for one live primary restart",
+            args.getString("liveVpn") == "true" && args.getString("liveStandby") == "true" &&
+                args.getString("livePrimaryRestart") == "once")
+        require(args.getString("smallProbesOnly") == "true" && args.getString("transport") == null &&
+            args.getString("sameEdgeComparison") == null && args.getString("xhttpTuning") == null)
+        val context = ApplicationProvider.getApplicationContext<G2RayApplication>()
+        val repo = context.accountRepository
+        val selection = repo.activeSelection.value
+        val saved = repo.profiles.value.associate { it.id to it.rawUri }
+        val prefs = VpnEnginePreferences(context.secureStore)
+        val settings = prefs.readSettings()
+        val primary = requireNotNull(args.getString("expectedCodespace"))
+        val secondary = requireNotNull(args.getString("expectedStandby"))
+        val accountId = requireNotNull(selection.accountId)
+        val profile = VlessUriParser.parse(requireNotNull(saved[selection.profileId])).getOrThrow()
+        assertExpectedDirectWake(context, primary, accountId, profile)
+        val backup = requireNotNull(selectCodespaceStandby(
+            accountId, primary, profile, settings.standbyAccountId, repo.accounts.value, repo.profiles.value
+        ))
+        require(secondary == backup.codespaceName && secondary != primary)
+        var standbyExit: String? = null
+        runLiveTest(standbyControl = backup, acceptanceCheck = { _, client ->
+            standbyExit = observeIpv4Egress(client).ip
+            report("event=standby_control_verified")
+        })
+        fun checkSettings() {
+            check(repo.activeSelection.value == selection && settings == prefs.readSettings())
+            check(saved == repo.profiles.value.associate { it.id to it.rawUri })
+        }
+        checkSettings()
+        runLiveTest(uiStart = true, acceptanceCheck = { _, client ->
+            checkSettings()
+            val probe = client.newBuilder().callTimeout(4, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(false).connectionPool(ConnectionPool(1, 20, TimeUnit.SECONDS)).build()
+            val initialExit = observeIpv4Egress(probe).ip
+            report("event=round_trip_control distinct_exits=${initialExit != standbyExit}")
+            try {
+                StandbyRoundTripAcceptance(
+                    requireNotNull(SocketProtector.vpnService), context.getSystemService(ConnectivityManager::class.java),
+                    accountId, primary, profile, backup, ::report
+                ).run(
+                    primaryToken = requireNotNull(selectedWakeRequest(context).githubToken),
+                    checkBackup = {
+                        probe.connectionPool.evictAll()
+                        check(observeIpv4Egress(probe).ip == standbyExit) { "Standby exit did not match the control" }
+                    },
+                    probe = { observeIpv4Egress(probe).ip }
+                )
+                client.connectionPool.evictAll()
+                val finalExit = observeIpv4Egress(client).ip
+                check(initialExit == standbyExit || finalExit != standbyExit) { "Still using standby exit after return" }
+                report("event=round_trip_primary_return same_primary_exit=${initialExit == finalExit}")
+                assertResponsiveQuorum(probeHttpsQuorum(client, "after_handback"), "after_handback")
+                verifyUdpDnsCapture(timeoutMs = 7_000)
+                checkSettings()
+                report("event=round_trip_verified configs_and_settings_unchanged=true")
+            } finally {
+                probe.connectionPool.evictAll()
+            }
+        })
+    }
+
+    @Test
     fun selectedProfileHandsOffToLiveStandby() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue("Requires a separate authorized standby and an operator-controlled outage",

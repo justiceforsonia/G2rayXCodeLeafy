@@ -321,13 +321,28 @@ internal data class StandbyReturnToPrimaryCallbacks(
 internal object StandbyBackupHandoff {
     // A successful probe does not mean the peer will stay up through a reset.
     // This check is only for deliberate handoffs, never emergency fallback.
-    fun canCoverReset(peer: StandbyBackupCandidate, status: GitHubCodespaceResponse, wallMs: Long): Boolean {
-        if (status.pending_operation != false) return false
+    fun canCoverReset(
+        peer: StandbyBackupCandidate,
+        status: GitHubCodespaceResponse,
+        wallMs: Long,
+        origin: BackupOrigin = BackupOrigin.PRE_EXISTING,
+        preparationMs: Long? = null
+    ): Boolean {
+        if (status.pending_operation != false || status.name != peer.codespaceName ||
+            status.state?.trim()?.lowercase() !in setOf("available", "running")
+        ) return false
+        val required = PrimaryCodespaceResetCoordinator.TOTAL_RESET_BUDGET_MS + 30_000L
+        if (origin == BackupOrigin.STARTED_BY_HANDOFF) {
+            // Only a confirmed Shutdown -> Starting -> Available sequence gives
+            // a monotonic lower bound independent of stale or skewed last_used_at.
+            val minutes = status.idle_timeout_minutes?.takeIf { it in 5..240 } ?: return false
+            return preparationMs != null && preparationMs >= 0L && minutes * 60_000L - preparationMs > required
+        }
         val timer = CodespaceIdleWakeTimer()
         val target = IdleWakeTarget(0L, peer.accountId, peer.codespaceName)
         timer.observe(target, status, wallMs, 0L)
         val remaining = timer.confirmedRemainingMs(target, 0L) ?: return false
-        return remaining > PrimaryCodespaceResetCoordinator.TOTAL_RESET_BUDGET_MS + 30_000L
+        return remaining > required
     }
 
     private val READY_WS_HTTP_STATUSES = setOf(200, 400, 405, 426)

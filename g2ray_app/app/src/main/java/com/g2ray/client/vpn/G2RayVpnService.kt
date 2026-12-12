@@ -2717,6 +2717,7 @@ class G2RayVpnService : VpnService() {
                     return BackupPreparationOutcome.NotStarted
                 }
                 peerStartProvenance.set(GitHubStartProvenance.NO_START_SENT)
+                val preparationStarted = SystemClock.elapsedRealtime()
                 val outcome = githubCoordinator.ensureAvailable(
                     codespaceName = peer.codespaceName,
                     token = peer.githubToken,
@@ -2738,14 +2739,18 @@ class G2RayVpnService : VpnService() {
                         } else {
                             BackupOrigin.PRE_EXISTING
                         }
-                        val endpointReady = waitUntilCodespaceEndpointReady(
+                        fun hasTimeForReset() = runningOnStandby || StandbyBackupHandoff.canCoverReset(
+                            peer, outcome.response, System.currentTimeMillis(), origin,
+                            SystemClock.elapsedRealtime() - preparationStarted
+                        )
+                        // Skip the probe if already expiring, then recheck after the wait.
+                        val eligible = hasTimeForReset()
+                        val endpointReady = eligible && waitUntilCodespaceEndpointReady(
                             peer.profile, maxWaitMs = 35_000L, pollIntervalMs = 1_000L
                         )
-                        val canCoverReset = runningOnStandby ||
-                            StandbyBackupHandoff.canCoverReset(peer, outcome.response, System.currentTimeMillis())
                         if (!currentOperation()) {
                             BackupPreparationOutcome.Cancelled(startConfirmedByHandoff = startConfirmed)
-                        } else if (!canCoverReset) {
+                        } else if (!eligible || !hasTimeForReset()) {
                             // Ownership is unchanged: never stop a peer that was already up.
                             BackupPreparationOutcome.StartedButEndpointUnavailable(
                                 detail = "Insufficient confirmed standby time for a primary reset",
