@@ -101,6 +101,35 @@ internal class CodespaceIdleWakeTimer {
     }
 
     @Synchronized
+    fun isInStandbyPrewarmWindow(requested: IdleWakeTarget, elapsedMs: Long): Boolean {
+        val current = estimate ?: return false
+        if (target != requested || current.claimed) return false
+        val remainingMs = current.dueMs - elapsedMs
+        return remainingMs in -STANDBY_PREWARM_GRACE_MS..STANDBY_PREWARM_LEAD_MS
+    }
+
+    @Synchronized
+    fun resetForFreshCycle(
+        requested: IdleWakeTarget,
+        status: GitHubCodespaceResponse,
+        wallMs: Long,
+        elapsedMs: Long
+    ) {
+        val previousMinutes = estimate?.minutes
+        target = requested
+        estimate = null
+        observe(requested, status, wallMs, elapsedMs)
+        if (estimate == null) {
+            val minutes = status.idle_timeout_minutes?.takeIf { it in 5..240 } ?: previousMinutes ?: DEFAULT_IDLE_MINUTES
+            estimate = Estimate(
+                lastUsedMs = wallMs,
+                minutes = minutes,
+                dueMs = elapsedMs + minutes * 60_000L
+            )
+        }
+    }
+
+    @Synchronized
     fun claimIfNear(requested: IdleWakeTarget, elapsedMs: Long): Boolean {
         val current = estimate ?: return false
         if (target != requested || !isNear(elapsedMs)) return false
@@ -112,5 +141,8 @@ internal class CodespaceIdleWakeTimer {
         val TIMESTAMP = Regex("""(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d{1,9})?(Z|[+-]\d\d:\d\d)""")
         const val WINDOW_MS = 5 * 60_000L
         const val FAILURE_STATUS_CHECK_INTERVAL_MS = 15_000L
+        const val STANDBY_PREWARM_LEAD_MS = 3 * 60_000L
+        const val STANDBY_PREWARM_GRACE_MS = 60_000L
+        const val DEFAULT_IDLE_MINUTES = 89
     }
 }

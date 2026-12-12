@@ -1,0 +1,707 @@
+package com.g2ray.client.vpn
+
+import com.g2ray.client.model.ApiKeyKind
+import com.g2ray.client.model.G2RayAccount
+import com.g2ray.client.model.G2RayApiKey
+import com.g2ray.client.model.G2RayProfile
+import com.g2ray.client.model.StoredG2RayProfile
+import com.g2ray.client.model.Transport
+import com.g2ray.client.network.GitHubCodespaceCoordinator
+import com.g2ray.client.network.GitHubCodespaceOutcome
+import com.g2ray.client.network.GitHubCodespaceResponse
+import com.g2ray.client.network.GitHubCodespacesApiService
+import com.g2ray.client.network.GitHubStartProvenance
+import com.g2ray.client.parser.VlessUriParser
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import retrofit2.Response
+import java.io.IOException
+
+class StandbyBackupCyclingTest {
+
+    private fun sampleProfile(
+        transport: Transport = Transport.XHTTP,
+        path: String = "/xhttp-path",
+        host: String = "cs-backup-443.app.github.dev",
+        address: String = host,
+        port: Int = if (transport == Transport.XHTTP) 443 else 8443
+    ): G2RayProfile {
+        val typeQuery = if (transport == Transport.XHTTP) {
+            "type=xhttp&mode=packet-up&alpn=h2"
+        } else {
+            "type=ws"
+        }
+        val rawUri = "vless://11111111-1111-1111-1111-111111111111@$address:$port?" +
+            "encryption=none&security=tls&sni=$host&host=$host&$typeQuery&path=$path#test"
+        return VlessUriParser.parse(rawUri).getOrThrow()
+    }
+
+    private fun samplePrimaryProfile(): G2RayProfile =
+        sampleProfile(host = "cs-primary-443.app.github.dev", address = "203.0.113.2", port = 443)
+
+    private fun sampleCandidate(): Pair<StandbyBackupCandidate, Pair<G2RayAccount, StoredG2RayProfile>> {
+        val account = G2RayAccount(
+            id = "backup-acc",
+            displayName = "Backup CS",
+            workerBaseUrl = "https://worker.example.com",
+            codespaceName = "cs-backup",
+            isDefault = false,
+            createdAt = 1L,
+            updatedAt = 1L
+        )
+        val profile = sampleProfile(host = "cs-backup-443.app.github.dev", address = "203.0.113.3", port = 443)
+        val stored = StoredG2RayProfile(
+            id = "prof-backup",
+            accountId = "backup-acc",
+            displayName = "Backup XHTTP",
+            rawUri = profile.rawUri,
+            transport = Transport.XHTTP,
+            address = profile.address,
+            port = profile.port,
+            sni = profile.sni.orEmpty(),
+            hostHeader = profile.hostHeader.orEmpty(),
+            path = profile.path,
+            isDefault = true,
+            createdAt = 1L,
+            updatedAt = 1L
+        )
+        val candidate = StandbyBackupCandidate(
+            accountId = account.id,
+            codespaceName = "cs-backup",
+            displayName = account.displayName,
+            profile = profile,
+            githubToken = "ghp_backup_token"
+        )
+        return candidate to (account to stored)
+    }
+
+    @Test
+    fun idleTimerEntersStandbyPrewarmWindowAndResetsForFreshCycle() {
+        val timer = CodespaceIdleWakeTimer()
+        val target = IdleWakeTarget(1L, "acc-1", "cs-primary")
+        val wallMs = 1_893_456_000_000L
+        val elapsedMs = 10_000L
+        val initial = GitHubCodespaceResponse(
+            name = "cs-primary",
+            state = "Available",
+            pending_operation = false,
+            last_used_at = "2030-01-01T00:00:00Z",
+            idle_timeout_minutes = 89
+        )
+        timer.observe(target, initial, wallMs, elapsedMs)
+        val dueMs = elapsedMs + 89 * 60_000L
+
+        assertFalse(timer.isInStandbyPrewarmWindow(target, dueMs - 3 * 60_000L - 1L))
+        assertTrue(timer.isInStandbyPrewarmWindow(target, dueMs - 3 * 60_000L))
+        assertTrue(timer.isInStandbyPrewarmWindow(target, dueMs + 60_000L))
+        assertFalse(timer.isInStandbyPrewarmWindow(target, dueMs + 60_000L + 1L))
+
+        val resetAtElapsed = dueMs - 60_000L
+        val resetAtWall = wallMs + (resetAtElapsed - elapsedMs)
+        timer.resetForFreshCycle(
+            target,
+            GitHubCodespaceResponse(
+                name = "cs-primary",
+                state = "Available",
+                pending_operation = false,
+                last_used_at = null,
+                idle_timeout_minutes = 89
+            ),
+            resetAtWall,
+            resetAtElapsed
+        )
+        assertFalse(timer.isInStandbyPrewarmWindow(target, resetAtElapsed + 60_000L))
+        val nextDue = resetAtElapsed + 89 * 60_000L
+        assertTrue(timer.isInStandbyPrewarmWindow(target, nextDue - 2 * 60_000L))
+    }
+
+    @Test
+    fun endpointReadinessMatchesXhttp261031AndWsExpectations() {
+        val xhttpProfile = sampleProfile(transport = Transport.XHTTP, path = "/xhttp-secret")
+        val xhttpReq = StandbyBackupHandoff.buildEndpointReadinessRequest(xhttpProfile)
+        assertTrue(xhttpReq.startsWith("OPTIONS /xhttp-secret HTTP/1.1\r\n"))
+        assertTrue(xhttpReq.contains("Access-Control-Request-Method: POST\r\n"))
+
+        assertTrue(StandbyBackupHandoff.isEndpointHttpStatusReady(Transport.XHTTP, 200))
+        assertFalse(StandbyBackupHandoff.isEndpointHttpStatusReady(Transport.XHTTP, 404))
+        assertFalse(StandbyBackupHandoff.isEndpointHttpStatusReady(Transport.XHTTP, 405))
+        assertFalse(StandbyBackupHandoff.isEndpointHttpStatusReady(Transport.XHTTP, 502))
+
+        val wsProfile = sampleProfile(transport = Transport.WS, path = "/ws-path")
+        val wsReq = StandbyBackupHandoff.buildEndpointReadinessRequest(wsProfile)
+        assertTrue(wsReq.startsWith("HEAD /ws-path HTTP/1.1\r\n"))
+        assertTrue(StandbyBackupHandoff.isEndpointHttpStatusReady(Transport.WS, 200))
+        assertTrue(StandbyBackupHandoff.isEndpointHttpStatusReady(Transport.WS, 400))
+        assertTrue(StandbyBackupHandoff.isEndpointHttpStatusReady(Transport.WS, 426))
+        assertFalse(StandbyBackupHandoff.isEndpointHttpStatusReady(Transport.WS, 403))
+        assertFalse(StandbyBackupHandoff.isEndpointHttpStatusReady(Transport.WS, 502))
+    }
+
+    @Test
+    fun ambiguousStartOutcomeNeverStopsBackup() = runBlocking {
+        val (candidate, _) = sampleCandidate()
+        var stopCalls = 0
+        val statuses = mutableListOf<String>()
+        val result = StandbyBackupHandoff.execute(
+            primaryProfile = samplePrimaryProfile(),
+            backup = candidate,
+            callbacks = StandbyHandoffCallbacks(
+                onStatus = { _, msg -> statuses.add(msg) },
+                prepareBackup = { BackupPreparationOutcome.FailedWithUnknownStartOutcome("HTTP 502") },
+                hotSwapToBackup = { _, _ -> true },
+                hotSwapToPrimary = { _, _ -> true },
+                resetPrimary = { PrimaryResetOutcome.Ready(GitHubCodespaceResponse(name = "cs-primary", state = "Available")) },
+                stopBackupCodespace = {
+                    stopCalls++
+                    true
+                },
+                isStillDesired = { true }
+            )
+        )
+        assertFalse(result)
+        assertEquals(0, stopCalls)
+        assertTrue(statuses.any { it.contains("leaving backup untouched", ignoreCase = true) })
+    }
+
+    @Test
+    fun preExistingBackupIsNeverStoppedAfterRestoreOrFailure() = runBlocking {
+        val (candidate, _) = sampleCandidate()
+        var stopCalls = 0
+        val result = StandbyBackupHandoff.execute(
+            primaryProfile = samplePrimaryProfile(),
+            backup = candidate,
+            callbacks = StandbyHandoffCallbacks(
+                onStatus = { _, _ -> },
+                prepareBackup = { BackupPreparationOutcome.Ready(origin = BackupOrigin.PRE_EXISTING) },
+                hotSwapToBackup = { _, _ -> true },
+                hotSwapToPrimary = { _, _ -> true },
+                resetPrimary = { PrimaryResetOutcome.Ready(GitHubCodespaceResponse(name = "cs-primary", state = "Available")) },
+                stopBackupCodespace = {
+                    stopCalls++
+                    true
+                },
+                isStillDesired = { true }
+            )
+        )
+        assertTrue(result)
+        assertEquals(0, stopCalls)
+    }
+
+    @Test
+    fun handoffStartedBackupIsStoppedAfterPrimaryRestore() = runBlocking {
+        val (candidate, _) = sampleCandidate()
+        var stopCalls = 0
+        var confirmedReset = false
+        val result = StandbyBackupHandoff.execute(
+            primaryProfile = samplePrimaryProfile(),
+            backup = candidate,
+            callbacks = StandbyHandoffCallbacks(
+                onStatus = { _, _ -> },
+                prepareBackup = { BackupPreparationOutcome.Ready(origin = BackupOrigin.STARTED_BY_HANDOFF) },
+                hotSwapToBackup = { _, _ -> true },
+                hotSwapToPrimary = { _, _ -> true },
+                resetPrimary = { PrimaryResetOutcome.Ready(GitHubCodespaceResponse(name = "cs-primary", state = "Available")) },
+                onPrimaryResetConfirmed = { confirmedReset = true },
+                stopBackupCodespace = {
+                    stopCalls++
+                    true
+                },
+                isStillDesired = { true }
+            )
+        )
+        assertTrue(result)
+        assertTrue(confirmedReset)
+        assertEquals(1, stopCalls)
+    }
+
+    @Test
+    fun cancellationDuringPrewarmStopsBackupOnlyWhenStartWasConfirmed() = runBlocking {
+        val (candidate, _) = sampleCandidate()
+        var stopCallsAmbiguous = 0
+        try {
+            StandbyBackupHandoff.execute(
+                primaryProfile = samplePrimaryProfile(),
+                backup = candidate,
+                callbacks = StandbyHandoffCallbacks(
+                    onStatus = { _, _ -> },
+                    prepareBackup = { throw CancellationException("cancelled") },
+                    hotSwapToBackup = { _, _ -> true },
+                    hotSwapToPrimary = { _, _ -> true },
+                    resetPrimary = { PrimaryResetOutcome.Cancelled() },
+                    stopBackupCodespace = {
+                        stopCallsAmbiguous++
+                        true
+                    },
+                    isStillDesired = { true },
+                    wasBackupStartConfirmed = { false }
+                )
+            )
+        } catch (_: CancellationException) {
+            // Expected
+        }
+        assertEquals(0, stopCallsAmbiguous)
+
+        var stopCallsConfirmed = 0
+        try {
+            StandbyBackupHandoff.execute(
+                primaryProfile = samplePrimaryProfile(),
+                backup = candidate,
+                callbacks = StandbyHandoffCallbacks(
+                    onStatus = { _, _ -> },
+                    prepareBackup = { throw CancellationException("cancelled") },
+                    hotSwapToBackup = { _, _ -> true },
+                    hotSwapToPrimary = { _, _ -> true },
+                    resetPrimary = { PrimaryResetOutcome.Cancelled() },
+                    stopBackupCodespace = {
+                        stopCallsConfirmed++
+                        true
+                    },
+                    isStillDesired = { true },
+                    wasBackupStartConfirmed = { true }
+                )
+            )
+        } catch (_: CancellationException) {
+            // Expected
+        }
+        assertEquals(1, stopCallsConfirmed)
+    }
+
+    @Test
+    fun primaryResetRejectsNullPendingOperationAndConfirmsStrictShutdown() = runBlocking {
+        var clockMs = 0L
+        var pollIndex = 0
+        val responses = listOf(
+            GitHubCodespaceResponse(name = "cs-primary", state = "Shutdown", pending_operation = null),
+            GitHubCodespaceResponse(name = "cs-primary", state = "Shutdown", pending_operation = true),
+            GitHubCodespaceResponse(name = "cs-primary", state = "Shutdown", pending_operation = false)
+        )
+        val outcome = PrimaryCodespaceResetCoordinator.resetPrimary(
+            expectedCodespaceName = "cs-primary",
+            callbacks = PrimaryResetCallbacks(
+                stopPrimary = { true },
+                readStatus = { responses[pollIndex++.coerceAtMost(responses.lastIndex)] },
+                wakePrimary = {
+                    GitHubCodespaceOutcome.Ready(
+                        GitHubCodespaceResponse(name = "cs-primary", state = "Available", pending_operation = false)
+                    )
+                },
+                waitEndpointReady = { true },
+                isStillCurrent = { true },
+                nowMs = { clockMs },
+                delayMs = { clockMs += it }
+            )
+        )
+        assertTrue(outcome is PrimaryResetOutcome.Ready)
+        assertEquals(3, pollIndex)
+    }
+
+    @Test
+    fun backupShutdownCoordinatorRequiresStrictFalsePendingOperation() = runBlocking {
+        var clockMs = 0L
+        var reads = 0
+        val confirmed = StandbyBackupShutdownCoordinator.stopAndConfirm(
+            expectedCodespaceName = "cs-backup",
+            callbacks = BackupStopCallbacks(
+                stopBackup = { true },
+                readStatus = {
+                    reads++
+                    if (reads == 1) {
+                        GitHubCodespaceResponse(name = "cs-backup", state = "Shutdown", pending_operation = null)
+                    } else {
+                        GitHubCodespaceResponse(name = "cs-backup", state = "Shutdown", pending_operation = false)
+                    }
+                },
+                nowMs = { clockMs },
+                delayMs = { clockMs += it }
+            )
+        )
+        assertTrue(confirmed)
+        assertEquals(2, reads)
+    }
+
+    @Test
+    fun githubCoordinatorTracksAcknowledgedVsAmbiguousStartProvenance() = runBlocking {
+        var clock = 0L
+        val acknowledgedApi = object : GitHubCodespacesApiService {
+            var getCalls = 0
+            override suspend fun getCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
+                getCalls++
+                return if (getCalls == 1) {
+                    Response.success(GitHubCodespaceResponse(name = codespaceName, state = "Shutdown", pending_operation = false))
+                } else {
+                    Response.success(GitHubCodespaceResponse(name = codespaceName, state = "Available", pending_operation = false))
+                }
+            }
+            override suspend fun startCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> =
+                Response.success(GitHubCodespaceResponse(name = codespaceName, state = "Starting", pending_operation = true))
+        }
+        val ackCoordinator = GitHubCodespaceCoordinator(acknowledgedApi, nowMs = { clock }, sleep = { clock += it })
+        val ackOutcome = ackCoordinator.ensureAvailable("cs-backup", "token", requireExactIdentity = true)
+        assertTrue(ackOutcome is GitHubCodespaceOutcome.Ready)
+        assertEquals(GitHubStartProvenance.START_SENT_ACKNOWLEDGED, ackOutcome.startProvenance)
+
+        val ambiguousApi = object : GitHubCodespacesApiService {
+            override suspend fun getCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> =
+                Response.success(GitHubCodespaceResponse(name = codespaceName, state = "Shutdown", pending_operation = false))
+            override suspend fun startCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> =
+                throw IOException("connection reset")
+        }
+        val ambCoordinator = GitHubCodespaceCoordinator(ambiguousApi, nowMs = { clock }, sleep = { clock += it })
+        val ambOutcome = ambCoordinator.ensureAvailable("cs-backup", "token", requireExactIdentity = true)
+        assertTrue(ambOutcome is GitHubCodespaceOutcome.Failed)
+        assertEquals(GitHubStartProvenance.START_OUTCOME_AMBIGUOUS, ambOutcome.startProvenance)
+
+        val conflictApi = object : GitHubCodespacesApiService {
+            override suspend fun getCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> =
+                Response.success(GitHubCodespaceResponse(name = codespaceName, state = "Shutdown", pending_operation = false))
+            override suspend fun startCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> =
+                Response.error(409, """{"message":"conflict"}""".toResponseBody("application/json".toMediaType()))
+        }
+        val conflictCoordinator = GitHubCodespaceCoordinator(conflictApi, nowMs = { clock }, sleep = { clock += it })
+        val conflictOutcome = conflictCoordinator.ensureAvailable("cs-backup", "token", maxAttempts = 2, requireExactIdentity = true)
+        assertEquals(GitHubStartProvenance.START_OUTCOME_AMBIGUOUS, conflictOutcome.startProvenance)
+    }
+
+    @Test
+    fun selectCandidateAcceptsValidDistinctBackupAndRejectsInvalidOnes() {
+        val (_, pair) = sampleCandidate()
+        val (backupAccount, backupStored) = pair
+        val primaryProfile = samplePrimaryProfile()
+        val key = G2RayApiKey(
+            id = "k1",
+            accountId = "backup-acc",
+            label = "GH",
+            kind = ApiKeyKind.GITHUB_TOKEN,
+            encryptedValue = "ghp_backup_token",
+            enabled = true,
+            priority = 0,
+            createdAt = 1L,
+            updatedAt = 1L,
+            lastUsedAt = null
+        )
+
+        // Positive case: distinct Codespace with valid XHTTP alpn=h2 + matching SNI/Host origin
+        val picked = StandbyBackupHandoff.selectCandidate(
+            primaryAccountId = "primary-acc",
+            primaryCodespaceName = "cs-primary",
+            primaryProfile = primaryProfile,
+            standbyAccountId = "backup-acc",
+            accounts = listOf(backupAccount),
+            profiles = listOf(backupStored),
+            apiKeys = listOf(key),
+            isQuotaBlocked = { false }
+        )
+        assertNotNull(picked)
+        assertEquals("backup-acc", picked?.accountId)
+        assertEquals("cs-backup", picked?.codespaceName)
+
+        // Rejects same account, quota-blocked, missing token, same Codespace name (case-insensitive)
+        assertNull(
+            StandbyBackupHandoff.selectCandidate(
+                primaryAccountId = "backup-acc",
+                primaryCodespaceName = "cs-primary",
+                primaryProfile = primaryProfile,
+                standbyAccountId = "backup-acc",
+                accounts = listOf(backupAccount),
+                profiles = listOf(backupStored),
+                apiKeys = listOf(key),
+                isQuotaBlocked = { false }
+            )
+        )
+        assertNull(
+            StandbyBackupHandoff.selectCandidate(
+                primaryAccountId = "primary-acc",
+                primaryCodespaceName = "cs-primary",
+                primaryProfile = primaryProfile,
+                standbyAccountId = "backup-acc",
+                accounts = listOf(backupAccount),
+                profiles = listOf(backupStored),
+                apiKeys = listOf(key),
+                isQuotaBlocked = { true }
+            )
+        )
+        assertNull(
+            StandbyBackupHandoff.selectCandidate(
+                primaryAccountId = "primary-acc",
+                primaryCodespaceName = "cs-primary",
+                primaryProfile = primaryProfile,
+                standbyAccountId = "backup-acc",
+                accounts = listOf(backupAccount),
+                profiles = listOf(backupStored),
+                apiKeys = emptyList(),
+                isQuotaBlocked = { false }
+            )
+        )
+        assertNull(
+            StandbyBackupHandoff.selectCandidate(
+                primaryAccountId = "primary-acc",
+                primaryCodespaceName = "CS-BACKUP",
+                primaryProfile = sampleProfile(host = "cs-backup-443.app.github.dev"),
+                standbyAccountId = "backup-acc",
+                accounts = listOf(backupAccount),
+                profiles = listOf(backupStored),
+                apiKeys = listOf(key),
+                isQuotaBlocked = { false }
+            )
+        )
+    }
+
+    @Test
+    fun rejectsBackupWhoseProfilePointsToPrimaryOrigin() {
+        val primaryProfile = samplePrimaryProfile()
+        val aliasedStored = StoredG2RayProfile(
+            id = "prof-aliased",
+            accountId = "backup-acc",
+            displayName = "Aliased Primary Profile",
+            rawUri = primaryProfile.rawUri,
+            transport = Transport.XHTTP,
+            address = primaryProfile.address,
+            port = primaryProfile.port,
+            sni = primaryProfile.sni.orEmpty(),
+            hostHeader = primaryProfile.hostHeader.orEmpty(),
+            path = primaryProfile.path,
+            isDefault = true,
+            createdAt = 1L,
+            updatedAt = 1L
+        )
+        val backupAccount = G2RayAccount(
+            id = "backup-acc",
+            displayName = "Backup CS",
+            workerBaseUrl = "https://worker.example.com",
+            codespaceName = "cs-backup",
+            isDefault = false,
+            createdAt = 1L,
+            updatedAt = 1L
+        )
+        val key = G2RayApiKey(
+            id = "k1",
+            accountId = "backup-acc",
+            label = "GH",
+            kind = ApiKeyKind.GITHUB_TOKEN,
+            encryptedValue = "ghp_backup_token",
+            enabled = true,
+            priority = 0,
+            createdAt = 1L,
+            updatedAt = 1L,
+            lastUsedAt = null
+        )
+        assertNull(
+            StandbyBackupHandoff.selectCandidate(
+                primaryAccountId = "primary-acc",
+                primaryCodespaceName = "cs-primary",
+                primaryProfile = primaryProfile,
+                standbyAccountId = "backup-acc",
+                accounts = listOf(backupAccount),
+                profiles = listOf(aliasedStored),
+                apiKeys = listOf(key),
+                isQuotaBlocked = { false }
+            )
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Bidirectional peer selection & return-to-primary handoff
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun resolvePeerAccountIdSupportsPrimaryToStandbyAndStandbyToSavedPrimary() {
+        assertEquals(
+            "acc-standby",
+            StandbyBackupHandoff.resolvePeerAccountId(
+                currentAccountId = "acc-primary",
+                activeStandbyName = null,
+                configuredStandbyAccountId = "acc-standby",
+                savedPrimaryAccountId = "acc-primary"
+            )
+        )
+        assertEquals(
+            "acc-primary",
+            StandbyBackupHandoff.resolvePeerAccountId(
+                currentAccountId = "acc-standby",
+                activeStandbyName = "Standby",
+                configuredStandbyAccountId = "acc-standby",
+                savedPrimaryAccountId = "acc-primary"
+            )
+        )
+        assertNull(
+            StandbyBackupHandoff.resolvePeerAccountId(
+                currentAccountId = "acc-standby",
+                activeStandbyName = "Standby",
+                configuredStandbyAccountId = null,
+                savedPrimaryAccountId = "acc-primary"
+            )
+        )
+        assertNull(
+            StandbyBackupHandoff.resolvePeerAccountId(
+                currentAccountId = "acc-primary",
+                activeStandbyName = "Standby",
+                configuredStandbyAccountId = "acc-standby",
+                savedPrimaryAccountId = "acc-primary"
+            )
+        )
+    }
+
+    @Test
+    fun executeReturnToPrimarySwapsBackCleanlyWithoutStoppingPrimary() = runBlocking {
+        val targetPrimary = sampleBackupCandidate().copy(
+            accountId = "acc-primary",
+            codespaceName = "primary-cs",
+            displayName = "Primary"
+        )
+        var stopped = false
+        var swappedTo: String? = null
+        val returned = StandbyBackupHandoff.executeReturnToPrimary(
+            targetPrimary = targetPrimary,
+            callbacks = StandbyReturnToPrimaryCallbacks(
+                onStatus = { _, _ -> },
+                preparePrimary = { BackupPreparationOutcome.Ready(BackupOrigin.STARTED_BY_HANDOFF) },
+                hotSwapToPrimary = { candidate, _ ->
+                    swappedTo = candidate.accountId
+                    true
+                },
+                stopPrimaryCodespace = {
+                    stopped = true
+                    true
+                },
+                isStillDesired = { true }
+            )
+        )
+
+        assertTrue(returned)
+        assertEquals("acc-primary", swappedTo)
+        assertFalse(stopped)
+    }
+
+    @Test
+    fun executeReturnToPrimaryStopsNewlyStartedPrimaryOnlyWhenConfirmed() = runBlocking {
+        val targetPrimary = sampleBackupCandidate().copy(
+            accountId = "acc-primary",
+            codespaceName = "primary-cs",
+            displayName = "Primary"
+        )
+
+        var stoppedStarted = false
+        val startedFailed = StandbyBackupHandoff.executeReturnToPrimary(
+            targetPrimary = targetPrimary,
+            callbacks = StandbyReturnToPrimaryCallbacks(
+                onStatus = { _, _ -> },
+                preparePrimary = {
+                    BackupPreparationOutcome.StartedButEndpointUnavailable(
+                        detail = "endpoint timeout",
+                        origin = BackupOrigin.STARTED_BY_HANDOFF
+                    )
+                },
+                hotSwapToPrimary = { _, _ -> false },
+                stopPrimaryCodespace = {
+                    stoppedStarted = true
+                    true
+                },
+                isStillDesired = { true }
+            )
+        )
+        assertFalse(startedFailed)
+        assertTrue(stoppedStarted)
+
+        var stoppedPreExisting = false
+        val preExistingFailed = StandbyBackupHandoff.executeReturnToPrimary(
+            targetPrimary = targetPrimary,
+            callbacks = StandbyReturnToPrimaryCallbacks(
+                onStatus = { _, _ -> },
+                preparePrimary = {
+                    BackupPreparationOutcome.StartedButEndpointUnavailable(
+                        detail = "endpoint timeout",
+                        origin = BackupOrigin.PRE_EXISTING
+                    )
+                },
+                hotSwapToPrimary = { _, _ -> false },
+                stopPrimaryCodespace = {
+                    stoppedPreExisting = true
+                    true
+                },
+                isStillDesired = { true }
+            )
+        )
+        assertFalse(preExistingFailed)
+        assertFalse(stoppedPreExisting)
+
+        var stoppedAmbiguous = false
+        val ambiguousFailed = StandbyBackupHandoff.executeReturnToPrimary(
+            targetPrimary = targetPrimary,
+            callbacks = StandbyReturnToPrimaryCallbacks(
+                onStatus = { _, _ -> },
+                preparePrimary = { BackupPreparationOutcome.FailedWithUnknownStartOutcome("HTTP 502") },
+                hotSwapToPrimary = { _, _ -> false },
+                stopPrimaryCodespace = {
+                    stoppedAmbiguous = true
+                    true
+                },
+                isStillDesired = { true }
+            )
+        )
+        assertFalse(ambiguousFailed)
+        assertFalse(stoppedAmbiguous)
+    }
+
+    @Test
+    fun executeReturnToPrimaryCancellationRespectsStartProvenance() = runBlocking {
+        val targetPrimary = sampleBackupCandidate().copy(
+            accountId = "acc-primary",
+            codespaceName = "primary-cs",
+            displayName = "Primary"
+        )
+
+        var stoppedConfirmed = false
+        val confirmedCancelled = try {
+            StandbyBackupHandoff.executeReturnToPrimary(
+                targetPrimary = targetPrimary,
+                callbacks = StandbyReturnToPrimaryCallbacks(
+                    onStatus = { _, _ -> },
+                    preparePrimary = { throw CancellationException("cancelled") },
+                    hotSwapToPrimary = { _, _ -> false },
+                    stopPrimaryCodespace = {
+                        stoppedConfirmed = true
+                        true
+                    },
+                    isStillDesired = { false },
+                    wasPrimaryStartConfirmed = { true }
+                )
+            )
+            false
+        } catch (_: CancellationException) {
+            true
+        }
+        assertTrue(confirmedCancelled)
+        assertTrue(stoppedConfirmed)
+
+        var stoppedUnconfirmed = false
+        val unconfirmedCancelled = try {
+            StandbyBackupHandoff.executeReturnToPrimary(
+                targetPrimary = targetPrimary,
+                callbacks = StandbyReturnToPrimaryCallbacks(
+                    onStatus = { _, _ -> },
+                    preparePrimary = { throw CancellationException("cancelled") },
+                    hotSwapToPrimary = { _, _ -> false },
+                    stopPrimaryCodespace = {
+                        stoppedUnconfirmed = true
+                        true
+                    },
+                    isStillDesired = { false },
+                    wasPrimaryStartConfirmed = { false }
+                )
+            )
+            false
+        } catch (_: CancellationException) {
+            true
+        }
+        assertTrue(unconfirmedCancelled)
+        assertFalse(stoppedUnconfirmed)
+    }
+}
