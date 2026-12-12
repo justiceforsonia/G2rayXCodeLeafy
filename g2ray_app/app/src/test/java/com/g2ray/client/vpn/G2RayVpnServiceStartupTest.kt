@@ -282,6 +282,25 @@ class G2RayVpnServiceStartupTest {
         }
     }
 
+    @Test
+    fun routeFailureCancelsPendingStandbyWorkInsteadOfWaitingForProviderPolling() = runTest {
+        withRejectedConfigService { service, _, _ ->
+            val pending = kotlinx.coroutines.Job()
+            setField(service, "standbyHandoffJob", pending)
+            setField(service, "activeProfile", profile())
+            setField(service, "desiredConnected", true)
+            G2RayVpnService::class.java.getDeclaredMethod("scheduleRouteRecovery",
+                String::class.java, Long::class.javaPrimitiveType, RouteFailureScope::class.java)
+                .apply { isAccessible = true }.invoke(service, "Fixture", 10_000L, RouteFailureScope.XrayRoute)
+            assertTrue(pending.isCancelled)
+            assertFalse(com.g2ray.client.model.VpnStateRepository.state.value.tunnelVerified)
+            val recovery = G2RayVpnService::class.java.getDeclaredField("routeRecoveryJob")
+                .apply { isAccessible = true }.get(service) as kotlinx.coroutines.Job
+            assertTrue(recovery.isActive)
+            recovery.cancel()
+        }
+    }
+
     private class HoldFirstDispatch(private val delegate: TestDispatcher) : CoroutineDispatcher() {
         val held = CompletableDeferred<Unit>()
         private var task: Pair<CoroutineContext, Runnable>? = null
@@ -986,6 +1005,42 @@ class G2RayVpnServiceStartupTest {
         }
         setField(service, "codespaceIdleWakeTimer", timer)
         return profile(origin = origin)
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun diagnosticAndStaleIdleSessionsCannotTriggerRemoteMutations() = runTest {
+        val wallMs = System.currentTimeMillis()
+        fun minutesAgo(minutes: Int) = java.time.Instant.ofEpochMilli(wallMs - minutes * 60_000L).toString()
+        val status = GitHubCodespaceResponse(
+            name = "fixture-primary", state = "Available", pending_operation = false,
+            last_used_at = minutesAgo(2), idle_timeout_minutes = 89
+        )
+        withStandbyFixture(status) { service, _, bridge, repository, _, _ ->
+            val selection = repository.activeSelection.value
+            val backupId = repository.accounts.value.single { it.codespaceName == "fixture-backup" }.id
+            repository.addApiKey(backupId, "Fixture", "backup-fixture", kind = ApiKeyKind.GITHUB_TOKEN)
+            val timer = CodespaceIdleWakeTimer().apply {
+                observe(IdleWakeTarget(0L, checkNotNull(selection.accountId), "fixture-primary"),
+                    status.copy(last_used_at = minutesAgo(87)), wallMs, SystemClock.elapsedRealtime())
+            }
+            setField(service, "codespaceIdleWakeTimer", timer)
+            setField(service, "desiredConnected", true)
+            val method = G2RayVpnService::class.java.getDeclaredMethod("maybeLaunchStandbyBackupHandoff")
+                .apply { isAccessible = true }
+            val job = G2RayVpnService::class.java.getDeclaredField("standbyHandoffJob")
+                .apply { isAccessible = true }
+            setField(service, "diagnosticLifecycleToken", 0L)
+            method.invoke(service)
+            assertNull(job.get(service))
+            setField(service, "diagnosticLifecycleToken", null)
+            method.invoke(service)
+            assertTrue(job.get(service) is kotlinx.coroutines.Job)
+            runCurrent()
+            assertNull(job.get(service))
+            assertEquals(0, bridge.starts)
+            assertEquals(selection, repository.activeSelection.value)
+        }
     }
 
     @Test

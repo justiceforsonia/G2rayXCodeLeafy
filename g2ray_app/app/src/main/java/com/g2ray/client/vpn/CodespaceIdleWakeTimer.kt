@@ -108,6 +108,23 @@ internal class CodespaceIdleWakeTimer {
         return remainingMs in -STANDBY_PREWARM_GRACE_MS..STANDBY_PREWARM_LEAD_MS
     }
 
+    /** An estimate alone must never authorize stopping an active developer session. */
+    @Synchronized
+    fun confirmsIdleWindow(
+        requested: IdleWakeTarget,
+        status: GitHubCodespaceResponse?,
+        wallMs: Long,
+        elapsedMs: Long
+    ): Boolean {
+        if (status?.pending_operation != false || !isInStandbyPrewarmWindow(requested, elapsedMs)) return false
+        val fresh = CodespaceIdleWakeTimer()
+        fresh.observe(requested, status, wallMs, elapsedMs)
+        val observed = fresh.estimate ?: return false
+        val current = estimate ?: return false
+        return observed.lastUsedMs == current.lastUsedMs && observed.minutes == current.minutes &&
+            fresh.isInStandbyPrewarmWindow(requested, elapsedMs)
+    }
+
     @Synchronized
     fun resetForFreshCycle(
         requested: IdleWakeTarget,

@@ -22,9 +22,12 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
 import retrofit2.Response
 import java.io.IOException
 
+@RunWith(RobolectricTestRunner::class)
 class StandbyBackupCyclingTest {
 
     private fun sampleProfile(
@@ -46,6 +49,14 @@ class StandbyBackupCyclingTest {
 
     private fun samplePrimaryProfile(): G2RayProfile =
         sampleProfile(host = "cs-primary-443.app.github.dev", address = "203.0.113.2", port = 443)
+
+    private fun samplePrimaryCandidate() = StandbyBackupCandidate(
+        accountId = "acc-primary",
+        codespaceName = "cs-primary",
+        displayName = "Primary",
+        profile = samplePrimaryProfile(),
+        githubToken = "fixture-primary"
+    )
 
     private fun sampleCandidate(): Pair<StandbyBackupCandidate, Pair<G2RayAccount, StoredG2RayProfile>> {
         val account = G2RayAccount(
@@ -141,8 +152,98 @@ class StandbyBackupCyclingTest {
         assertTrue(StandbyBackupHandoff.isEndpointHttpStatusReady(Transport.WS, 200))
         assertTrue(StandbyBackupHandoff.isEndpointHttpStatusReady(Transport.WS, 400))
         assertTrue(StandbyBackupHandoff.isEndpointHttpStatusReady(Transport.WS, 426))
+        assertFalse(StandbyBackupHandoff.isEndpointHttpStatusReady(Transport.WS, 404))
         assertFalse(StandbyBackupHandoff.isEndpointHttpStatusReady(Transport.WS, 403))
         assertFalse(StandbyBackupHandoff.isEndpointHttpStatusReady(Transport.WS, 502))
+        assertTrue(StandbyBackupHandoff.acceptsStatusLine(Transport.XHTTP, "HTTP/1.1 200 OK"))
+        assertFalse(StandbyBackupHandoff.acceptsStatusLine(Transport.XHTTP, "error 200"))
+        assertFalse(StandbyBackupHandoff.acceptsStatusLine(Transport.WS, "HTTP/1.1 404 Not Found"))
+        assertTrue(runCatching {
+            StandbyBackupHandoff.buildEndpointReadinessRequest(wsProfile.copy(path = "/x\r\nOther: y"))
+        }.isFailure)
+    }
+
+    @Test
+    fun staleAccountSelectionDoesNotAuthorizeLifecycleChanges() {
+        assertNull(StandbyBackupHandoff.resolvePeerAccountId("a", null, "b", "c"))
+        assertNull(StandbyBackupHandoff.resolvePeerAccountId("b", "Backup", "c", "a"))
+    }
+
+    @Test
+    fun cancelledResetNeverStopsTheActiveBackup() = runBlocking {
+        val backup = sampleCandidate().first
+        var stops = 0
+        val result = runCatching {
+            StandbyBackupHandoff.execute(samplePrimaryProfile(), backup, StandbyHandoffCallbacks(
+                onStatus = { _, _ -> },
+                prepareBackup = { BackupPreparationOutcome.Ready(BackupOrigin.STARTED_BY_HANDOFF) },
+                hotSwapToBackup = { _, _ -> true },
+                hotSwapToPrimary = { _, _ -> error("No handback") },
+                resetPrimary = { throw CancellationException("network changed") },
+                stopBackupCodespace = { stops++; true },
+                isStillDesired = { true }
+            ))
+        }
+        assertTrue(result.exceptionOrNull() is CancellationException)
+        assertEquals(0, stops)
+    }
+
+    @Test
+    fun ambiguousStopPollsWithoutSendingAnotherStop() = runBlocking {
+        var clock = 0L
+        var stops = 0
+        assertFalse(StandbyBackupShutdownCoordinator.stopAndConfirm("cs-backup", BackupStopCallbacks(
+            stopBackup = { stops++; false },
+            readStatus = { GitHubCodespaceResponse(name = "cs-backup", state = "Available", pending_operation = false) },
+            nowMs = { clock }, delayMs = { clock += it }
+        )))
+        assertEquals(1, stops)
+        stops = 0
+        val failed = PrimaryCodespaceResetCoordinator.resetPrimary("cs-primary", PrimaryResetCallbacks(
+            stopPrimary = { stops++; false },
+            readStatus = { GitHubCodespaceResponse(name = "cs-primary", state = "Available", pending_operation = false) },
+            wakePrimary = { error("No confirmed shutdown") },
+            waitEndpointReady = { error("No confirmed shutdown") },
+            isStillCurrent = { true }, nowMs = { clock }, delayMs = { clock += it }
+        ))
+        assertTrue(failed is PrimaryResetOutcome.Failed)
+        assertEquals(1, stops)
+    }
+
+    @Test
+    fun strictStartRequiresStoppedEvidenceAndNeverClaimsAnUnrelatedState() = runBlocking {
+        for (pending in listOf(null, false)) {
+            var clock = 0L
+            var starts = 0
+            val api = object : GitHubCodespacesApiService {
+                override suspend fun getCodespace(codespaceName: String, authorization: String) =
+                    Response.success(GitHubCodespaceResponse(name = codespaceName, state = "Shutdown", pending_operation = pending))
+                override suspend fun startCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
+                    starts++
+                    return Response.success(GitHubCodespaceResponse(name = codespaceName, state = "ShuttingDown"))
+                }
+            }
+            val outcome = GitHubCodespaceCoordinator(api, nowMs = { clock }, sleep = { clock += it })
+                .ensureAvailable("cs-backup", "fixture", requireExactIdentity = true, maxAttempts = 2)
+            assertEquals(if (pending == false) 1 else 0, starts)
+            assertFalse(outcome.startProvenance == GitHubStartProvenance.START_SENT_ACKNOWLEDGED)
+        }
+    }
+
+    @Test
+    fun stopDeadlineRejectsALateConfirmationEvenIfTheServerEventuallyStopped() = runBlocking {
+        var clock = 0L
+        val result = PrimaryCodespaceResetCoordinator.resetPrimary("cs-primary", PrimaryResetCallbacks(
+            stopPrimary = { true },
+            readStatus = {
+                clock += PrimaryCodespaceResetCoordinator.STOP_CONFIRM_TIMEOUT_MS + 1
+                GitHubCodespaceResponse(name = "cs-primary", state = "Shutdown", pending_operation = false)
+            },
+            wakePrimary = { error("Stale confirmation must not authorize start") },
+            waitEndpointReady = { error("Stale confirmation must not authorize handback") },
+            isStillCurrent = { true }, nowMs = { clock }, delayMs = { clock += it }
+        ))
+        assertEquals(PrimaryResetFailureStage.SHUTDOWN_NOT_CONFIRMED, (result as PrimaryResetOutcome.Failed).stage)
     }
 
     @Test
@@ -551,11 +652,7 @@ class StandbyBackupCyclingTest {
 
     @Test
     fun executeReturnToPrimarySwapsBackCleanlyWithoutStoppingPrimary() = runBlocking {
-        val targetPrimary = sampleBackupCandidate().copy(
-            accountId = "acc-primary",
-            codespaceName = "primary-cs",
-            displayName = "Primary"
-        )
+        val targetPrimary = samplePrimaryCandidate()
         var stopped = false
         var swappedTo: String? = null
         val returned = StandbyBackupHandoff.executeReturnToPrimary(
@@ -582,11 +679,7 @@ class StandbyBackupCyclingTest {
 
     @Test
     fun executeReturnToPrimaryStopsNewlyStartedPrimaryOnlyWhenConfirmed() = runBlocking {
-        val targetPrimary = sampleBackupCandidate().copy(
-            accountId = "acc-primary",
-            codespaceName = "primary-cs",
-            displayName = "Primary"
-        )
+        val targetPrimary = samplePrimaryCandidate()
 
         var stoppedStarted = false
         val startedFailed = StandbyBackupHandoff.executeReturnToPrimary(
@@ -652,11 +745,7 @@ class StandbyBackupCyclingTest {
 
     @Test
     fun executeReturnToPrimaryCancellationRespectsStartProvenance() = runBlocking {
-        val targetPrimary = sampleBackupCandidate().copy(
-            accountId = "acc-primary",
-            codespaceName = "primary-cs",
-            displayName = "Primary"
-        )
+        val targetPrimary = samplePrimaryCandidate()
 
         var stoppedConfirmed = false
         val confirmedCancelled = try {
@@ -670,7 +759,7 @@ class StandbyBackupCyclingTest {
                         stoppedConfirmed = true
                         true
                     },
-                    isStillDesired = { false },
+                    isStillDesired = { true },
                     wasPrimaryStartConfirmed = { true }
                 )
             )
@@ -693,7 +782,7 @@ class StandbyBackupCyclingTest {
                         stoppedUnconfirmed = true
                         true
                     },
-                    isStillDesired = { false },
+                    isStillDesired = { true },
                     wasPrimaryStartConfirmed = { false }
                 )
             )

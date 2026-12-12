@@ -393,7 +393,9 @@ class GitHubCodespaceCoordinator(
                     )
                 }
                 "shutdown", "stopped" -> {
-                    if (prioritizeIdleWake && !startRequested && !codespace.confirmsStoppedCodespace(normalizedName)) {
+                    if ((prioritizeIdleWake || requireExactIdentity) && !startRequested &&
+                        !codespace.confirmsStoppedCodespace(normalizedName)
+                    ) {
                         return GitHubCodespaceOutcome.TimedOut(
                             "GitHub did not confirm that the Codespace has finished stopping.",
                             idlePreflightOnly = true,
@@ -445,14 +447,21 @@ class GitHubCodespaceCoordinator(
                             rememberPrimaryLimit(credential, startResponse)
                             startRequested = true
                             val started = startResponse.body()
+                            val startedState = started?.state.orEmpty().trim().lowercase()
                             if (started == null || !identifiesCodespace(started, normalizedName) ||
-                                (requireExactIdentity && started.name != normalizedName)
+                                (requireExactIdentity && started.name != normalizedName) ||
+                                startedState !in setOf("starting", "available", "running")
                             ) {
                                 recordStartProvenance(GitHubStartProvenance.START_OUTCOME_AMBIGUOUS)
                                 uncertainStartFailure = "GitHub returned an unconfirmed start response"
                             } else {
-                                recordStartProvenance(GitHubStartProvenance.START_SENT_ACKNOWLEDGED)
-                                val startedState = started.state.orEmpty().trim().lowercase()
+                                // An already running workspace could have been started by someone else.
+                                // It is usable, but the caller cannot claim it for automatic cleanup.
+                                recordStartProvenance(
+                                    if (started.name == normalizedName && startedState == "starting")
+                                        GitHubStartProvenance.START_SENT_ACKNOWLEDGED
+                                    else GitHubStartProvenance.START_OUTCOME_AMBIGUOUS
+                                )
                                 if ((startedState == "available" || startedState == "running") &&
                                     started.pending_operation != true
                                 ) {

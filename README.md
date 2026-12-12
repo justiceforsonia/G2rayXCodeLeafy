@@ -173,18 +173,26 @@ local policy revision.
 For an authorized recovery test, stop the Android VPN and choose **Set as
 standby** on a different Codespace in **Settings**. Both workspaces need saved
 TLS configs whose SNI and HTTP host identify their own forwarded endpoint. The
-primary also needs a working direct GitHub wake credential. The standby is
-optional and uses an already reachable tunnel; the app does not start, stop,
-or cycle either workspace to keep it warm.
+primary also needs a working direct GitHub wake credential.
+
+**Upgrade note:** a saved standby selection now also participates in proactive
+handoff when both credentials and the other prerequisites are present. This is
+not a read-only setting. The app can start a peer and deliberately stop and
+restart the selected primary, including one started outside the app. That can
+interrupt an editor session or other clients. Only use isolated development
+workspaces you control. An acknowledged peer start does not prove exclusive use.
+An unconfirmed start, interrupted switch or failed cleanup can leave a workspace
+running and billable. Check the actual state in GitHub.
 
 After a failed route and confirmation that the primary is shutting down or
 stopped, the app tries the standby before normal recovery. An in-progress
 shutdown does not authorize a GitHub start. The app verifies the full VPN path before
 reporting the switch, retains the Android VPN interface and routing settings,
-and leaves the selected account and saved configs unchanged. It stays on the
-working standby until the user reconnects to the primary, avoiding an
-automatic second interruption. Existing streams may still need to reconnect
-when the exit changes.
+and leaves the selected account and saved configs unchanged. A return to the
+saved primary can happen automatically. The configured idle limit is an estimate
+based on GitHub activity, not a fixed runtime deadline. The Android interface
+stays open during swaps, but the client replaces its packet engine. Existing
+TCP connections can break even if both workspaces share an exit IP.
 
 The [device acceptance matrix](g2ray_app/PRODUCTION_TEST_MATRIX.md) distinguishes
 tested scenarios from open gates. Instant video, zero loss, indefinite uptime,

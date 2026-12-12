@@ -95,6 +95,15 @@ show a complete response and the expected backup egress, retain the Android
 VPN interface, and leave account selection, saved profiles, and routing
 unchanged. Unit tests do not establish stream continuity or a 24-hour session.
 
+This is a **reactive** fallback test. Diagnostic sessions must not autonomously
+stop a host. A passing result does not certify the separate proactive path.
+For regression coverage use simulated lifecycle responses: reject ambiguous
+identity, changes in last activity, disabled or reassigned peers, late results,
+unverified routes and duplicate stop requests. Cancel during each transition
+and check that the active route is not stopped as cleanup. A network failure
+during provider polling must still reach ordinary recovery. Never extrapolate
+from an open TUN or an HTTP status alone to uninterrupted application traffic.
+
 Use the debug build on a physical device, with the VPN stopped, the intended
 primary selected and a distinct running standby configured in Settings. Both
 must have working saved profiles. For this test use direct GitHub on the

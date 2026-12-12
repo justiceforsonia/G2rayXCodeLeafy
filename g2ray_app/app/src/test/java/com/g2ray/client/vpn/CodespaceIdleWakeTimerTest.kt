@@ -23,6 +23,26 @@ class CodespaceIdleWakeTimerTest {
     }
 
     @Test
+    fun staleLocalEstimateCannotAuthorizeAStopAfterActivityOrAnAmbiguousRead() {
+        val timer = timer()
+        val confirmed = initialStatus.copy(pending_operation = false)
+        val now = due - 2 * minuteMs
+        fun accepted(status: GitHubCodespaceResponse?) =
+            timer.confirmsIdleWindow(target, status, wallMs + now - elapsedMs, now)
+        assertTrue(accepted(confirmed))
+        assertFalse(accepted(null))
+        assertFalse(accepted(initialStatus))
+        assertFalse(accepted(confirmed.copy(name = "different")))
+        assertFalse(accepted(confirmed.copy(last_used_at = null)))
+        assertFalse(accepted(confirmed.copy(pending_operation = true)))
+        assertFalse(accepted(confirmed.copy(state = "ShuttingDown")))
+        assertFalse(accepted(confirmed.copy(idle_timeout_minutes = 90)))
+        assertFalse(accepted(confirmed.copy(last_used_at = "2030-01-01T01:26:55Z")))
+        assertTrue(timer.claimIfNear(target, now))
+        assertFalse(accepted(confirmed))
+    }
+
+    @Test
     fun estimatesTheWindowUsingElapsedTimeAndClaimsItOnlyOnce() {
         val timer = timer()
         assertFalse(timer.claimIfNear(target, due - 5 * minuteMs - 1))

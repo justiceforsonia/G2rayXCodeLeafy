@@ -12,14 +12,39 @@ import (
 	"time"
 )
 
+type headersObservedTransport struct {
+	http.RoundTripper
+	observed chan struct{}
+}
+
+func (tr headersObservedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := tr.RoundTripper.RoundTrip(req)
+	if err == nil {
+		close(tr.observed)
+	}
+	return resp, err
+}
+
 func TestProbeReportsFirstByteSeparatelyFromCompleteBody(t *testing.T) {
+	observed := make(chan struct{})
 	server := newHTTP2Server(t, func(writer http.ResponseWriter, request *http.Request) {
 		writer.WriteHeader(http.StatusOK)
 		writer.(http.Flusher).Flush()
+		// Flush need not wake the client immediately on a busy host. Only
+		// start the body delay after the client actually received headers.
+		select {
+		case <-observed:
+		case <-request.Context().Done():
+			return
+		case <-time.After(5 * time.Second):
+			t.Error("Client did not observe HTTP/2 response headers")
+			return
+		}
 		time.Sleep(100 * time.Millisecond)
 		writer.Write([]byte("complete body"))
 	})
-	result := probe(server.Client(), &connectionTracker{}, endpoint{server.URL, http.StatusOK, "complete body"}, "test")
+	client := &http.Client{Transport: headersObservedTransport{server.Client().Transport, observed}}
+	result := probe(client, &connectionTracker{}, endpoint{server.URL, http.StatusOK, "complete body"}, "test")
 	if !result.Usable {
 		t.Fatalf("Expected a complete HTTP/2 response: %+v", result)
 	}

@@ -61,14 +61,14 @@ internal sealed class PrimaryResetOutcome {
 
 internal sealed class BackupPreparationOutcome {
     data class Ready(
-        val origin: BackupOrigin = BackupOrigin.STARTED_BY_HANDOFF
+        val origin: BackupOrigin
     ) : BackupPreparationOutcome()
 
     data object NotStarted : BackupPreparationOutcome()
 
     data class StartedButEndpointUnavailable(
         val detail: String = "",
-        val origin: BackupOrigin = BackupOrigin.STARTED_BY_HANDOFF
+        val origin: BackupOrigin
     ) : BackupPreparationOutcome()
 
     /**
@@ -105,81 +105,38 @@ internal data class BackupStopCallbacks(
 internal object StandbyBackupShutdownCoordinator {
     const val STOP_CONFIRM_TIMEOUT_MS = 30_000L
     const val STOP_POLL_INTERVAL_MS = 1_500L
-    const val INITIAL_STOP_RETRY_DELAY_MS = 1_500L
-    const val STOP_RETRY_IF_STILL_AVAILABLE_MS = 10_000L
 
     suspend fun stopAndConfirm(
         expectedCodespaceName: String,
         callbacks: BackupStopCallbacks
     ): Boolean {
         val expected = expectedCodespaceName.trim()
-        if (expected.isEmpty()) return true
-        val startedAt = callbacks.nowMs()
-        val deadline = startedAt + STOP_CONFIRM_TIMEOUT_MS
+        if (expected.isEmpty()) return false
+        val deadline = callbacks.nowMs() + STOP_CONFIRM_TIMEOUT_MS
 
-        suspend fun boundedStop(): Boolean {
-            val rem = deadline - callbacks.nowMs()
-            if (rem <= 0L) return false
-            return try {
-                withTimeoutOrNull(rem) { callbacks.stopBackup() } ?: false
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                false
-            }
+        // A lost reply is not permission to stop a workspace again. Only poll
+        // after the first POST; a later Available may be a new session.
+        try {
+            withTimeoutOrNull(STOP_CONFIRM_TIMEOUT_MS) { callbacks.stopBackup() }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Reconcile below.
         }
-
-        suspend fun boundedReadStatus(): GitHubCodespaceResponse? {
-            val rem = deadline - callbacks.nowMs()
-            if (rem <= 0L) return null
-            return try {
-                withTimeoutOrNull(rem) { callbacks.readStatus() }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
+        while (callbacks.nowMs() < deadline) {
+            val remaining = deadline - callbacks.nowMs()
+            val status = try {
+                withTimeoutOrNull(remaining) { callbacks.readStatus() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
                 null
             }
+            if (callbacks.nowMs() >= deadline) break
+            if (status.confirmsStoppedCodespace(expected)) return true
+            if (status?.name != null && status.name != expected) return false
+            callbacks.delayMs(minOf(STOP_POLL_INTERVAL_MS, (deadline - callbacks.nowMs()).coerceAtLeast(0L)))
         }
-
-        var stopSent = boundedStop()
-
-        if (!stopSent && callbacks.nowMs() < deadline) {
-            val waitMs = minOf(INITIAL_STOP_RETRY_DELAY_MS, (deadline - callbacks.nowMs()).coerceAtLeast(0L))
-            if (waitMs > 0L) callbacks.delayMs(waitMs)
-            if (callbacks.nowMs() < deadline) {
-                stopSent = boundedStop()
-            }
-        }
-
-        var retriedAvailableStop = false
-        while (callbacks.nowMs() < deadline) {
-            val resp = boundedReadStatus()
-            if (callbacks.nowMs() > deadline) break
-            if (resp.confirmsStoppedCodespace(expected)) {
-                return true
-            }
-
-            val nowAfterRead = callbacks.nowMs()
-            if (nowAfterRead >= deadline) break
-
-            val state = resp?.state?.trim()?.lowercase()
-            if (!retriedAvailableStop &&
-                resp != null &&
-                resp.name == expected &&
-                state == "available" &&
-                resp.pending_operation == false &&
-                nowAfterRead - startedAt >= STOP_RETRY_IF_STILL_AVAILABLE_MS
-            ) {
-                retriedAvailableStop = true
-                stopSent = boundedStop() || stopSent
-                if (callbacks.nowMs() >= deadline) break
-            }
-
-            val sleepMs = minOf(STOP_POLL_INTERVAL_MS, (deadline - callbacks.nowMs()).coerceAtLeast(0L))
-            if (sleepMs <= 0L) break
-            callbacks.delayMs(sleepMs)
-        }
-
         return false
     }
 }
@@ -194,8 +151,6 @@ internal object PrimaryCodespaceResetCoordinator {
     const val ENDPOINT_BUDGET_MS = 35_000L
     const val TOTAL_RESET_BUDGET_MS = STOP_CONFIRM_TIMEOUT_MS + WAKE_BUDGET_MS + ENDPOINT_BUDGET_MS
     const val STOP_POLL_INTERVAL_MS = 1_500L
-    const val STOP_RETRY_IF_STILL_AVAILABLE_MS = 10_000L
-    const val INITIAL_STOP_RETRY_DELAY_MS = 1_500L
 
     suspend fun resetPrimary(
         expectedCodespaceName: String,
@@ -220,54 +175,25 @@ internal object PrimaryCodespaceResetCoordinator {
 
         if (!callbacks.isStillCurrent()) return PrimaryResetOutcome.Cancelled(diag())
 
-        stopAttempts++
-        var stopSent = callbacks.stopPrimary()
-        if (!callbacks.isStillCurrent()) return PrimaryResetOutcome.Cancelled(diag())
-
-        if (!stopSent && callbacks.nowMs() < stopConfirmDeadline) {
-            val waitMs = minOf(INITIAL_STOP_RETRY_DELAY_MS, (stopConfirmDeadline - callbacks.nowMs()).coerceAtLeast(0L))
-            if (waitMs > 0L) callbacks.delayMs(waitMs)
-            if (!callbacks.isStillCurrent()) return PrimaryResetOutcome.Cancelled(diag())
-            if (callbacks.nowMs() < stopConfirmDeadline) {
-                stopAttempts++
-                stopSent = callbacks.stopPrimary()
-                if (!callbacks.isStillCurrent()) return PrimaryResetOutcome.Cancelled(diag())
-            }
+        if (expected.isBlank()) {
+            return PrimaryResetOutcome.Failed(PrimaryResetFailureStage.IDENTITY_MISMATCH, "Missing primary identity", diag())
         }
-
-        var retriedAvailableStop = false
+        stopAttempts++
+        val stopSent = withTimeoutOrNull(stopConfirmDeadline - callbacks.nowMs()) { callbacks.stopPrimary() } == true
         while (callbacks.nowMs() < stopConfirmDeadline) {
             if (!callbacks.isStillCurrent()) return PrimaryResetOutcome.Cancelled(diag())
-            val resp = callbacks.readStatus()
+            val resp = withTimeoutOrNull(stopConfirmDeadline - callbacks.nowMs()) { callbacks.readStatus() }
             if (!callbacks.isStillCurrent()) return PrimaryResetOutcome.Cancelled(diag())
-            val state = resp?.state?.trim()?.lowercase()
-            if (state != null) lastState = state
-
+            if (callbacks.nowMs() >= stopConfirmDeadline) break
+            if (resp?.name != null && resp.name != expected) {
+                return PrimaryResetOutcome.Failed(PrimaryResetFailureStage.IDENTITY_MISMATCH, "Unexpected primary identity", diag())
+            }
+            if (resp?.state != null) lastState = resp.state.trim().lowercase()
             if (resp.confirmsStoppedCodespace(expected)) {
                 confirmedShutdown = true
                 break
             }
-
-            val nowAfterRead = callbacks.nowMs()
-            if (nowAfterRead >= stopConfirmDeadline) break
-
-            if (!retriedAvailableStop &&
-                resp != null &&
-                resp.name == expected &&
-                state == "available" &&
-                resp.pending_operation == false &&
-                nowAfterRead - operationStartedAt >= STOP_RETRY_IF_STILL_AVAILABLE_MS
-            ) {
-                retriedAvailableStop = true
-                stopAttempts++
-                stopSent = callbacks.stopPrimary() || stopSent
-                if (!callbacks.isStillCurrent()) return PrimaryResetOutcome.Cancelled(diag())
-                if (callbacks.nowMs() >= stopConfirmDeadline) break
-            }
-
-            val sleepMs = minOf(STOP_POLL_INTERVAL_MS, (stopConfirmDeadline - callbacks.nowMs()).coerceAtLeast(0L))
-            if (sleepMs <= 0L) break
-            callbacks.delayMs(sleepMs)
+            callbacks.delayMs(minOf(STOP_POLL_INTERVAL_MS, (stopConfirmDeadline - callbacks.nowMs()).coerceAtLeast(0L)))
         }
 
         if (!callbacks.isStillCurrent()) return PrimaryResetOutcome.Cancelled(diag())
@@ -381,7 +307,13 @@ internal data class StandbyReturnToPrimaryCallbacks(
  * - Pre-existing backups and ambiguous start outcomes are NEVER stopped automatically.
  */
 internal object StandbyBackupHandoff {
-    private val READY_WS_HTTP_STATUSES = setOf(200, 400, 404, 405, 426)
+    private val READY_WS_HTTP_STATUSES = setOf(200, 400, 405, 426)
+    private val statusLine = Regex("""HTTP/1\.[01] ([0-9]{3})(?: .*)?""")
+
+    fun acceptsStatusLine(transport: Transport, line: String): Boolean {
+        val code = statusLine.matchEntire(line)?.groupValues?.get(1)?.toIntOrNull() ?: return false
+        return isEndpointHttpStatusReady(transport, code)
+    }
 
     fun buildEndpointReadinessRequest(profile: G2RayProfile): String {
         val rawPath = profile.path.trim().ifEmpty { "/" }
@@ -389,6 +321,8 @@ internal object StandbyBackupHandoff {
         val hostHeader = profile.hostHeader?.takeIf { it.isNotBlank() }
             ?: profile.sni?.takeIf { it.isNotBlank() }
             ?: profile.address
+        require(normalizedPath.none { it.isWhitespace() || it.isISOControl() } &&
+            hostHeader.none { it.isWhitespace() || it.isISOControl() }) { "Invalid readiness request" }
         return when (profile.transport) {
             Transport.XHTTP ->
                 "OPTIONS $normalizedPath HTTP/1.1\r\nHost: $hostHeader\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n"
@@ -416,10 +350,13 @@ internal object StandbyBackupHandoff {
     ): String? {
         val current = currentAccountId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val configuredStandby = configuredStandbyAccountId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val saved = savedPrimaryAccountId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val peer = if (activeStandbyName == null) {
+            if (saved != current) return null
             configuredStandby
         } else {
-            savedPrimaryAccountId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            if (configuredStandby != current) return null
+            saved
         }
         return peer.takeIf { it != current }
     }
@@ -492,17 +429,6 @@ internal object StandbyBackupHandoff {
                     false
                 }
                 if (stopped) {
-                    backupCleaned = true
-                    return@withContext true
-                }
-                val retryStopped = try {
-                    callbacks.stopBackupCodespace(backup)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Throwable) {
-                    false
-                }
-                if (retryStopped) {
                     backupCleaned = true
                     return@withContext true
                 }
@@ -598,59 +524,44 @@ internal object StandbyBackupHandoff {
             return false
         }
 
-        var restored = false
-        var preserveFinalMessage = false
-        var cancelledByException = false
-        try {
-            if (!callbacks.isStillDesired()) return false
-            callbacks.onStatus(
-                StandbyBackupPhase.RESETTING_PRIMARY,
-                "Resetting primary Codespace 89m cycle while traffic runs on $backupName..."
-            )
-            when (val resetOutcome = callbacks.resetPrimary()) {
-                is PrimaryResetOutcome.Ready -> {
-                    if (!callbacks.isStillDesired()) return false
-                    callbacks.onPrimaryResetConfirmed(resetOutcome.response)
+        // Once the backup is carrying traffic only verified handback authorizes cleanup.
+        if (!callbacks.isStillDesired()) return false
+        callbacks.onStatus(
+            StandbyBackupPhase.RESETTING_PRIMARY,
+            "Resetting primary Codespace 89m cycle while traffic runs on $backupName..."
+        )
+        when (val resetOutcome = callbacks.resetPrimary()) {
+            is PrimaryResetOutcome.Ready -> {
+                if (!callbacks.isStillDesired()) return false
+                callbacks.onPrimaryResetConfirmed(resetOutcome.response)
+            }
+            is PrimaryResetOutcome.Failed -> {
+                if (callbacks.isStillDesired()) {
+                    callbacks.onStatus(
+                        StandbyBackupPhase.IDLE,
+                        failureStatusMessage(resetOutcome.stage, backupName)
+                    )
                 }
-                is PrimaryResetOutcome.Failed -> {
-                    if (callbacks.isStillDesired()) {
-                        callbacks.onStatus(
-                            StandbyBackupPhase.IDLE,
-                            failureStatusMessage(resetOutcome.stage, backupName)
-                        )
-                    }
-                    return false
-                }
-                is PrimaryResetOutcome.Cancelled -> return false
+                return false
             }
-            if (!callbacks.isStillDesired()) return false
-
-            callbacks.onStatus(
-                StandbyBackupPhase.RESTORING_PRIMARY,
-                "Primary reset complete; switching back to primary..."
-            )
-            restored = callbacks.hotSwapToPrimary(primaryProfile, "Connected (primary 89m cycle refreshed via standby handoff)")
-            if (restored) {
-                val stopped = cleanupBackupOnce("Primary restored")
-                if (!stopped) preserveFinalMessage = true
-            } else if (callbacks.isStillDesired()) {
-                callbacks.onStatus(
-                    StandbyBackupPhase.IDLE,
-                    "Primary route verification failed on handback; staying connected on Standby Backup ($backupName)"
-                )
-            }
-            return restored
-        } catch (e: CancellationException) {
-            cancelledByException = true
-            throw e
-        } finally {
-            if (!restored && backupOwnedByHandoff && (!callbacks.isStillDesired() || cancelledByException)) {
-                cleanupBackupOnce("Standby handoff cancelled")
-            }
-            if (restored && !preserveFinalMessage) {
-                callbacks.onStatus(StandbyBackupPhase.IDLE, "")
-            }
+            is PrimaryResetOutcome.Cancelled -> return false
         }
+        if (!callbacks.isStillDesired()) return false
+
+        callbacks.onStatus(
+            StandbyBackupPhase.RESTORING_PRIMARY,
+            "Primary reset complete; switching back to primary..."
+        )
+        val restored = callbacks.hotSwapToPrimary(primaryProfile, "Connected (primary route verified)")
+        if (restored) {
+            if (cleanupBackupOnce("Primary restored")) callbacks.onStatus(StandbyBackupPhase.IDLE, "")
+        } else if (callbacks.isStillDesired()) {
+            callbacks.onStatus(
+                StandbyBackupPhase.IDLE,
+                "Primary route verification failed on handback; staying connected on Standby Backup ($backupName)"
+            )
+        }
+        return restored
     }
 
     /**
@@ -682,17 +593,6 @@ internal object StandbyBackupHandoff {
                     false
                 }
                 if (stopped) {
-                    primaryCleaned = true
-                    return@withContext true
-                }
-                val retryStopped = try {
-                    callbacks.stopPrimaryCodespace(targetPrimary)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Throwable) {
-                    false
-                }
-                if (retryStopped) {
                     primaryCleaned = true
                     return@withContext true
                 }
