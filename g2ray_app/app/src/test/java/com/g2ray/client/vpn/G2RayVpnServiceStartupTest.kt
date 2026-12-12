@@ -1248,41 +1248,44 @@ class G2RayVpnServiceStartupTest {
     }
 
     @Test
+    fun deniedPrewarmOnlyBlocksTheBilledPeerAndSkipsSubsequentAutomaticAttempts() = checkDeniedPrewarm(402)
+
+    @Test
+    fun permissionFailureDoesNotMarkThePeerAsOutOfQuota() = checkDeniedPrewarm(403)
+
     @OptIn(ExperimentalCoroutinesApi::class)
-    fun deniedPrewarmOnlyBlocksTheBilledPeerAndSkipsSubsequentAutomaticAttempts() = runTest {
-        for (code in listOf(402, 403)) {
-            val wallMs = System.currentTimeMillis()
-            val status = GitHubCodespaceResponse(
-                name = "fixture-primary", state = "Available", pending_operation = false,
-                last_used_at = java.time.Instant.ofEpochMilli(wallMs - 87 * 60_000L).toString(),
-                idle_timeout_minutes = 89
-            )
-            withStandbyFixture(status, backupStartError = code) { service, _, bridge, repository, _, _ ->
-                val selection = repository.activeSelection.value
-                val primaryId = checkNotNull(selection.accountId)
-                val backupId = repository.accounts.value.single { it.codespaceName == "fixture-backup" }.id
-                repository.addApiKey(backupId, "Fixture", "backup-fixture", kind = ApiKeyKind.GITHUB_TOKEN)
-                val quota = QuotaEstimateStore(InMemorySecureStore())
-                setField(service, "quotaEstimates\$delegate", lazyOf(quota))
-                val timer = CodespaceIdleWakeTimer().apply {
-                    observe(IdleWakeTarget(0L, primaryId, "fixture-primary"), status, wallMs, SystemClock.elapsedRealtime())
-                }
-                setField(service, "codespaceIdleWakeTimer", timer)
-                setField(service, "desiredConnected", true)
-                val attempt = G2RayVpnService::class.java.getDeclaredMethod("maybeLaunchStandbyBackupHandoff")
-                    .apply { isAccessible = true }
+    private fun checkDeniedPrewarm(code: Int) = runTest {
+        val wallMs = System.currentTimeMillis()
+        val status = GitHubCodespaceResponse(
+            name = "fixture-primary", state = "Available", pending_operation = false,
+            last_used_at = java.time.Instant.ofEpochMilli(wallMs - 87 * 60_000L).toString(),
+            idle_timeout_minutes = 89
+        )
+        withStandbyFixture(status, backupStartError = code) { service, _, bridge, repository, _, _ ->
+            val selection = repository.activeSelection.value
+            val primaryId = checkNotNull(selection.accountId)
+            val backupId = repository.accounts.value.single { it.codespaceName == "fixture-backup" }.id
+            repository.addApiKey(backupId, "Fixture", "backup-fixture", kind = ApiKeyKind.GITHUB_TOKEN)
+            val quota = QuotaEstimateStore(InMemorySecureStore())
+            setField(service, "quotaEstimates\$delegate", lazyOf(quota))
+            val timer = CodespaceIdleWakeTimer().apply {
+                observe(IdleWakeTarget(0L, primaryId, "fixture-primary"), status, wallMs, SystemClock.elapsedRealtime())
+            }
+            setField(service, "codespaceIdleWakeTimer", timer)
+            setField(service, "desiredConnected", true)
+            val attempt = G2RayVpnService::class.java.getDeclaredMethod("maybeLaunchStandbyBackupHandoff")
+                .apply { isAccessible = true }
+            attempt.invoke(service)
+            runCurrent()
+            assertEquals(code == 402, quota.isConfirmedBlocked(backupId))
+            assertFalse(quota.isConfirmedBlocked(primaryId))
+            if (code == 402) {
+                setField(service, "standbyLastFailedAttemptMs", 0L)
                 attempt.invoke(service)
                 runCurrent()
-                assertEquals(code == 402, quota.isConfirmedBlocked(backupId))
-                assertFalse(quota.isConfirmedBlocked(primaryId))
-                if (code == 402) {
-                    setField(service, "standbyLastFailedAttemptMs", 0L)
-                    attempt.invoke(service)
-                    runCurrent()
-                }
-                assertEquals(0, bridge.starts)
-                assertEquals(selection, repository.activeSelection.value)
             }
+            assertEquals(0, bridge.starts)
+            assertEquals(selection, repository.activeSelection.value)
         }
     }
 
