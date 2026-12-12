@@ -1037,7 +1037,7 @@ class G2RayViewModel internal constructor(
                     }
                     is CodespaceWakeOutcome.Failed -> {
                         if (outcome.httpCode == 402 || outcome.workerResponse?.quota_blocked == true) {
-                            withContext(Dispatchers.IO) { quotaEstimates.recordConfirmedBlock(account.id) }
+                            withContext(Dispatchers.IO) { runCatching { quotaEstimates.recordConfirmedBlock(account.id) } }
                         }
                         withContext(Dispatchers.IO) {
                             outcome.workerResponse?.let { response ->

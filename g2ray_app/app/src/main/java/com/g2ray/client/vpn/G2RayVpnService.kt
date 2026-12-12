@@ -2703,6 +2703,15 @@ class G2RayVpnService : VpnService() {
                 }
             }
 
+            fun rememberBillingDenial(accountId: String, outcome: GitHubCodespaceOutcome) {
+                if (outcome !is GitHubCodespaceOutcome.Failed || outcome.httpCode != 402 || !currentOperation()) return
+                // The rejected workspace is not the one currently carrying traffic.
+                // Persist the same per-account block as a manual wake, never a 403 or a timeout.
+                standbyLastFailedAttemptMs = SystemClock.elapsedRealtime()
+                publishHandoffStatus(StandbyBackupPhase.IDLE, "GitHub billing blocked the switch. Keeping the current route.")
+                runCatching { quotaEstimates.recordConfirmedBlock(accountId) }
+            }
+
             suspend fun preparePeerCodespace(peer: StandbyBackupCandidate): BackupPreparationOutcome {
                 if (!currentOperation() || (!runningOnStandby && !primaryStillIdle())) {
                     return BackupPreparationOutcome.NotStarted
@@ -2715,6 +2724,7 @@ class G2RayVpnService : VpnService() {
                     requireExactIdentity = true,
                     onStartProvenance = { peerStartProvenance.set(it) }
                 )
+                rememberBillingDenial(peer.accountId, outcome)
                 val startConfirmed = outcome.startProvenance == GitHubStartProvenance.START_SENT_ACKNOWLEDGED
                 val startAmbiguous = outcome.startProvenance == GitHubStartProvenance.START_OUTCOME_AMBIGUOUS
                 if (BuildConfig.DEBUG) Log.i("G2RayVpnService", "standby_start=${outcome.startProvenance}")
@@ -2907,7 +2917,7 @@ class G2RayVpnService : VpnService() {
                                                 token = currentToken,
                                                 maxWaitMs = wakeBudgetMs,
                                                 requireExactIdentity = true
-                                            )
+                                            ).also { rememberBillingDenial(target.accountId, it) }
                                         },
                                         waitEndpointReady = { endpointBudgetMs ->
                                             waitUntilCodespaceEndpointReady(

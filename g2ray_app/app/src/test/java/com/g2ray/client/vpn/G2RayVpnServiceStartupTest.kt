@@ -46,6 +46,7 @@ import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.CoroutineContext
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -1246,10 +1247,50 @@ class G2RayVpnServiceStartupTest {
             listOf(saved))?.profile)
     }
 
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun deniedPrewarmOnlyBlocksTheBilledPeerAndSkipsSubsequentAutomaticAttempts() = runTest {
+        for (code in listOf(402, 403)) {
+            val wallMs = System.currentTimeMillis()
+            val status = GitHubCodespaceResponse(
+                name = "fixture-primary", state = "Available", pending_operation = false,
+                last_used_at = java.time.Instant.ofEpochMilli(wallMs - 87 * 60_000L).toString(),
+                idle_timeout_minutes = 89
+            )
+            withStandbyFixture(status, backupStartError = code) { service, _, bridge, repository, _, _ ->
+                val selection = repository.activeSelection.value
+                val primaryId = checkNotNull(selection.accountId)
+                val backupId = repository.accounts.value.single { it.codespaceName == "fixture-backup" }.id
+                repository.addApiKey(backupId, "Fixture", "backup-fixture", kind = ApiKeyKind.GITHUB_TOKEN)
+                val quota = QuotaEstimateStore(InMemorySecureStore())
+                setField(service, "quotaEstimates\$delegate", lazyOf(quota))
+                val timer = CodespaceIdleWakeTimer().apply {
+                    observe(IdleWakeTarget(0L, primaryId, "fixture-primary"), status, wallMs, SystemClock.elapsedRealtime())
+                }
+                setField(service, "codespaceIdleWakeTimer", timer)
+                setField(service, "desiredConnected", true)
+                val attempt = G2RayVpnService::class.java.getDeclaredMethod("maybeLaunchStandbyBackupHandoff")
+                    .apply { isAccessible = true }
+                attempt.invoke(service)
+                runCurrent()
+                assertEquals(code == 402, quota.isConfirmedBlocked(backupId))
+                assertFalse(quota.isConfirmedBlocked(primaryId))
+                if (code == 402) {
+                    setField(service, "standbyLastFailedAttemptMs", 0L)
+                    attempt.invoke(service)
+                    runCurrent()
+                }
+                assertEquals(0, bridge.starts)
+                assertEquals(selection, repository.activeSelection.value)
+            }
+        }
+    }
+
     private suspend fun TestScope.withStandbyFixture(
         status: GitHubCodespaceResponse = GitHubCodespaceResponse(
             name = "fixture-primary", state = "Shutdown", pending_operation = false
         ),
+        backupStartError: Int? = null,
         block: suspend (G2RayVpnService, ParcelFileDescriptor, RejectingBridge, AccountRepository,
             G2RayProfile, G2RayProfile) -> Unit
     ) = withRejectedConfigService(runningRouteProbe = RunningRouteProbe { RunningRouteResult(true) }) { service, tun, bridge ->
@@ -1276,20 +1317,31 @@ class G2RayVpnServiceStartupTest {
             override suspend fun probe() = RunningRouteResult(true)
         })
         var statusReads = 0
+        var peerStarts = 0
         setField(service, "githubCoordinator\$delegate", lazyOf(GitHubCodespaceCoordinator(
             object : GitHubCodespacesApiService {
                 override suspend fun getCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
+                    if (backupStartError != null && codespaceName == "fixture-backup") {
+                        return Response.success(GitHubCodespaceResponse(
+                            name = codespaceName, state = "Shutdown", pending_operation = false
+                        ))
+                    }
                     assertEquals("fixture-primary", codespaceName)
                     statusReads++
                     return Response.success(status)
                 }
 
-                override suspend fun startCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> =
-                    error("A standby test must not send a start request")
+                override suspend fun startCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
+                    checkNotNull(backupStartError) { "Unexpected standby start" }
+                    assertEquals("fixture-backup", codespaceName)
+                    peerStarts++
+                    return Response.error(backupStartError, "{}".toResponseBody())
+                }
             }
         )))
         block(service, tun, bridge, repository, selected, fallback)
         assertEquals("The standby case must exercise the primary confirmation", 1, statusReads)
+        assertEquals(if (backupStartError == null) 0 else 1, peerStarts)
         preferences.setStandbyAccountId(null)
         assertNull(preferences.readSettings().standbyAccountId)
     }
