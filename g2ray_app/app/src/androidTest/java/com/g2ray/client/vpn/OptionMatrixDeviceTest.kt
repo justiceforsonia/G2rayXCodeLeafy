@@ -177,12 +177,17 @@ class OptionMatrixDeviceTest {
         LiveVpnDeviceTest().selectedProfileUploadsThroughTunAndSocksControls()
     }
 
+    @Test fun downloadControlsWithExplicitFailoverSettingRestoresPreferences() = withExplicitFailover("liveDownloadControls") {
+        LiveVpnDeviceTest().selectedProfileDownloadsThroughTunAndSocksControls()
+    }
+
     @Test fun compareSameEdgeTransportAndRestorePreferences() = withExplicitFailover("sameEdgeComparison") {
         require(args().getString("optionFailover") == "false") { "The comparison must use only the requested edge" }
         val tests = LiveVpnDeviceTest()
         when (args().getString("comparisonPhase")) {
             "startup" -> tests.selectedProfileStartsWithSmallProbes()
             "browsing" -> tests.selectedProfileMeasuresSameEdgeBrowsingAndTransfers()
+            "download" -> tests.selectedProfileDownloadsThroughTunAndSocksControls()
             "video" -> tests.selectedProfilePlaysBoundedYoutubeSample()
             "instagram" -> tests.selectedProfileMeasuresInstagramOnSameEdge()
             "recovery" -> tests.selectedProfileRecoversAfterMobileDataOutage()
@@ -214,8 +219,8 @@ class OptionMatrixDeviceTest {
                 try { stop(context) } finally {
                     context.secureStore.putStrings(raw)
                     DiagnosticEvents.setEnabled(original.diagnosticsEnabled)
-                    assertEquals(original, prefs.readSettings())
-                    assertEquals(selection, context.accountRepository.activeSelection.value)
+                    assertTrue("Comparison changed VPN settings", original == prefs.readSettings())
+                    assertTrue("Comparison changed the selected profile", selection == context.accountRepository.activeSelection.value)
                     check(saved.delete())
                     if (gate == "sameEdgeComparison") report("comparison_preferences_restored=true selection_unchanged=true")
                 }
@@ -374,6 +379,7 @@ class OptionMatrixDeviceTest {
                     scenario.onActivity { activity ->
                         ContextCompat.startForegroundService(activity, Intent(activity, G2RayVpnService::class.java).apply {
                             action = G2RayVpnService.ACTION_START
+                            putExtra(G2RayVpnService.EXTRA_DIAGNOSTIC_SESSION, true)
                             putExtra(G2RayVpnService.EXTRA_RAW_PROFILE_URI, rawUri)
                             putExtra(G2RayVpnService.EXTRA_ACCOUNT_ID, selected.accountId)
                             putExtra(G2RayVpnService.EXTRA_VPN_ENGINE_MODE, mode.storageValue)
@@ -459,6 +465,13 @@ class OptionMatrixDeviceTest {
         val file = backup(context)
         if (!file.exists()) { report("option_restore needed=false"); return@runBlocking }
         val saved = parseOptionBackup(JSONObject(file.readText()))
+        args().getString("expectedProfileId")?.let { expected ->
+            check(context.accountRepository.activeSelection.value.profileId == expected) { "Restore the original profile first" }
+            check(saved.all { (key, value) -> context.secureStore.getString(key, null) == value }) {
+                "Settings have changed since the comparison; refusing to overwrite them"
+            }
+            report("option_restore original_profile_and_options_verified=true")
+        }
         stop(context)
         context.secureStore.putStrings(saved)
         DiagnosticEvents.setEnabled(VpnEnginePreferences(context.secureStore).isDiagnosticsEnabled())

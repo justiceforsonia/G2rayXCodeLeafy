@@ -19,6 +19,7 @@ import com.g2ray.client.network.CodespaceWakeCoordinator
 import com.g2ray.client.network.GitHubCodespaceOutcome
 import com.g2ray.client.network.GitHubCodespaceCoordinator
 import com.g2ray.client.network.GitHubCodespaceResponse
+import com.g2ray.client.network.confirmsStoppedCodespace
 import com.g2ray.client.network.GitHubCodespacesApiService
 import com.g2ray.client.parser.VlessUriParser
 import java.lang.reflect.InvocationTargetException
@@ -42,6 +43,7 @@ import kotlinx.coroutines.test.TestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.withContext
 import kotlin.coroutines.CoroutineContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -76,7 +78,7 @@ class G2RayVpnServiceStartupTest {
                 }
             })
 
-            val result = invokeRoute(service, "startEngineAndVerify", profile(), tun, ActiveVpnEngine.XrayNative, 0L)
+            val result = invokeRoute(service, "startEngineAndVerify", profile(), tun, ActiveVpnEngine.XrayNative, 0L, null)
 
             assertTrue(result.success)
             assertEquals(0L, result.verifiedNetworkGeneration)
@@ -98,7 +100,7 @@ class G2RayVpnServiceStartupTest {
                 }
             })
 
-            val result = invokeRoute(service, "startEngineAndVerify", profile(), tun, ActiveVpnEngine.XrayNative, 0L)
+            val result = invokeRoute(service, "startEngineAndVerify", profile(), tun, ActiveVpnEngine.XrayNative, 0L, null)
 
             assertFalse(result.success)
             assertEquals(RouteFailureScope.PacketEngine, result.failureScope)
@@ -123,7 +125,7 @@ class G2RayVpnServiceStartupTest {
                 }
             })
 
-            val result = invokeRoute(service, "startEngineAndVerify", profile(), tun, ActiveVpnEngine.XrayNative, 0L)
+            val result = invokeRoute(service, "startEngineAndVerify", profile(), tun, ActiveVpnEngine.XrayNative, 0L, null)
 
             assertFalse(result.success)
             assertEquals(RouteFailureScope.DialerBinding, result.failureScope)
@@ -145,7 +147,7 @@ class G2RayVpnServiceStartupTest {
                 }
             })
 
-            val result = invokeRoute(service, "startEngineAndVerify", profile(), tun, ActiveVpnEngine.XrayNative, 0L)
+            val result = invokeRoute(service, "startEngineAndVerify", profile(), tun, ActiveVpnEngine.XrayNative, 0L, null)
 
             assertFalse(result.success)
             assertEquals(RouteFailureScope.DialerBinding, result.failureScope)
@@ -167,7 +169,7 @@ class G2RayVpnServiceStartupTest {
             })
 
             val error = runCatching {
-                invokeRoute(service, "startEngineAndVerify", profile(), tun, ActiveVpnEngine.XrayNative, 0L)
+                invokeRoute(service, "startEngineAndVerify", profile(), tun, ActiveVpnEngine.XrayNative, 0L, null)
             }.exceptionOrNull()
 
             assertTrue(error is CancellationException)
@@ -190,7 +192,7 @@ class G2RayVpnServiceStartupTest {
                 }
             })
             val result = invokeRoute(service, "startEngineAndVerify", profile(), tun,
-                ActiveVpnEngine.XrayNative, 0L)
+                ActiveVpnEngine.XrayNative, 0L, null)
             assertFalse("A route tested on the old network must not be accepted", result.success)
             assertEquals(RouteFailureScope.DialerBinding, result.failureScope)
             assertEquals(1, bridge.starts)
@@ -210,7 +212,7 @@ class G2RayVpnServiceStartupTest {
                 }
             })
             val result = invokeRoute(service, "startEngineAndVerify", profile(), tun,
-                ActiveVpnEngine.XrayNative, 0L)
+                ActiveVpnEngine.XrayNative, 0L, null)
             assertFalse(result.success)
             assertEquals(RouteFailureScope.DialerBinding, result.failureScope)
             assertEquals(1, bridge.starts)
@@ -305,7 +307,7 @@ class G2RayVpnServiceStartupTest {
             try {
                 val result = invokeRoute(
                     service, "startEngineAndVerify", profile("front.example"), tun,
-                    ActiveVpnEngine.XrayNative, 0L
+                    ActiveVpnEngine.XrayNative, 0L, null
                 )
                 assertFalse(result.success)
                 assertTrue(result.retryAllowed)
@@ -334,7 +336,7 @@ class G2RayVpnServiceStartupTest {
             try {
                 val result = invokeRoute(
                     service, "startBestEngineAndVerify", profile("front.example"), tun,
-                    0L, ActiveVpnEngine.Hev
+                    0L, ActiveVpnEngine.Hev, null
                 )
                 assertFalse(result.success)
                 assertTrue(result.retryAllowed)
@@ -510,7 +512,7 @@ class G2RayVpnServiceStartupTest {
             setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
                 override suspend fun probe() = RunningRouteResult(true)
             })
-            assertTrue(invokeRoute(service, "startEngineAndVerify", profile, tun, ActiveVpnEngine.XrayNative, 0L).success)
+            assertTrue(invokeRoute(service, "startEngineAndVerify", profile, tun, ActiveVpnEngine.XrayNative, 0L, null).success)
             var wakeCalls = 0
             setField(service, "codespaceWakeCoordinator\$delegate", lazyOf(CodespaceWakeCoordinator(
                 workerWake = { _, _ -> error("Direct GitHub wake must not contact the Worker") },
@@ -629,7 +631,7 @@ class G2RayVpnServiceStartupTest {
             SocketProtector.updateUnderlyingNetwork(Shadow.newInstanceOf(Network::class.java))
             val startup = async(start = kotlinx.coroutines.CoroutineStart.LAZY) {
                 invokeRoute(service, "startBestEngineAndVerify", profile("front.example"), tun,
-                    0L, ActiveVpnEngine.Hev)
+                    0L, ActiveVpnEngine.Hev, null)
             }
             endpointLookupAction = { startup.cancel(kotlinx.coroutines.CancellationException("Fixture stop")) }
             try {
@@ -783,7 +785,7 @@ class G2RayVpnServiceStartupTest {
             try {
                 val result = invokeRoute(
                     service, "startEngineAndVerify", profile("front.example"), tun,
-                    ActiveVpnEngine.XrayNative, 0L
+                    ActiveVpnEngine.XrayNative, 0L, null
                 )
                 assertFalse(result.success)
                 assertEquals("A stale DNS completion started an obsolete core", 0, bridge.starts)
@@ -806,7 +808,7 @@ class G2RayVpnServiceStartupTest {
             try {
                 val result = invokeRoute(
                     service, "startEngineAndVerify", profile("front.example"), tun,
-                    ActiveVpnEngine.XrayNative, 0L
+                    ActiveVpnEngine.XrayNative, 0L, null
                 )
                 assertFalse(result.success)
                 assertEquals(RouteFailureScope.DialerBinding, result.failureScope)
@@ -835,7 +837,7 @@ class G2RayVpnServiceStartupTest {
             try {
                 val result = invokeRoute(
                     service, "startBestEngineAndVerify", profile("front.example"), tun,
-                    0L, ActiveVpnEngine.Hev
+                    0L, ActiveVpnEngine.Hev, null
                 )
                 assertFalse(result.success)
                 assertTrue("A network change must remain retryable", result.retryAllowed)
@@ -854,7 +856,7 @@ class G2RayVpnServiceStartupTest {
     fun rejectedCoreConfigDoesNotTryTheOtherPacketEngine() = runTest {
         withRejectedConfigService { service, tun, bridge ->
             val result = invokeRoute(
-                service, "startBestEngineAndVerify", profile(), tun, 0L, ActiveVpnEngine.Hev
+                service, "startBestEngineAndVerify", profile(), tun, 0L, ActiveVpnEngine.Hev, null
             )
 
             assertFalse(result.retryAllowed)
@@ -912,6 +914,29 @@ class G2RayVpnServiceStartupTest {
     }
 
     @Test
+    fun diagnosticFailoverUsesVerifiedBackupWithoutPromotingIt() = runTest {
+        withRejectedConfigService { service, tun, bridge ->
+            val repository = backupRepository(service, withWorkingBackup = true)
+            val selection = repository.activeSelection.value
+            val selected = repository.profiles.value.single { it.id == selection.profileId }
+            val primary = VlessUriParser.parse(selected.rawUri).getOrThrow()
+            assertEquals("203.0.113.2", primary.address)
+            bridge.rejectedAddresses = setOf(primary.address)
+            setField(service, "diagnosticLifecycleToken", 0L)
+            setField(service, "requestedEngineMode", VpnEngineMode.XrayNative)
+            setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                override suspend fun probe() = RunningRouteResult(true)
+            })
+
+            val result = invokeOptionalRoute(service, "tryAlternativeStoredProfiles", primary, tun, 0L, 6)
+
+            assertTrue(result?.success == true)
+            assertEquals(listOf("203.0.113.3"), bridge.addresses)
+            assertEquals(selection, repository.activeSelection.value)
+        }
+    }
+
+    @Test
     fun allMalformedBackupsDoNotOverrideTheOriginalRoutesRetryPolicy() = runTest {
         withRejectedConfigService { service, tun, bridge ->
             backupRepository(service, withWorkingBackup = false)
@@ -963,6 +988,251 @@ class G2RayVpnServiceStartupTest {
         return profile(origin = origin)
     }
 
+    @Test
+    fun stoppedPrimaryVerifiesStandbyWithoutChangingSavedSelectionOrStartingEitherCodespace() = runTest {
+        withStandbyFixture { service, tun, bridge, repository, primary, backup ->
+            bridge.rejectedAddresses = emptySet()
+            val selection = repository.activeSelection.value
+            val savedProfiles = repository.profiles.value
+            val route = withContext(Dispatchers.Default) {
+                invokeOptionalRoute(service, "tryStandbyAfterShutdown", primary, tun, 0L,
+                    SystemClock.elapsedRealtime() + 30_000L)
+            }
+            assertTrue("Verified standby failed after starting ${bridge.addresses}", route?.success == true)
+            assertEquals(listOf(backup.address), bridge.addresses)
+            assertEquals(selection, repository.activeSelection.value)
+            assertEquals(savedProfiles, repository.profiles.value)
+            val activeAccount = G2RayVpnService::class.java.getDeclaredField("activeAccountId").apply { isAccessible = true }
+            assertEquals(savedProfiles.single { it.rawUri == backup.rawUri }.accountId, activeAccount.get(service))
+        }
+    }
+
+    @Test
+    fun deletedStandbyCannotBeCommittedByALateVerification() = runTest {
+        withStandbyFixture { service, tun, bridge, repository, primary, backup ->
+            bridge.rejectedAddresses = emptySet()
+            val selection = repository.activeSelection.value
+            val removed = repository.profiles.value.single { it.rawUri == backup.rawUri }
+            setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                override suspend fun probe(): RunningRouteResult {
+                    repository.deleteProfile(removed.id)
+                    return RunningRouteResult(true)
+                }
+            })
+            val result = withContext(Dispatchers.Default) {
+                invokeOptionalRoute(service, "tryStandbyAfterShutdown", primary, tun, 0L,
+                    SystemClock.elapsedRealtime() + 30_000L)
+            }
+            assertEquals(listOf(backup.address), bridge.addresses)
+            assertFalse(repository.profiles.value.any { it.id == removed.id })
+            assertNull("A removed backup must not become the active tunnel", result)
+            assertFalse("Discarded standby core must be stopped", bridge.running)
+            assertEquals(selection, repository.activeSelection.value)
+        }
+    }
+
+    @Test
+    fun confirmedShuttingDownUsesRunningStandbyBeforePrimaryRetriesWithoutAuthorizingStart() = runTest {
+        val status = GitHubCodespaceResponse(name = "fixture-primary", state = "ShuttingDown", pending_operation = false)
+        assertFalse(status.confirmsStoppedCodespace("fixture-primary"))
+        withStandbyFixture(status) { service, tun, bridge, repository, primary, backup ->
+            val selection = repository.activeSelection.value
+            bridge.rejectedAddresses = emptySet()
+            val result = withContext(Dispatchers.Default) {
+                invokeRoute(
+                    service, "recoverRouteWithWorkerAttempt", primary, tun, 0L,
+                    "Full route failed", RouteFailureScope.XrayRoute, WakeRetryCooldown(SystemClock::elapsedRealtime),
+                    SystemClock.elapsedRealtime() + 60_000L, false
+                )
+            }
+            assertTrue(result.success)
+            assertEquals(listOf(backup.address), bridge.addresses)
+            assertEquals(selection, repository.activeSelection.value)
+        }
+    }
+
+    @Test
+    fun standbyNeverStartsWhenStopIsUnconfirmedOrIdentityIsWrong() = runTest {
+        for (status in listOf(
+            GitHubCodespaceResponse(name = "fixture-primary", state = "Available", pending_operation = false),
+            GitHubCodespaceResponse(name = "fixture-primary", state = "Starting", pending_operation = false),
+            GitHubCodespaceResponse(name = "fixture-primary", state = "ShuttingDown", pending_operation = true),
+            GitHubCodespaceResponse(name = "fixture-primary", state = "ShuttingDown"),
+            GitHubCodespaceResponse(name = "different", state = "ShuttingDown", pending_operation = false),
+            GitHubCodespaceResponse(name = "fixture-primary", state = "Shutdown", pending_operation = true),
+            GitHubCodespaceResponse(name = "fixture-primary", state = "Shutdown"),
+            GitHubCodespaceResponse(name = "another-workspace", state = "Shutdown", pending_operation = false)
+        )) {
+            withStandbyFixture(status) { service, tun, bridge, _, primary, _ ->
+                assertNull(invokeOptionalRoute(service, "tryStandbyAfterShutdown", primary, tun, 0L,
+                    SystemClock.elapsedRealtime() + 30_000L))
+                assertEquals(0, bridge.starts)
+            }
+        }
+    }
+
+    @Test
+    fun timedOutStandbyReturnsToNormalPrimaryRecovery() = runTest {
+        withStandbyFixture { service, tun, bridge, repository, primary, backup ->
+            bridge.rejectedAddresses = emptySet()
+            var probes = 0
+            setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                override suspend fun probe(): RunningRouteResult {
+                    if (++probes == 1) kotlinx.coroutines.delay(13_000L)
+                    return RunningRouteResult(true)
+                }
+            })
+            val selection = repository.activeSelection.value
+
+            // The real startup resolver dispatches IO, so its deadline must
+            // not advance independently of the fixture's core startup.
+            val result = withContext(Dispatchers.Default) {
+                invokeRoute(
+                    service, "recoverRouteWithWorkerAttempt", primary, tun, 0L,
+                    "Full route failed", RouteFailureScope.XrayRoute, WakeRetryCooldown(SystemClock::elapsedRealtime),
+                    SystemClock.elapsedRealtime() + 60_000L, false
+                )
+            }
+            assertTrue(result.success)
+            assertEquals(listOf(backup.address, primary.address), bridge.addresses)
+            assertEquals(selection, repository.activeSelection.value)
+            val activeAccount = G2RayVpnService::class.java.getDeclaredField("activeAccountId").apply { isAccessible = true }
+            assertEquals(selection.accountId, activeAccount.get(service))
+        }
+    }
+
+    @Test
+    fun unavailableStandbyPreservesOnePriorityWakeAndItsCooldown() = runTest {
+        withStandbyFixture { service, tun, bridge, repository, primary, backup ->
+            val account = requireNotNull(repository.activeSelection.value.accountId)
+            val timer = CodespaceIdleWakeTimer().apply {
+                observe(IdleWakeTarget(0, account, "fixture-primary"),
+                    GitHubCodespaceResponse(
+                        name = "fixture-primary", state = "Available",
+                        last_used_at = "2030-01-01T00:00:00Z", idle_timeout_minutes = 89
+                    ), 1_893_456_000_000L + 89 * 60_000L, SystemClock.elapsedRealtime())
+            }
+            setField(service, "codespaceIdleWakeTimer", timer)
+            bridge.rejectionError = "Temporary route failure"
+            var wakeCalls = 0
+            setField(service, "codespaceWakeCoordinator\$delegate", lazyOf(CodespaceWakeCoordinator(
+                workerWake = { _, _ -> error("Unexpected Worker fallback") },
+                githubWake = { request, _ ->
+                    wakeCalls++
+                    assertEquals("fixture-primary", request.codespaceName)
+                    assertTrue(request.prioritizeIdleWake)
+                    assertEquals(listOf(backup.address), bridge.addresses)
+                    GitHubCodespaceOutcome.Failed("Retry after cooldown", httpCode = 429, retryAfterMs = 30_000L)
+                }
+            )))
+
+            val result = withContext(Dispatchers.Default) {
+                invokeRoute(
+                    service, "recoverRouteWithWorkerAttempt", primary, tun, 0L,
+                    "Full route failed", RouteFailureScope.XrayRoute, WakeRetryCooldown(SystemClock::elapsedRealtime),
+                    SystemClock.elapsedRealtime() + 60_000L, false
+                )
+            }
+            assertFalse(result.success)
+            assertTrue(result.retryAllowed)
+            assertTrue((result.retryAfterMs ?: 0L) > 0L)
+            assertEquals(1, wakeCalls)
+            assertEquals(listOf(backup.address, primary.address), bridge.addresses)
+        }
+    }
+
+    @Test
+    fun recoveryOfActivatedStandbyDoesNotReuseObsoletePrimaryProfile() = runTest {
+        withStandbyFixture { service, tun, bridge, _, primary, backup ->
+            bridge.rejectedAddresses = emptySet()
+            val result = withContext(Dispatchers.Default) {
+                assertTrue(invokeOptionalRoute(service, "tryStandbyAfterShutdown", primary, tun, 0L,
+                    SystemClock.elapsedRealtime() + 30_000L)?.success == true)
+                invokeRoute(
+                    service, "recoverRouteWithinDeadline", primary, tun, 0L, "Link changed",
+                    RouteFailureScope.DialerBinding, WakeRetryCooldown(SystemClock::elapsedRealtime),
+                    SystemClock.elapsedRealtime() + 30_000L, false
+                )
+            }
+            assertTrue("Recovery tried the stale primary with the standby account", result.success)
+            assertEquals(listOf(backup.address, backup.address), bridge.addresses)
+        }
+    }
+
+    @Test
+    fun sameCodespaceAliasesAndDisagreeingHttpHostsCannotBeStandby() = runTest {
+        val repository = AccountRepository(InMemorySecureStore())
+        val primary = repository.addAccount("Primary", "", "fixture-primary")
+        val same = repository.addAccount("Alias", "", "FIXTURE-PRIMARY")
+        val standby = repository.addAccount("Standby", "", "fixture-backup")
+        val selected = profile(origin = "fixture-primary-443.app.github.dev")
+        val alias = repository.importProfile(same.id, "Alias", selected.rawUri, selected)
+        val valid = profile("203.0.113.3", origin = "fixture-backup-443.app.github.dev")
+        val saved = repository.importProfile(standby.id, "Valid", valid.rawUri, valid)
+        val inconsistent = saved.copy(rawUri = valid.rawUri.replace(
+            "&host=fixture-backup-443.app.github.dev", "&host=fixture-primary-443.app.github.dev"
+        ))
+        val wrongAddress = saved.copy(rawUri = valid.rawUri.replace(
+            "@203.0.113.3:", "@fixture-primary-443.app.github.dev:"
+        ))
+        val accounts = repository.accounts.value
+
+        assertNull(selectCodespaceStandby(primary.id, "fixture-primary", selected, null, accounts, listOf(saved)))
+        assertNull(selectCodespaceStandby(primary.id, "fixture-primary", selected, same.id, accounts, listOf(alias)))
+        assertNull(selectCodespaceStandby(primary.id, "fixture-primary", selected, standby.id, accounts, listOf(inconsistent)))
+        assertNull(selectCodespaceStandby(primary.id, "fixture-primary", selected, standby.id, accounts, listOf(wrongAddress)))
+        assertEquals(valid, selectCodespaceStandby(primary.id, "fixture-primary", selected, standby.id, accounts,
+            listOf(saved))?.profile)
+    }
+
+    private suspend fun TestScope.withStandbyFixture(
+        status: GitHubCodespaceResponse = GitHubCodespaceResponse(
+            name = "fixture-primary", state = "Shutdown", pending_operation = false
+        ),
+        block: suspend (G2RayVpnService, ParcelFileDescriptor, RejectingBridge, AccountRepository,
+            G2RayProfile, G2RayProfile) -> Unit
+    ) = withRejectedConfigService(runningRouteProbe = RunningRouteProbe { RunningRouteResult(true) }) { service, tun, bridge ->
+        val store = InMemorySecureStore()
+        val repository = AccountRepository(store)
+        val primary = repository.addAccount("Primary", "", "fixture-primary", wakeMode = CodespaceWakeMode.GITHUB_DIRECT)
+        repository.addApiKey(primary.id, "Fixture", "fixture-token", kind = ApiKeyKind.GITHUB_TOKEN)
+        val backup = repository.addAccount("Standby", "", "fixture-backup")
+        val selected = profile(origin = "fixture-primary-443.app.github.dev")
+        val fallback = profile("203.0.113.3", origin = "fixture-backup-443.app.github.dev")
+        val saved = repository.importProfile(primary.id, "Primary", selected.rawUri, selected)
+        repository.importProfile(backup.id, "Standby", fallback.rawUri, fallback)
+        repository.selectProfile(saved.id)
+        val preferences = VpnEnginePreferences(store)
+        assertNull(preferences.readSettings().standbyAccountId)
+        preferences.setStandbyAccountId(backup.id)
+        assertEquals(backup.id, preferences.readSettings().standbyAccountId)
+        setField(service, "vpnPreferences\$delegate", lazyOf(preferences))
+        setField(service, "accountRepository\$delegate", lazyOf(repository))
+        setField(service, "activeAccountId", primary.id)
+        setField(service, "activeProfile", selected)
+        setField(service, "requestedEngineMode", VpnEngineMode.XrayNative)
+        setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+            override suspend fun probe() = RunningRouteResult(true)
+        })
+        var statusReads = 0
+        setField(service, "githubCoordinator\$delegate", lazyOf(GitHubCodespaceCoordinator(
+            object : GitHubCodespacesApiService {
+                override suspend fun getCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
+                    assertEquals("fixture-primary", codespaceName)
+                    statusReads++
+                    return Response.success(status)
+                }
+
+                override suspend fun startCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> =
+                    error("A standby test must not send a start request")
+            }
+        )))
+        block(service, tun, bridge, repository, selected, fallback)
+        assertEquals("The standby case must exercise the primary confirmation", 1, statusReads)
+        preferences.setStandbyAccountId(null)
+        assertNull(preferences.readSettings().standbyAccountId)
+    }
+
     private suspend fun TestScope.withRejectedConfigService(
         runningRouteProbe: RunningRouteProbe = RunningRouteProbe { error("A rejected config must not probe the network") },
         block: suspend (G2RayVpnService, ParcelFileDescriptor, RejectingBridge) -> Unit
@@ -992,11 +1262,11 @@ class G2RayVpnServiceStartupTest {
     }
 
     private suspend fun invokeRoute(
-        service: G2RayVpnService, name: String, vararg arguments: Any
+        service: G2RayVpnService, name: String, vararg arguments: Any?
     ): RunningRouteResult = invokeOptionalRoute(service, name, *arguments)!!
 
     private suspend fun invokeOptionalRoute(
-        service: G2RayVpnService, name: String, vararg arguments: Any
+        service: G2RayVpnService, name: String, vararg arguments: Any?
     ): RunningRouteResult? = suspendCoroutine { continuation ->
         val method = G2RayVpnService::class.java.declaredMethods.single {
             it.name == name && it.parameterCount == arguments.size + 1 &&

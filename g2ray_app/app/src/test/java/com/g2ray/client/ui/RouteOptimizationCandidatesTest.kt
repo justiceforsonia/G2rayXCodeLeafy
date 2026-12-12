@@ -4,6 +4,8 @@ import com.g2ray.client.model.StoredG2RayProfile
 import com.g2ray.client.model.Transport
 import com.g2ray.client.model.TunnelState
 import com.g2ray.client.parser.VlessUriParser
+import com.g2ray.client.vpn.DOWNLOAD_FAILURE_COOLDOWN_MS
+import com.g2ray.client.vpn.RoutePerformanceSummary
 import com.g2ray.client.vpn.XrayDelaySummary
 import org.junit.Assert.*
 import org.junit.Test
@@ -17,6 +19,65 @@ class RouteOptimizationCandidatesTest {
             "&sni=demo-443.app.github.dev&host=demo-443.app.github.dev&type=$type&path=%2F&mode=packet-up" +
             (if (type == "xhttp") "&alpn=h2" else "") + "#test"
     ).getOrThrow()
+
+    private fun measured(id: String, delay: Long, type: String = "xhttp") = profile(type, "20.85.77.$id").let { parsed ->
+        val stored = StoredG2RayProfile(
+            id, "a", "Test $id", parsed.rawUri, parsed.transport, parsed.address, parsed.port,
+            requireNotNull(parsed.sni), requireNotNull(parsed.hostHeader), parsed.path, false, 1, 1
+        )
+        Triple(stored, parsed, XrayDelaySummary(true, delay, delay, 0, 3, 3, null))
+    }
+
+    @Test
+    fun fastFailedDownloadNeverBeatsAWorkingRouteOrRestoresItselfFromPing() {
+        val routes = listOf(measured("1", 50), measured("2", 1600), measured("3", 30, "ws"))
+        val complete = RoutePerformanceSummary(true, 4_000_000, 1_000_000)
+        val failed = RoutePerformanceSummary(false, error = "Timed out")
+        val samples = mapOf("1" to failed, "2" to complete, "3" to complete)
+        for (selected in listOf("1", "2")) {
+            assertEquals("2", G2RayViewModel.automaticRouteChoice(
+                routes, selected, Transport.XHTTP, samples, 10_000, "cell"
+            )?.id)
+        }
+        assertNull(G2RayViewModel.automaticRouteChoice(
+            routes, "1", Transport.XHTTP, samples - "2", 10_000, "cell"
+        ))
+    }
+
+    @Test
+    fun fastPingAloneCannotReplaceARouteWithACompletedDownload() {
+        val routes = listOf(measured("1", 1300), measured("2", 90))
+        val sample = RoutePerformanceSummary(true, 4_000_000, 1_000_000)
+        fun choice(samples: Map<String, RoutePerformanceSummary>) =
+            G2RayViewModel.automaticRouteChoice(routes, "1", Transport.XHTTP, samples, 10_000, "cell")?.id
+        assertEquals("1", choice(mapOf("1" to sample)))
+        assertEquals("2", choice(mapOf("1" to sample, "2" to sample)))
+        assertEquals("2", choice(emptyMap()))
+    }
+
+    @Test
+    fun transferFailuresAreNetworkScopedAndExpireOrYieldToANewResult() {
+        val first = measured("1", 50)
+        val failed = first.copy(first = first.first.copy(
+            lastThroughputTestedAt = 10_000, lastThroughputNetworkKey = "cell", lastThroughputError = "timeout"
+        ))
+        val routes = listOf(failed, measured("2", 1600))
+        fun choice(age: Long, key: String, transfers: Map<String, RoutePerformanceSummary> = emptyMap()) =
+            G2RayViewModel.automaticRouteChoice(routes, "2", Transport.XHTTP, transfers, 10_000 + age, key)?.id
+        assertEquals("2", choice(DOWNLOAD_FAILURE_COOLDOWN_MS, "cell"))
+        assertEquals("1", choice(DOWNLOAD_FAILURE_COOLDOWN_MS + 1, "cell"))
+        assertEquals("1", choice(1, "wifi"))
+        assertEquals("1", choice(1, "cell", mapOf("1" to RoutePerformanceSummary(true, 5_000_000, 100_000))))
+    }
+
+    @Test
+    fun smallGainAndUnconfirmedRoutesDoNotDisplaceTheSelection() {
+        val fast = measured("2", 30)
+        val routes = listOf(measured("1", 280), measured("3", 260), fast.copy(third = fast.third.copy(totalSamples = 1)))
+        assertEquals("1", G2RayViewModel.automaticRouteChoice(
+            routes, "1", Transport.XHTTP, emptyMap(), 10_000, "cell"
+        )?.id)
+    }
 
     @Test
     fun largeDiscoverySharesBudgetBetweenWsAndXhttp() {

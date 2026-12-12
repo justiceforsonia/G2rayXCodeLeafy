@@ -14,7 +14,8 @@ internal data class VpnSettingsSnapshot(
     val autoRouteOptimizationEnabled: Boolean = true,
     val seamlessFailoverEnabled: Boolean = true,
     val routingPolicy: RoutingPolicy = RoutingPolicy(),
-    val diagnosticsEnabled: Boolean = false
+    val diagnosticsEnabled: Boolean = false,
+    val standbyAccountId: String? = null
 )
 
 /** Persists the user's engine preference independently of a VPN service restart. */
@@ -31,7 +32,8 @@ class VpnEnginePreferences internal constructor(
         autoRouteOptimizationEnabled = isAutoRouteOptimizationEnabled(),
         seamlessFailoverEnabled = isSeamlessFailoverEnabled(),
         routingPolicy = getRoutingPolicy(),
-        diagnosticsEnabled = isDiagnosticsEnabled()
+        diagnosticsEnabled = isDiagnosticsEnabled(),
+        standbyAccountId = getStandbyAccountId()
     )
 
     fun getMode(): VpnEngineMode = VpnEngineMode.fromStorage(store.getString(PREF_VPN_ENGINE_MODE, null))
@@ -72,6 +74,14 @@ class VpnEnginePreferences internal constructor(
 
     fun setSeamlessFailoverEnabled(enabled: Boolean) {
         store.putString(PREF_SEAMLESS_FAILOVER_ENABLED, enabled.toString())
+    }
+
+    internal fun getStandbyAccountId(): String? =
+        store.getString(PREF_STANDBY_ACCOUNT_ID, null)?.takeIf { it.isNotBlank() }
+
+    internal fun setStandbyAccountId(accountId: String?) {
+        require(accountId == null || accountId.isNotBlank()) { "A standby Codespace account is required" }
+        store.putString(PREF_STANDBY_ACCOUNT_ID, accountId)
     }
 
     fun getRoutingPolicy(): RoutingPolicy {
@@ -154,6 +164,7 @@ class VpnEnginePreferences internal constructor(
         private const val PREF_DPI_COMPATIBILITY_ENABLED = "vpn_dpi_compatibility_enabled"
         private const val PREF_AUTO_ROUTE_OPTIMIZATION_ENABLED = "vpn_auto_route_optimization_enabled"
         private const val PREF_SEAMLESS_FAILOVER_ENABLED = "vpn_seamless_failover_enabled"
+        private const val PREF_STANDBY_ACCOUNT_ID = "vpn_standby_account_id"
         private const val PREF_ROUTE_OPTIMIZATION_ATTEMPT_PREFIX = "vpn_route_optimization_attempt_"
     }
 }

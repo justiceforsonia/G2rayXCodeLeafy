@@ -170,6 +170,22 @@ features: do not use them to continue a suspended or quota-circumventing hosting
 setup. No Android build, installation or device acceptance is implied by this
 local policy revision.
 
+For an authorized recovery test, stop the Android VPN and choose **Set as
+standby** on a different Codespace in **Settings**. Both workspaces need saved
+TLS configs whose SNI and HTTP host identify their own forwarded endpoint. The
+primary also needs a working direct GitHub wake credential. The standby is
+optional and uses an already reachable tunnel; the app does not start, stop,
+or cycle either workspace to keep it warm.
+
+After a failed route and confirmation that the primary is shutting down or
+stopped, the app tries the standby before normal recovery. An in-progress
+shutdown does not authorize a GitHub start. The app verifies the full VPN path before
+reporting the switch, retains the Android VPN interface and routing settings,
+and leaves the selected account and saved configs unchanged. It stays on the
+working standby until the user reconnects to the primary, avoiding an
+automatic second interruption. Existing streams may still need to reconnect
+when the exit changes.
+
 The [device acceptance matrix](g2ray_app/PRODUCTION_TEST_MATRIX.md) distinguishes
 tested scenarios from open gates. Instant video, zero loss, indefinite uptime,
 undetectability and superiority over every commercial VPN are not guaranteed.

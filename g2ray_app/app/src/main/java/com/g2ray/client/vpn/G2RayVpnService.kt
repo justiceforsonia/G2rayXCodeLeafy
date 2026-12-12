@@ -67,6 +67,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -177,6 +178,11 @@ class G2RayVpnService : VpnService() {
     private var routeRecoveryInProgress = false
     private var activeProfile: G2RayProfile? = null
     private var activeAccountId: String? = null
+    // A diagnostic may fail over normally, but its temporary route must not become the user's default.
+    @Volatile
+    private var diagnosticLifecycleToken: Long? = null
+    @Volatile
+    private var activeStandbyName: String? = null
     @Volatile
     private var underlyingNetwork: Network? = null
     private var underlyingLinkSnapshot: UnderlyingLinkSnapshot? = null
@@ -282,6 +288,7 @@ class G2RayVpnService : VpnService() {
         const val ACTION_REFRESH_POLICY = "com.g2ray.client.vpn.REFRESH_POLICY"
         const val EXTRA_RAW_PROFILE_URI = "com.g2ray.client.extra.RAW_PROFILE_URI"
         const val EXTRA_ACCOUNT_ID = "com.g2ray.client.extra.ACCOUNT_ID"
+        internal const val EXTRA_DIAGNOSTIC_SESSION = "com.g2ray.client.extra.DIAGNOSTIC_SESSION"
         const val EXTRA_VPN_ENGINE_MODE = "com.g2ray.client.extra.VPN_ENGINE_MODE"
         private const val PREF_LAST_RAW_PROFILE_URI = "last_raw_profile_uri"
         private const val PREF_DESIRED_CONNECTED = "vpn_desired_connected"
@@ -322,6 +329,8 @@ class G2RayVpnService : VpnService() {
         private const val MAX_BACKUP_ROUTE_CANDIDATES = 6
         private const val WORKER_ROUTE_RECOVERY_TIMEOUT_MS = 3 * 60 * 1000L
         private const val IDLE_PRIORITY_WAKE_TIMEOUT_MS = 45_000L
+        private const val STANDBY_STATUS_TIMEOUT_MS = 2_500L
+        private const val STANDBY_ATTACH_TIMEOUT_MS = 12_000L
         private const val IDLE_PRIORITY_ROUTE_CHECK_MS = 5_000L
         private const val DIRECT_ROUTE_SETTLE_TIMEOUT_MS = 2 * 60 * 1000L
         private const val DIRECT_ROUTE_PROBE_INTERVAL_MS = 3_000L
@@ -568,7 +577,13 @@ class G2RayVpnService : VpnService() {
             networkKey: String?,
             maxProfiles: Int = MAX_LIVE_ROUTE_PROFILES
         ): List<G2RayProfile> {
-            val verifiedCandidates = candidates.mapNotNull { (stored, parsed) ->
+            // A timed-out transfer may still pass the observer's small request.
+            // Keep explicit selections and recovery candidates, but do not
+            // distribute healthy traffic to this optional edge yet.
+            val eligible = candidates.filterNot { (stored, _) ->
+                stored.hasRecentFailedDownload(nowMs, networkKey, DOWNLOAD_FAILURE_COOLDOWN_MS)
+            }
+            val verifiedCandidates = eligible.mapNotNull { (stored, parsed) ->
                 val observed = sessionHealth[stored.rawUri]
                 val verified = observed?.lastAttemptSucceeded != false &&
                     (observed?.lastAttemptSucceeded == true ||
@@ -580,7 +595,7 @@ class G2RayVpnService : VpnService() {
             // point that can rank edge IPs for this client. Fill unused bounded
             // slots with eligible unmeasured IP or hostname profiles. Failures
             // from another network or expired history must not blacklist them.
-            val exploratoryCandidates = candidates.asSequence()
+            val exploratoryCandidates = eligible.asSequence()
                 .filter { (stored, parsed) ->
                     parsed.rawUri !in verifiedUris &&
                         isExplorableLiveEndpoint(parsed.address) &&
@@ -1319,6 +1334,10 @@ class G2RayVpnService : VpnService() {
         publishState(TunnelState.Starting, "Starting full-device VPN and verifying its route...")
         val lifecycleToken = lifecycleGuard.begin()
         activeLifecycleToken = lifecycleToken
+        diagnosticLifecycleToken = lifecycleToken.takeIf {
+            BuildConfig.DEBUG && intent?.action == ACTION_START && requestedRawProfile != null &&
+                intent.getBooleanExtra(EXTRA_DIAGNOSTIC_SESSION, false)
+        }
 
         startJob = scope.launch {
             lifecycleOperationMutex.withLock {
@@ -1357,6 +1376,7 @@ class G2RayVpnService : VpnService() {
                             "No valid active VLESS profile. Import and select a profile first."
                         )
                     activeAccountId = requestedAccountId ?: systemProfile?.accountId ?: restoreLastAccountId()
+                    activeStandbyName = null
                     val profile = VlessUriParser.parse(rawProfile).getOrElse {
                         throw IllegalStateException(
                             "No valid active VLESS profile. Import and select a profile first.",
@@ -1369,7 +1389,7 @@ class G2RayVpnService : VpnService() {
                     profileBindingFailure(profile, activeAccountId)?.let {
                         throw IllegalStateException(it)
                     }
-                    rememberLastProfileContext(rawProfile, activeAccountId)
+                    if (diagnosticLifecycleToken != lifecycleToken) rememberLastProfileContext(rawProfile, activeAccountId)
 
                     if (!lifecycleGuard.isCurrent(lifecycleToken)) {
                         return@withLock
@@ -1626,6 +1646,7 @@ class G2RayVpnService : VpnService() {
         val tunToClose = vpnInterface
         if (!pendingCleanupRetainInterface) vpnInterface = null
         activeProfile = null
+        activeStandbyName = null
         speedSampler = null
 
         if (publishStopping) {
@@ -1996,7 +2017,9 @@ class G2RayVpnService : VpnService() {
                         break
                     }
 
-                    if (SystemClock.elapsedRealtime() >= nextRouteHealthCheckAt) {
+                    val now = SystemClock.elapsedRealtime()
+                    val checkAtEstimate = codespaceIdleWakeTimer.claimDueRouteProbe(now)
+                    if (checkAtEstimate || now >= nextRouteHealthCheckAt) {
                         val networkGeneration = underlyingNetworkGeneration.get()
                         val route = diagnoseVpnRoute(resetConnections = false)
                         if (!isActive || routeRecoveryInProgress || core.state.value != TunnelCoreState.Connected) {
@@ -2125,9 +2148,16 @@ class G2RayVpnService : VpnService() {
         failedHandoffGeneration = null
         reconnectRetryJob?.cancel()
         reconnectRetryJob = null
-        publishState(TunnelState.Connected, message, tunnelVerified = true)
+        val standby = activeStandbyName
+        publishState(
+            TunnelState.Connected,
+            if (standby == null) message else "VPN connected through standby: $standby",
+            tunnelVerified = true
+        )
         updateNotification(
-            if (activeEngine == ActiveVpnEngine.Hev) {
+            if (standby != null) {
+                "VPN connected through standby: $standby"
+            } else if (activeEngine == ActiveVpnEngine.Hev) {
                 "VPN connected (HEV route verified)"
             } else {
                 "VPN connected (native route verified)"
@@ -2158,7 +2188,8 @@ class G2RayVpnService : VpnService() {
         profile: G2RayProfile,
         tun: ParcelFileDescriptor,
         lifecycleToken: Long,
-        preferredEngine: ActiveVpnEngine? = null
+        preferredEngine: ActiveVpnEngine? = null,
+        standbyAccountId: String? = null
     ): RunningRouteResult {
         if (!isTunnelCurrent(lifecycleToken, tun)) {
             return RunningRouteResult(false, "VPN lifecycle changed before engine startup")
@@ -2168,7 +2199,7 @@ class G2RayVpnService : VpnService() {
             requestedEngineMode,
             hevAvailable
         )
-        val firstResult = startEngineAndVerify(profile, tun, selectedEngine, lifecycleToken)
+        val firstResult = startEngineAndVerify(profile, tun, selectedEngine, lifecycleToken, standbyAccountId)
         val alternateEngine = VpnEngineSelector.fallbackEngine(
             mode = requestedEngineMode,
             active = selectedEngine,
@@ -2195,19 +2226,20 @@ class G2RayVpnService : VpnService() {
         if (!isTunnelCurrent(lifecycleToken, tun)) {
             return RunningRouteResult(false, "VPN lifecycle changed during engine fallback")
         }
-        return startEngineAndVerify(profile, tun, alternateEngine, lifecycleToken)
+        return startEngineAndVerify(profile, tun, alternateEngine, lifecycleToken, standbyAccountId)
     }
 
     private suspend fun startEngineAndVerify(
         profile: G2RayProfile,
         tun: ParcelFileDescriptor,
         engine: ActiveVpnEngine,
-        lifecycleToken: Long
+        lifecycleToken: Long,
+        standbyAccountId: String? = null
     ): RunningRouteResult {
         if (!isTunnelCurrent(lifecycleToken, tun)) {
             return RunningRouteResult(false, "VPN lifecycle changed before engine startup")
         }
-        profileBindingFailure(profile, activeAccountId)?.let {
+        profileBindingFailure(profile, standbyAccountId ?: activeAccountId)?.let {
             return RunningRouteResult(false, it, retryAllowed = false,
                 failureScope = RouteFailureScope.Configuration)
         }
@@ -2217,7 +2249,7 @@ class G2RayVpnService : VpnService() {
         val resolutionNetworkGeneration = underlyingNetworkGeneration.get()
         val runtimeProfiles = try {
             resolveRuntimeProfilesForStartup(
-                liveRouteProfilesFor(profile),
+                if (standbyAccountId == null) liveRouteProfilesFor(profile) else listOf(profile),
                 maxProfiles = if (seamlessFailoverEnabled) MAX_LIVE_ROUTE_PROFILES else 1
             ) { address ->
                 interruptibleDnsLookup {
@@ -2441,8 +2473,7 @@ class G2RayVpnService : VpnService() {
 
     private fun activeWakeRecoveryConfig(accountId: String? = activeAccountId): WakeRecoveryConfig? {
         val selection = accountRepository.activeSelection.value
-        val account = accountRepository.accounts.value.firstOrNull { it.id == accountId }
-            ?: accountRepository.accounts.value.firstOrNull { it.id == selection.accountId }
+        val account = accountRepository.accounts.value.firstOrNull { it.id == (accountId ?: selection.accountId) }
             ?: return null
         val workerKey = accountRepository.apiKeys.value.firstOrNull {
             it.id == selection.apiKeyId && it.accountId == account.id && it.enabled &&
@@ -2538,13 +2569,18 @@ class G2RayVpnService : VpnService() {
         currentCoroutineContext().ensureActive()
         val current = routeNetworkIsCurrent(networkGeneration) && isTunnelCurrent(target.lifecycleToken, tun) &&
             activeWakeRecoveryConfig()?.let { idleWakeTarget(profile, target.lifecycleToken, it) } == target
-        val confirmed = current &&
-            codespaceIdleWakeTimer.confirmsShutdown(target, status, SystemClock.elapsedRealtime())
+        val now = SystemClock.elapsedRealtime()
+        val confirmed = current && codespaceIdleWakeTimer.confirmsShutdown(target, status, now)
+        // A transition can corroborate a failed route for standby, but is not proof
+        // of shutdown. Recovery rechecks identity and provider state before switching.
+        val checkStandby = current && !confirmed && codespaceIdleWakeTimer.isNear(now) &&
+            status.allowsRunningStandby(target.codespaceName) && activeStandbyName == null &&
+            runCatching { vpnPreferences.getStandbyAccountId() }.getOrNull()?.let { it != target.accountId } == true
         if (BuildConfig.DEBUG && current) {
             Log.i("G2RayVpnService", "idle_shutdown_confirmed=$confirmed elapsed_ms=" +
                 "${SystemClock.elapsedRealtime() - startedAt}")
         }
-        return confirmed
+        return confirmed || checkStandby
     }
 
     private suspend fun requestRecoveryWake(
@@ -2588,7 +2624,8 @@ class G2RayVpnService : VpnService() {
     private suspend fun restartRouteOnce(
         profile: G2RayProfile,
         tun: ParcelFileDescriptor,
-        lifecycleToken: Long
+        lifecycleToken: Long,
+        standbyAccountId: String? = null
     ): RunningRouteResult {
         if (!isTunnelCurrent(lifecycleToken, tun)) {
             return RunningRouteResult(false, "VPN lifecycle changed during route recovery")
@@ -2600,7 +2637,7 @@ class G2RayVpnService : VpnService() {
             return RunningRouteResult(false, "VPN lifecycle changed during route recovery")
         }
         val generation = underlyingNetworkGeneration.get()
-        val route = startBestEngineAndVerify(profile, tun, lifecycleToken)
+        val route = startBestEngineAndVerify(profile, tun, lifecycleToken, standbyAccountId = standbyAccountId)
         synchronized(this) {
             if (isTunnelCurrent(lifecycleToken, tun) && routeNetworkIsCurrent(generation)) {
                 recordSessionProfileHealth(profile.rawUri, route)
@@ -2753,9 +2790,14 @@ class G2RayVpnService : VpnService() {
             }
             routeAttempts++
             if (route.success) {
+                if (!isTunnelCurrent(lifecycleToken, tun)) {
+                    return RunningRouteResult(false, "VPN lifecycle changed while verifying a backup route")
+                }
                 activeProfile = parsed
-                rememberLastProfileContext(stored.rawUri, accountId)
-                runCatching { accountRepository.selectProfile(stored.id) }
+                if (activeStandbyName == null && diagnosticLifecycleToken != lifecycleToken) {
+                    rememberLastProfileContext(stored.rawUri, accountId)
+                    runCatching { accountRepository.selectProfile(stored.id) }
+                }
                 return route
             }
             lastFailure = route
@@ -2834,7 +2876,9 @@ class G2RayVpnService : VpnService() {
             }
             val recoveryNetworkGeneration = underlyingNetworkGeneration.get()
             val recovered = recoverRouteWithWorkerAttempt(
-                profile = profile,
+                // Standby may have committed just before a link-generation
+                // change invalidated its probe. Recheck the runtime account.
+                profile = activeProfile ?: profile,
                 tun = tun,
                 lifecycleToken = lifecycleToken,
                 initialError = recoveryError,
@@ -2862,6 +2906,79 @@ class G2RayVpnService : VpnService() {
         return RunningRouteResult(false, "VPN lifecycle changed while waiting for an underlying network")
     }
 
+    private suspend fun tryStandbyAfterShutdown(
+        profile: G2RayProfile,
+        tun: ParcelFileDescriptor,
+        lifecycleToken: Long,
+        deadlineMs: Long
+    ): RunningRouteResult? {
+        if (activeStandbyName != null || !isTunnelCurrent(lifecycleToken, tun) || waitingForUnderlyingNetwork) return null
+        fun configuredStandbyId() = runCatching { vpnPreferences.getStandbyAccountId() }.getOrNull()
+        val standbyId = configuredStandbyId() ?: return null
+        val wake = activeWakeRecoveryConfig() ?: return null
+        val target = idleWakeTarget(profile, lifecycleToken, wake) ?: return null
+        val token = wake.request.githubToken ?: return null
+        fun candidate() = selectCodespaceStandby(
+            target.accountId, target.codespaceName, profile, standbyId,
+            accountRepository.accounts.value, accountRepository.profiles.value
+        )
+        val backup = candidate() ?: return null
+        val generation = underlyingNetworkGeneration.get()
+        // Both the status request and the full-path verification suspend.
+        // Do not accept an old result after an account, config or opt-in changed.
+        fun stillCurrent(): Boolean =
+            isTunnelCurrent(lifecycleToken, tun) && activeProfile == profile &&
+                activeWakeRecoveryConfig() == wake && configuredStandbyId() == standbyId &&
+                candidate() == backup && routeNetworkIsCurrent(generation)
+
+        val statusBudget = minOf(STANDBY_STATUS_TIMEOUT_MS, deadlineMs - SystemClock.elapsedRealtime())
+        if (statusBudget <= 0L) return null
+        val status = withTimeoutOrNull(statusBudget) { githubCoordinator.readIdleStatus(target.codespaceName, token) }
+        currentCoroutineContext().ensureActive()
+        val canAttach = status.allowsRunningStandby(target.codespaceName)
+        if (BuildConfig.DEBUG && diagnosticLifecycleToken == lifecycleToken) {
+            Log.i("G2RayVpnService", "standby_probe eligible=$canAttach status_received=${status != null}")
+        }
+        if (!canAttach || !stillCurrent()) return null
+
+        val attachBudget = minOf(STANDBY_ATTACH_TIMEOUT_MS, deadlineMs - SystemClock.elapsedRealtime())
+        if (attachBudget <= 0L) return null
+        markTunnelUnverified("Primary Codespace is stopping or stopped. Checking the standby route...")
+        var committed = false
+        try {
+            val route = withTimeoutOrNull(attachBudget) {
+                restartRouteOnce(backup.profile, tun, lifecycleToken, standbyAccountId = backup.accountId)
+            }
+            currentCoroutineContext().ensureActive()
+            synchronized(this) {
+                if (route?.success == true && route.verifiedNetworkGeneration == generation && stillCurrent()) {
+                    activeAccountId = backup.accountId
+                    activeProfile = backup.profile
+                    activeStandbyName = backup.displayName
+                    codespaceIdleWakeTimer.clear()
+                    committed = true
+                    return route
+                }
+            }
+            return null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (BuildConfig.DEBUG) Log.w("G2RayVpnService", "standby_attach_error=${error.javaClass.simpleName}")
+            return null
+        } finally {
+            // Never let the primary wake path mistake a locally running, unverified standby for the primary.
+            if (!committed && isTunnelCurrent(lifecycleToken, tun)) {
+                withContext(NonCancellable) {
+                    if (isTunnelCurrent(lifecycleToken, tun)) {
+                        runCatching { stopActivePacketEngine() }
+                        runCatching { core.stop() }
+                    }
+                }
+            }
+        }
+    }
+
     private suspend fun recoverRouteWithWorkerAttempt(
         profile: G2RayProfile,
         tun: ParcelFileDescriptor,
@@ -2873,6 +2990,9 @@ class G2RayVpnService : VpnService() {
         checkStartupOrigin: Boolean = false
     ): RunningRouteResult {
         var lastError = initialError
+        if (initialFailureScope == RouteFailureScope.XrayRoute) {
+            tryStandbyAfterShutdown(profile, tun, lifecycleToken, deadlineMs)?.let { return it }
+        }
         val nearIdle = codespaceIdleWakeTimer.isNear(SystemClock.elapsedRealtime())
         val earlyWake = if (initialFailureScope == RouteFailureScope.XrayRoute &&
             (nearIdle || checkStartupOrigin) && !waitingForUnderlyingNetwork &&

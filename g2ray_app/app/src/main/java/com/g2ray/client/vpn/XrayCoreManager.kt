@@ -315,6 +315,10 @@ class XrayCoreManager : TunnelCore {
 
     constructor() : this(ReflectionXrayBridge(), SocksRunningRouteProbe())
 
+    internal constructor(probe: RoutePerformanceProbe) : this(
+        ReflectionXrayBridge(), SocksRunningRouteProbe(), routePerformanceProbe = probe
+    )
+
     constructor(bridge: XrayBridge) : this(bridge, SocksRunningRouteProbe())
 
     constructor(

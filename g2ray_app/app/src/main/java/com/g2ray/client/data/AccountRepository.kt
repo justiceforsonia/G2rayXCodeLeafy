@@ -772,6 +772,15 @@ class AccountRepository(private val store: SecureKeyValueStore) {
     }
 
     @Synchronized
+    internal fun selectMeasuredProfile(candidate: StoredG2RayProfile, expected: ActiveSelection): Boolean {
+        if (_activeSelection.value != expected || candidate.accountId != expected.accountId) return false
+        val current = _profiles.value.firstOrNull { it.id == candidate.id } ?: return false
+        if (current.accountId != candidate.accountId || current.rawUri != candidate.rawUri) return false
+        selectProfile(candidate.id)
+        return true
+    }
+
+    @Synchronized
     fun selectProfile(id: String) {
         val selection = _activeSelection.value
         val profile = _profiles.value.find { it.id == id }
@@ -862,7 +871,8 @@ class AccountRepository(private val store: SecureKeyValueStore) {
                 val delayTestedAt = update.delayTestedAt?.coerceIn(0L, now) ?: now
                 val partial = update.sampleCount > 0 && update.successfulSamples < update.sampleCount
                 val sameNetwork = profile.lastDelayNetworkKey == update.networkKey
-                val sameThroughputNetwork = profile.lastThroughputNetworkKey == update.networkKey
+                val invalidateSuccessfulTransfer = profile.lastThroughputNetworkKey == update.networkKey &&
+                    (profile.lastDownloadBps != null || profile.lastThroughputError.isNullOrBlank())
                 val previousFailures = if (sameNetwork) profile.delayFailureCount else 0
                 val delayUpdated = if (update.success && update.delayMs != null) {
                     profile.copy(
@@ -895,11 +905,11 @@ class AccountRepository(private val store: SecureKeyValueStore) {
                             previousFailures + 1
                         },
                         lastDelayError = update.error?.takeIf { it.isNotBlank() } ?: "Delay test failed",
-                        lastDownloadBps = if (sameThroughputNetwork) null else profile.lastDownloadBps,
-                        lastUploadBps = if (sameThroughputNetwork) null else profile.lastUploadBps,
-                        lastThroughputTestedAt = if (sameThroughputNetwork) null else profile.lastThroughputTestedAt,
-                        lastThroughputError = if (sameThroughputNetwork) null else profile.lastThroughputError,
-                        lastThroughputNetworkKey = if (sameThroughputNetwork) null else profile.lastThroughputNetworkKey,
+                        lastDownloadBps = if (invalidateSuccessfulTransfer) null else profile.lastDownloadBps,
+                        lastUploadBps = if (invalidateSuccessfulTransfer) null else profile.lastUploadBps,
+                        lastThroughputTestedAt = if (invalidateSuccessfulTransfer) null else profile.lastThroughputTestedAt,
+                        lastThroughputError = if (invalidateSuccessfulTransfer) null else profile.lastThroughputError,
+                        lastThroughputNetworkKey = if (invalidateSuccessfulTransfer) null else profile.lastThroughputNetworkKey,
                         updatedAt = now
                     )
                 }

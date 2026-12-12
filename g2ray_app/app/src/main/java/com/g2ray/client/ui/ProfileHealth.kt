@@ -4,6 +4,7 @@ import com.g2ray.client.model.StoredG2RayProfile
 import com.g2ray.client.network.RouteMeasurementContext
 import com.g2ray.client.vpn.RoutePerformanceSummary
 import com.g2ray.client.vpn.SpeedFormatter
+import com.g2ray.client.vpn.hasRecentFailedDownload
 
 object ProfileHealth {
     const val DELAY_FRESHNESS_MS = 15 * 60 * 1000L
@@ -131,12 +132,8 @@ object ProfileHealth {
         return RoutePerformanceSummary(true, profile.lastDownloadBps, profile.lastUploadBps, profile.lastThroughputError)
     }
 
-    private fun hasFreshTransferFailure(profile: StoredG2RayProfile, now: Long, networkKey: String?): Boolean {
-        val testedAt = profile.lastThroughputTestedAt ?: return false
-        return profile.lastDownloadBps?.let { it > 0L } != true && !profile.lastThroughputError.isNullOrBlank() &&
-            now - testedAt in 0..THROUGHPUT_FRESHNESS_MS &&
-            RouteMeasurementContext.matches(profile.lastThroughputNetworkKey, networkKey)
-    }
+    private fun hasFreshTransferFailure(profile: StoredG2RayProfile, now: Long, networkKey: String?): Boolean =
+        profile.hasRecentFailedDownload(now, networkKey, THROUGHPUT_FRESHNESS_MS)
 
     internal fun transferLabel(
         profile: StoredG2RayProfile, networkKey: String?, now: Long = System.currentTimeMillis()

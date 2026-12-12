@@ -33,6 +33,22 @@ class CodespaceIdleWakeTimerTest {
     }
 
     @Test
+    fun dueRouteProbeAdvancesOneCheckWithoutConsumingWakeOrRearmingOnSameStatus() {
+        val timer = timer()
+        assertFalse(timer.claimDueRouteProbe(due - 1))
+        assertTrue(timer.claimDueRouteProbe(due))
+        assertFalse(timer.claimDueRouteProbe(due + 5_000L))
+        timer.observe(target, initialStatus, wallMs + 89 * minuteMs, due)
+        assertFalse(timer.claimDueRouteProbe(due + 10_000L))
+        assertTrue(timer.claimIfNear(target, due + 10_000L))
+        timer.observe(target, initialStatus.copy(last_used_at = "2030-01-01T00:10:00Z"), wallMs + 89 * minuteMs, due)
+        assertTrue(timer.claimDueRouteProbe(due + 10 * minuteMs))
+        assertFalse(timer().claimDueRouteProbe(due + 5 * minuteMs + 1))
+        assertFalse(timer().apply { claimIfNear(target, due) }.claimDueRouteProbe(due))
+        assertFalse(timer().apply { clear() }.claimDueRouteProbe(due))
+    }
+
+    @Test
     fun healthyTunnelCanRefreshOnceAndNewActivityMovesTheWindow() {
         val timer = timer()
         assertFalse(timer.beginObservation(target, due - 1))

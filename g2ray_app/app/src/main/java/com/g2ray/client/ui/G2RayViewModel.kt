@@ -32,10 +32,14 @@ import com.g2ray.client.network.WorkerUrlNormalizer
 import com.g2ray.client.network.WorkerWakeResponse
 import com.g2ray.client.parser.VlessUriParser
 import com.g2ray.client.parser.CodespaceProfileIdentity
+import com.g2ray.client.vpn.DOWNLOAD_FAILURE_COOLDOWN_MS
 import com.g2ray.client.vpn.G2RayVpnService
+import com.g2ray.client.vpn.SocksRoutePerformanceProbe
+import com.g2ray.client.vpn.hasRecentFailedDownload
 import com.g2ray.client.vpn.SocketProtector
 import com.g2ray.client.vpn.RoutePerformanceSummary
 import com.g2ray.client.vpn.VpnEnginePreferences
+import com.g2ray.client.vpn.standbyProfileFor
 import com.g2ray.client.vpn.VpnSettingsSnapshot
 import com.g2ray.client.vpn.XrayDelaySummary
 import com.g2ray.client.vpn.XrayCoreManager
@@ -85,12 +89,12 @@ internal data class RouteOptimizationProbe(
 
 class G2RayViewModel internal constructor(
     application: Application,
-    private val routeProbeManagerFactory: () -> XrayCoreManager,
+    private val routeProbeManagerFactory: (manualTransfer: Boolean) -> XrayCoreManager,
     private val vpnEnginePreferences: VpnEnginePreferences
 ) : AndroidViewModel(application) {
     constructor(application: Application) : this(
         application,
-        { XrayCoreManager() },
+        { manual -> XrayCoreManager(SocksRoutePerformanceProbe.forOptimization(manual)) },
         VpnEnginePreferences((application as G2RayApplication).secureStore)
     )
 
@@ -183,6 +187,8 @@ class G2RayViewModel internal constructor(
         initialSettings.seamlessFailoverEnabled
     )
     val seamlessFailoverEnabled: StateFlow<Boolean> = _seamlessFailoverEnabled.asStateFlow()
+    private val _standbyAccountId = MutableStateFlow(initialSettings.standbyAccountId)
+    val standbyAccountId: StateFlow<String?> = _standbyAccountId.asStateFlow()
     private val _routingPolicy = MutableStateFlow(initialSettings.routingPolicy)
     val routingPolicy = _routingPolicy.asStateFlow()
     private val _diagnosticsEnabled = MutableStateFlow(initialSettings.diagnosticsEnabled)
@@ -582,6 +588,36 @@ class G2RayViewModel internal constructor(
             }
         }
 
+        internal fun automaticRouteChoice(
+            measured: List<Triple<StoredG2RayProfile, G2RayProfile, XrayDelaySummary>>,
+            selectedId: String?,
+            selectedTransport: Transport?,
+            transfers: Map<String, RoutePerformanceSummary>,
+            nowMs: Long,
+            networkKey: String?
+        ): StoredG2RayProfile? {
+            val confirmed = measured.filter { (stored, _, summary) ->
+                (selectedTransport == null || stored.transport == selectedTransport) && routeIsConfirmed(summary)
+            }
+            fun failed(stored: StoredG2RayProfile) = transfers[stored.id]?.let { !it.success }
+                ?: stored.hasRecentFailedDownload(nowMs, networkKey, DOWNLOAD_FAILURE_COOLDOWN_MS)
+            val current = confirmed.firstOrNull { it.first.id == selectedId }
+            val currentFailed = current?.first?.let(::failed) == true
+            val hasEvidence = confirmed.any { transfers[it.first.id]?.success == true }
+            // A fixed score penalty cannot protect a proven download when ping
+            // differences are large. Only promote another measured route then.
+            val requireTransfer = currentFailed || hasEvidence
+            fun score(route: Triple<StoredG2RayProfile, G2RayProfile, XrayDelaySummary>) =
+                routeOptimizationComparisonScore(route.third, route.second.transport, transfers[route.first.id], hasEvidence)
+            val best = confirmed.asSequence()
+                .filterNot { failed(it.first) }
+                .filter { !requireTransfer || transfers[it.first.id]?.success == true }
+                .minByOrNull(::score) ?: return null
+            if (current == null || currentFailed || current.first.id == best.first.id) return best.first
+            val currentScore = score(current)
+            return if (score(best) + maxOf(25L, currentScore / 10L) < currentScore) best.first else current.first
+        }
+
         private fun shouldAutoOptimizeRoutes(
             enabled: Boolean,
             lastAttemptAt: Long,
@@ -794,6 +830,7 @@ class G2RayViewModel internal constructor(
                 _dpiCompatibilityEnabled.value = settings.dpiCompatibilityEnabled
                 _autoRouteOptimizationEnabled.value = settings.autoRouteOptimizationEnabled
                 _seamlessFailoverEnabled.value = settings.seamlessFailoverEnabled
+                _standbyAccountId.value = settings.standbyAccountId
                 _routingPolicy.value = settings.routingPolicy
                 _diagnosticsEnabled.value = settings.diagnosticsEnabled
                 com.g2ray.client.vpn.DiagnosticEvents.setEnabled(settings.diagnosticsEnabled)
@@ -1394,6 +1431,33 @@ class G2RayViewModel internal constructor(
         )
     }
 
+    fun setStandbyAccount(id: String?, onResult: (Result<Unit>) -> Unit) {
+        if (!configurationMutationAllowedNow()) {
+            val error = IllegalStateException("Stop VPN before changing the standby Codespace.")
+            _statusMessage.value = error.message.orEmpty()
+            onResult(Result.failure(error))
+            return
+        }
+        launchConfigurationMutation("save standby Codespace", {
+            if (id != null) {
+                val account = repository.accounts.value.firstOrNull { it.id == id }
+                    ?: error("This Codespace no longer exists.")
+                val primary = repository.accounts.value.firstOrNull { it.id == repository.activeSelection.value.accountId }
+                require(id != primary?.id && !account.codespaceName.orEmpty().trim()
+                    .equals(primary?.codespaceName.orEmpty().trim(), ignoreCase = true)) {
+                    "Choose a different Codespace as standby."
+                }
+                require(standbyProfileFor(account, repository.profiles.value) != null) {
+                    "Import a matching TLS config for this Codespace first."
+                }
+            }
+            vpnEnginePreferences.setStandbyAccountId(id)
+        }) { result ->
+            result.onSuccess { _standbyAccountId.value = id }
+            onResult(result)
+        }
+    }
+
     fun deleteAccount(id: String) {
         if (!configurationMutationAllowedNow()) {
             _statusMessage.value = "Stop VPN before changing Codespace accounts."
@@ -1401,8 +1465,16 @@ class G2RayViewModel internal constructor(
         }
         launchConfigurationMutation(
             operation = "delete account",
-            mutation = { repository.deleteAccount(id) }
-        )
+            mutation = {
+                val wasStandby = vpnEnginePreferences.getStandbyAccountId() == id
+                repository.deleteAccount(id)
+                // A failed preference cleanup must not report a committed deletion as failed.
+                if (wasStandby) runCatching { vpnEnginePreferences.setStandbyAccountId(null) }
+                Unit
+            }
+        ) { result ->
+            if (result.isSuccess && _standbyAccountId.value == id) _standbyAccountId.value = null
+        }
     }
 
     fun selectAccount(id: String) {
@@ -1891,8 +1963,13 @@ class G2RayViewModel internal constructor(
         } else {
             MAX_AUTO_THROUGHPUT_PROBES
         }
+        val selectedTransport = storedProfiles.firstOrNull { it.id == selection.profileId }?.transport
         val performanceTargets = measuredStored.asSequence()
             .filter { (_, _, summary) -> routeIsConfirmed(summary) }
+            .filter { (stored, _, _) -> manual || selectedTransport == null || stored.transport == selectedTransport }
+            .filterNot { (stored, _, _) ->
+                !manual && stored.hasRecentFailedDownload(performanceNow, networkKey, DOWNLOAD_FAILURE_COOLDOWN_MS)
+            }
             .sortedWith(
                 compareBy<Triple<StoredG2RayProfile, G2RayProfile, XrayDelaySummary>> {
                     if (it.first.id == selection.profileId) 0 else 1
@@ -1904,7 +1981,7 @@ class G2RayViewModel internal constructor(
         val measuredPerformance = linkedMapOf<String, RoutePerformanceSummary>()
         val measuredPerformanceAt = linkedMapOf<String, Long>()
         if (performanceTargets.isNotEmpty()) {
-            val performanceManager = routeProbeManagerFactory()
+            val performanceManager = routeProbeManagerFactory(manual)
             performanceTargets.forEachIndexed { index, (stored, profile, _) ->
                 _statusMessage.value =
                     "Measuring real transfer ${index + 1}/${performanceTargets.size} on ${stored.displayName}..."
@@ -1925,11 +2002,7 @@ class G2RayViewModel internal constructor(
                 checkMeasurementNetwork(measurement)
                 measuredPerformance[stored.id] = result
                 measuredPerformanceAt[stored.id] = System.currentTimeMillis()
-                if (result.success) {
-                    effectivePerformance[stored.id] = result
-                } else {
-                    effectivePerformance.remove(stored.id)
-                }
+                effectivePerformance[stored.id] = result
             }
         }
 
@@ -1995,50 +2068,21 @@ class G2RayViewModel internal constructor(
             return
         }
 
-        val hasPerformanceEvidence = effectivePerformance.values.any { it.success }
-        fun comparisonScore(
-            stored: StoredG2RayProfile,
-            profile: G2RayProfile,
-            summary: XrayDelaySummary
-        ): Long = routeOptimizationComparisonScore(
-            summary = summary,
-            transport = profile.transport,
-            performance = effectivePerformance[stored.id],
-            hasPerformanceEvidence = hasPerformanceEvidence
+        val chosen = automaticRouteChoice(
+            measuredStored, selection.profileId, selectedTransport, effectivePerformance,
+            System.currentTimeMillis(), networkKey
         )
-        val selectedTransport = storedProfiles.firstOrNull { it.id == selection.profileId }?.transport
-        // Synthetic measurements do not prove that another transport preserves
-        // playback or network recovery. Keep automatic selection within the
-        // current transport; actual connection recovery has its own policy.
-        val best = measuredStored.asSequence()
-            .filter { (stored, _, _) -> selectedTransport == null || stored.transport == selectedTransport }
-            .filter { (_, _, summary) -> routeIsConfirmed(summary) }
-            .minByOrNull { (stored, profile, summary) ->
-                comparisonScore(stored, profile, summary)
-            }
-        val current = measuredStored.firstOrNull { it.first.id == selection.profileId }
-            ?.takeIf { (_, _, summary) -> routeIsConfirmed(summary) }
-        val chosen = when {
-            best == null -> current
-            current == null || current.first.id == best.first.id -> best
-            else -> {
-                val currentScore = comparisonScore(current.first, current.second, current.third)
-                val bestScore = comparisonScore(best.first, best.second, best.third)
-                val requiredGain = maxOf(25L, currentScore / 10L)
-                if (bestScore + requiredGain < currentScore) best else current
-            }
-        }
-        if (
-            chosen != null &&
-            chosen.first.id != selection.profileId &&
-            repository.activeSelection.value.accountId == accountId
-        ) {
-            withContext(Dispatchers.IO) {
+        if (chosen != null && chosen.id != selection.profileId) {
+            val applied = withContext(Dispatchers.IO) {
                 checkMeasurementNetwork(measurement)
-                repository.selectProfile(chosen.first.id)
+                repository.selectMeasuredProfile(chosen, selection)
+            }
+            if (!applied) {
+                _statusMessage.value = "Route or account changed during optimization. Kept your selection."
+                return
             }
         }
-        val selectedDelay = chosen?.third?.medianMs
+        val selectedDelay = statuses[chosen?.id]?.delayMs
         _statusMessage.value = buildString {
             append("Route optimization verified ${successful.size}/${probes.size} configs")
             append(", consistency-confirmed ${summaries.count(::routeIsConfirmed)}/${probes.size}")
@@ -2047,11 +2091,13 @@ class G2RayViewModel internal constructor(
                 append(", transfer-tested ${measuredPerformance.values.count { it.success }}/${measuredPerformance.size}")
             }
             if (chosen != null) {
-                append(if (chosen.first.id == selection.profileId) ", kept " else ", selected ")
-                append(chosen.first.displayName)
+                append(if (chosen.id == selection.profileId) ", kept " else ", selected ")
+                append(chosen.displayName)
                 selectedDelay?.let { append(" (${it} ms)") }
-            } else {
+            } else if (measuredStored.none { routeIsConfirmed(it.third) }) {
                 append(", selection unchanged: no route passed repeated checks")
+            } else {
+                append(", selection unchanged: no eligible route passed the transfer and transport checks")
             }
             append('.')
         }
@@ -2061,7 +2107,7 @@ class G2RayViewModel internal constructor(
         profiles: List<G2RayProfile>, measurement: RouteMeasurementContext.Snapshot
     ): List<XrayDelaySummary> {
         if (profiles.isEmpty()) return emptyList()
-        val manager = routeProbeManagerFactory()
+        val manager = routeProbeManagerFactory(false)
         val datDir = getApplication<Application>().filesDir.absolutePath
         val dpi = dpiCompatibilityEnabled.value
         return buildList {
@@ -2085,7 +2131,7 @@ class G2RayViewModel internal constructor(
         measurement: RouteMeasurementContext.Snapshot
     ): List<XrayDelaySummary> {
         if (profiles.isEmpty()) return emptyList()
-        val manager = routeProbeManagerFactory()
+        val manager = routeProbeManagerFactory(false)
         val datDir = getApplication<Application>().filesDir.absolutePath
         return buildList {
             var completed = 0
@@ -2191,7 +2237,7 @@ class G2RayViewModel internal constructor(
                     withContext(Dispatchers.IO) {
                         checkMeasurementNetwork(measurement)
                         val profile = VlessUriParser.parse(stored.rawUri).getOrThrow()
-                        routeProbeManagerFactory().measureDelaySummary(
+                        routeProbeManagerFactory(false).measureDelaySummary(
                             profile = profile,
                             datDir = getApplication<Application>().filesDir.absolutePath,
                             dpiCompatibilityEnabled = dpiCompatibilityEnabled.value,

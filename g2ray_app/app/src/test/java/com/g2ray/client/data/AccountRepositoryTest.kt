@@ -745,6 +745,31 @@ class AccountRepositoryTest {
     }
 
     @Test
+    fun aFailedPingFollowedByASuccessfulPingCannotEraseOrRenewADownloadFailure() {
+        val store = InMemorySecureStore()
+        val repository = AccountRepository(store)
+        val account = repository.addAccount("Fixture", "https://example.com", null)
+        val parsed = VlessUriParser.parse(
+            "vless://00000000-0000-0000-0000-000000000000@example.com:443?encryption=none&security=tls&sni=example.com&type=ws&host=example.com&path=%2F"
+        ).getOrThrow()
+        val profile = repository.importProfile(account.id, parsed.name, parsed.rawUri, parsed)
+        val failed = ProfileDelayUpdate(profile.id, true, 90, null, networkKey = "cell",
+            throughputTestedAt = 123_456, throughputError = "incomplete")
+        repository.recordProfileDelays(listOf(failed))
+        repository.recordProfileDelay(profile.id, false, null, "timeout", networkKey = "cell")
+        repository.recordProfileDelay(profile.id, true, 78, null, networkKey = "cell")
+        val reloaded = AccountRepository(store).profiles.value.single()
+        assertEquals("incomplete", reloaded.lastThroughputError)
+        assertEquals("cell", reloaded.lastThroughputNetworkKey)
+        assertEquals(123_456L, reloaded.lastThroughputTestedAt)
+        repository.recordProfileDelays(listOf(failed.copy(
+            throughputTestedAt = 123_999, throughputError = null, downloadBps = 2_000_000
+        )))
+        assertNull(repository.profiles.value.single().lastThroughputError)
+        assertEquals(2_000_000L, repository.profiles.value.single().lastDownloadBps)
+    }
+
+    @Test
     fun failureCountsRestartOnANewNetworkWithoutErasingAnotherNetworksTransferHistory() {
         val store = InMemorySecureStore()
         val repository = AccountRepository(store)
@@ -914,6 +939,30 @@ class AccountRepositoryTest {
         assertEquals(first.id, duplicate.id)
         assertEquals(1, repository.profiles.value.count { it.accountId == account.id })
         assertEquals(42L, repository.profiles.value.single().lastDelayMs)
+    }
+
+    @Test
+    fun optimizationNeverOverwritesANewerSelectionOrChoosesAnEditedRoute() {
+        val repository = AccountRepository(InMemorySecureStore())
+        val account = repository.addAccount("Test", "https://example.com", null)
+        repository.selectAccount(account.id)
+        fun save(id: Int): com.g2ray.client.model.StoredG2RayProfile {
+            val parsed = VlessUriParser.parseFirstProfile(
+                "vless://00000000-0000-0000-0000-000000000000@edge$id.example.com:443?encryption=none&security=tls&sni=example.com&type=xhttp&host=example.com&path=%2F&mode=packet-up&alpn=h2"
+            ).getOrThrow()
+            return repository.importProfile(account.id, "Route $id", parsed.rawUri, parsed)
+        }
+        val first = save(1)
+        val second = save(2)
+        val third = save(3)
+        repository.selectProfile(first.id)
+        val snapshot = repository.activeSelection.value
+        assertFalse(repository.selectMeasuredProfile(second.copy(rawUri = first.rawUri), snapshot))
+        repository.selectProfile(third.id)
+        assertFalse(repository.selectMeasuredProfile(second, snapshot))
+        assertEquals(third.id, repository.activeSelection.value.profileId)
+        assertTrue(repository.selectMeasuredProfile(second, repository.activeSelection.value))
+        assertEquals(second.id, repository.activeSelection.value.profileId)
     }
 
     @Test

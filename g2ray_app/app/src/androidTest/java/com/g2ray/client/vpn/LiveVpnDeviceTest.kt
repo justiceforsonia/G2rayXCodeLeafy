@@ -45,6 +45,7 @@ import com.g2ray.client.network.CodespaceWakeRequest
 import com.g2ray.client.network.GitHubCodespaceCoordinator
 import com.g2ray.client.network.GitHubCodespaceOutcome
 import com.g2ray.client.network.GitHubCodespaceResponse
+import com.g2ray.client.network.GitHubCodespacesApiService
 import com.g2ray.client.network.GitHubNetwork
 import com.g2ray.client.network.WakeBackendSelector
 import com.g2ray.client.network.WakeControlBackend
@@ -89,8 +90,11 @@ import okhttp3.ConnectionPool
 import okhttp3.EventListener
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -100,6 +104,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import retrofit2.Response
 
 @RunWith(AndroidJUnit4::class)
 class LiveVpnDeviceTest {
@@ -805,6 +810,148 @@ class LiveVpnDeviceTest {
     }
 
     @Test
+    fun selectedProfileHandsOffToLiveStandby() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Requires a separate authorized standby and an operator-controlled outage",
+            args.getString("liveStandby") == "true" && args.getString("liveVpn") == "true")
+        require(args.getString("smallProbesOnly") == "true" && args.getString("transport") == null &&
+            args.getString("sameEdgeComparison") == null && args.getString("xhttpTuning") == null)
+        val context = ApplicationProvider.getApplicationContext<G2RayApplication>()
+        val repo = context.accountRepository
+        val selection = repo.activeSelection.value
+        val saved = repo.profiles.value.associate { it.id to it.rawUri }
+        val prefs = VpnEnginePreferences(context.secureStore)
+        val settings = prefs.readSettings()
+        val primary = requireNotNull(args.getString("expectedCodespace"))
+        val secondary = requireNotNull(args.getString("expectedStandby"))
+        val accountId = requireNotNull(selection.accountId)
+        val profile = VlessUriParser.parse(requireNotNull(saved[selection.profileId])).getOrThrow()
+        assertExpectedDirectWake(context, primary, accountId, profile)
+        val backup = requireNotNull(selectCodespaceStandby(
+            accountId, primary, profile, settings.standbyAccountId, repo.accounts.value, repo.profiles.value
+        )) { "Choose an enabled standby with a valid, distinct origin" }
+        require(backup.codespaceName == secondary)
+
+        // Observe the actual backup exit first. This test never sends a provider stop.
+        var expectedExit: String? = null
+        runLiveTest(standbyControl = backup, acceptanceCheck = { _, client ->
+            expectedExit = observeIpv4Egress(client).ip
+            report("event=standby_control_verified")
+        })
+        requireNotNull(expectedExit)
+        check(repo.activeSelection.value == selection && settings == prefs.readSettings())
+        runLiveTest(acceptanceCheck = { _, client ->
+            val service = requireNotNull(SocketProtector.vpnService)
+            fun read(name: String) = G2RayVpnService::class.java.getDeclaredField(name)
+                .apply { isAccessible = true }.get(service)
+            val tun = requireNotNull(read("vpnInterface") as? ParcelFileDescriptor)
+            val connectivity = context.getSystemService(ConnectivityManager::class.java)
+            val vpn = requireNotNull(connectivity.activeNetwork)
+            val primaryExit = observeIpv4Egress(client).ip
+            check(read("activeAccountId") == accountId && read("activeProfile") == profile)
+            val simulate = args.getString("simulateShutdownSignal") == "true"
+            val watch = client.newBuilder().callTimeout(4, TimeUnit.SECONDS).build()
+            val start = SystemClock.elapsedRealtime()
+            var lastPrimary = start
+            var failures = 0
+            if (simulate) {
+                report("event=standby_rehearsal shutdown_signal=simulated")
+                rehearseShutdown(service, primary)
+            } else {
+                report("event=standby_ready_for_operator distinct_exits=${primaryExit != expectedExit}")
+            }
+            withTimeout(180_000L) {
+                while (true) {
+                    delay(1_000L)
+                    check(read("vpnInterface") === tun && tun.fileDescriptor.valid() &&
+                        vpn == connectivity.activeNetwork &&
+                        connectivity.getNetworkCapabilities(vpn)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+                    ) { "VPN capture changed during standby handoff" }
+                    // Two workspaces can share an outbound IP, or a restart can
+                    // change it. Require the verified runtime identity before I/O.
+                    val state = VpnStateRepository.state.value
+                    val onBackup = state.tunnelState == TunnelState.Connected && state.tunnelVerified &&
+                        read("activeAccountId") == backup.accountId && read("activeProfile") == backup.profile
+                    watch.connectionPool.evictAll()
+                    val exit = try {
+                        observeIpv4Egress(watch).ip
+                    } catch (_: IOException) {
+                        failures++
+                        continue
+                    }
+                    val now = SystemClock.elapsedRealtime()
+                    if (!onBackup) {
+                        if (exit == primaryExit && read("activeAccountId") == accountId &&
+                            VpnStateRepository.state.value.tunnelVerified) lastPrimary = now
+                        continue
+                    }
+                    check(exit == expectedExit) { "Unexpected public exit during handoff" }
+                    report("event=standby_first_response observed_gap_ms=${now - lastPrimary} " +
+                        "watch_ms=${now - start} failed_observations=$failures")
+                    break
+                }
+                VpnStateRepository.state.first {
+                    it.tunnelState == TunnelState.Connected && it.tunnelVerified &&
+                        read("activeAccountId") == backup.accountId
+                }
+            }
+            check(read("activeProfile") == backup.profile && read("activeStandbyName") == backup.displayName)
+            assertResponsiveQuorum(probeHttpsQuorum(client, "after_standby"), "after_standby")
+            verifyUdpDnsCapture(timeoutMs = 7_000)
+            if (args.getString("standbyTrafficControl") == "true") {
+                // Correlate a bounded transfer with the standby server's read-only counters.
+                val id = traceIdentity.nextRequestId()
+                recordBulkRequest(SyntheticTransferRecorder.Kind.Download, id) { trace, progress ->
+                    downloadControl(client, 512 * 1024, id, trace, progress)
+                }
+            }
+            check(read("vpnInterface") === tun && tun.fileDescriptor.valid() && vpn == connectivity.activeNetwork)
+            check(observeIpv4Egress(client).ip == expectedExit)
+            check(read("activeAccountId") == backup.accountId && read("activeProfile") == backup.profile)
+            check(repo.activeSelection.value == selection && prefs.readSettings() == settings)
+            check(repo.profiles.value.associate { it.id to it.rawUri } == saved)
+            report("event=standby_verified exit_matched=true tun_retained=true configs_and_settings_unchanged=true " +
+                "simulated_signal=$simulate")
+        })
+    }
+
+    /** Simulate only the failure trigger and provider status. Both data paths are live. */
+    private suspend fun rehearseShutdown(service: G2RayVpnService, primary: String) {
+        val serviceClass = G2RayVpnService::class.java
+        val field = serviceClass.getDeclaredField("githubCoordinator\$delegate").apply { isAccessible = true }
+        val previous = field.get(service)
+        val reads = AtomicInteger()
+        val api = object : GitHubCodespacesApiService {
+            override suspend fun getCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
+                check(codespaceName == primary)
+                reads.incrementAndGet()
+                return Response.success(GitHubCodespaceResponse(
+                    name = primary, state = "ShuttingDown", pending_operation = false
+                ))
+            }
+
+            override suspend fun startCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> =
+                error("Rehearsal must not request a start")
+        }
+        val schedule = serviceClass.getDeclaredMethod(
+            "scheduleRouteRecovery", String::class.java, java.lang.Long.TYPE, RouteFailureScope::class.java
+        ).apply { isAccessible = true }
+        val recovery = serviceClass.getDeclaredField("routeRecoveryJob").apply { isAccessible = true }
+        try {
+            val job = synchronized(service) {
+                val prior = recovery.get(service)
+                field.set(service, lazyOf(GitHubCodespaceCoordinator(api)))
+                schedule.invoke(service, "Standby test route loss", 0L, RouteFailureScope.XrayRoute)
+                requireNotNull((recovery.get(service) as? Job)?.takeIf { it !== prior })
+            }
+            withTimeout(45_000L) { job.join() }
+            check(!job.isCancelled && reads.get() == 1)
+        } finally {
+            field.set(service, previous)
+        }
+    }
+
+    @Test
     fun selectedProfileFallsBackAfterInjectedIdleWakeFailure() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue("Wake error injection requires -e liveIdleWakeFailure true", args.getString("liveIdleWakeFailure") == "true")
@@ -946,7 +1093,180 @@ class LiveVpnDeviceTest {
     fun selectedProfileUploadsThroughTunAndSocksControls() {
         assumeTrue("Upload controls require -e liveUploadControls true",
             InstrumentationRegistry.getArguments().getString("liveUploadControls") == "true")
-        runLiveTest(acceptanceCheck = { context, client -> verifyUploadControls(context, client) })
+        runLiveTest(acceptanceCheck = { context, client ->
+            verifyTransferControls(context, client, SyntheticTransferRecorder.Kind.Upload)
+        })
+    }
+
+    @Test
+    fun selectedProfileDownloadsThroughTunAndSocksControls() {
+        assumeTrue("Download controls require -e liveDownloadControls true",
+            InstrumentationRegistry.getArguments().getString("liveDownloadControls") == "true")
+        runLiveTest(acceptanceCheck = { context, client ->
+            verifyTransferControls(context, client, SyntheticTransferRecorder.Kind.Download)
+        })
+    }
+
+    @Test
+    fun selectedProfileSamplesOptimizerWithoutSaving() = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Requires liveOptimizerSample=true", args.getString("liveOptimizerSample") == "true")
+        val context = ApplicationProvider.getApplicationContext<G2RayApplication>()
+        val repository = context.accountRepository
+        assertNull(repository.loadError.value)
+        val selection = repository.activeSelection.value
+        val saved = repository.profiles.value.toList()
+        val stored = saved.single { it.id == selection.profileId && it.accountId == selection.accountId }
+        val profile = VlessUriParser.parse(stored.rawUri).getOrThrow()
+        assertExpectedDirectWake(context, requireNotNull(args.getString("expectedCodespace")), stored.accountId, profile)
+        val prefs = VpnEnginePreferences(context.secureStore)
+        val settings = prefs.readSettings()
+        val connectivity = context.getSystemService(ConnectivityManager::class.java)
+        val physical = requireNotNull(connectivity.activeNetwork)
+        check(connectivity.getNetworkCapabilities(physical)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false) {
+            "Stop the VPN before testing the optimizer"
+        }
+        try {
+            val probe = SocksRoutePerformanceProbe.forOptimization(manual = true)
+            val manager = XrayCoreManager(probe)
+            val result = withContext(Dispatchers.IO) {
+                manager.measureRoutePerformance(profile, context.filesDir.absolutePath, settings.dpiCompatibilityEnabled)
+            }
+            assertEquals(physical, connectivity.activeNetwork)
+            report("event=manual_transfer_probe bytes_requested=${probe.downloadBytes} " +
+                "download_bps=${result.downloadBps} upload_bps=${result.uploadBps} success=${result.success}")
+            assertTrue("Manual transfer download did not complete", result.success && (result.downloadBps ?: 0L) > 0L)
+            assertTrue("Manual transfer upload did not complete", (result.uploadBps ?: 0L) > 0L)
+        } finally {
+            assertTrue("Optimizer probe changed selection", selection == repository.activeSelection.value)
+            assertTrue("Optimizer probe changed saved profiles", saved == repository.profiles.value)
+            assertTrue("Optimizer probe changed settings", settings == prefs.readSettings())
+        }
+    }
+
+    @Test
+    fun compareXhttpEdgeDownloadWithoutChangingSelection() = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Edge controls require -e liveEdgeDownloads true", args.getString("liveEdgeDownloads") == "true")
+        val outerControl = args.getString("compareOuterHttp")?.toBooleanStrict() ?: false
+        val startupControl = args.getString("compareStartupProbe")?.toBooleanStrict() ?: false
+        val alternateEdge = args.getString("alternateEdge")
+        require(listOf(outerControl, startupControl, alternateEdge != null).count { it } == 1) {
+            "Choose exactly one comparison: alternateEdge, compareOuterHttp or compareStartupProbe"
+        }
+        require(alternateEdge == null || VlessUriParser.isUsablePublicIpv4(alternateEdge))
+        val context = ApplicationProvider.getApplicationContext<G2RayApplication>()
+        val repository = context.accountRepository
+        assertNull(repository.loadError.value)
+        val selection = repository.activeSelection.value
+        val saved = repository.profiles.value.toList()
+        val profile = saved.single { it.id == selection.profileId && it.accountId == selection.accountId }
+        val source = VlessUriParser.parse(profile.rawUri).getOrThrow()
+        val expected = requireNotNull(args.getString("expectedCodespace"))
+        assertExpectedDirectWake(context, expected, profile.accountId, source)
+        require(source.transport == Transport.XHTTP && source.security == "tls" && !source.allowInsecure &&
+            VlessUriParser.isUsablePublicIpv4(source.address) && source.address != alternateEdge)
+        val prefs = VpnEnginePreferences(context.secureStore)
+        val settings = prefs.readSettings()
+        val connectivity = context.getSystemService(ConnectivityManager::class.java)
+        val physical = requireNotNull(connectivity.activeNetwork)
+        check(connectivity.getNetworkCapabilities(physical)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false) {
+            "Stop the VPN before running isolated edge download controls"
+        }
+
+        val size = BOUNDED_DOWNLOAD_BYTES
+        val arms = if (startupControl) {
+            listOf(DownloadArm("cold", source.address), DownloadArm("probed", source.address, probeFirst = true))
+        } else if (outerControl) {
+            require(!settings.dpiCompatibilityEnabled && source.finalMaskJson == null && source.cipherSuites == null)
+            listOf(DownloadArm("saved", source.address), DownloadArm("go_h2", source.address, "h2"),
+                DownloadArm("go_h1", source.address, "http/1.1"))
+        } else {
+            listOf(DownloadArm("saved", source.address), DownloadArm("alternate", requireNotNull(alternateEdge)))
+        }
+        var completed = 0
+        var successfulWarmups = 0
+        try {
+            repeat(3) { index ->
+                val offset = index % arms.size
+                for ((label, edge, alpn, probeFirst) in arms.drop(offset) + arms.take(offset)) {
+                    check(connectivity.activeNetwork == physical) { "Physical network changed across edge controls" }
+                    val id = traceIdentity.nextRequestId()
+                    val manager = XrayCoreManager(
+                        downloadBridge(alpn), SocksRunningRouteProbe(),
+                        routePerformanceProbe = RoutePerformanceProbe { port ->
+                            if (probeFirst) {
+                                val started = SystemClock.elapsedRealtime()
+                                val probe = SocksRunningRouteProbe()
+                                val warmup = try { probe.probe(port) } finally { probe.reset() }
+                                if (warmup.success) successfulWarmups++
+                                report("event=isolated_startup_probe sample=${index + 1} success=${warmup.success} " +
+                                    "elapsed_ms=${SystemClock.elapsedRealtime() - started} ${correlation(id)}")
+                                // Keep the transfer even if the preceding quorum failed.
+                            }
+                            val client = OkHttpClient.Builder().strictSyntheticRequests()
+                                .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port)))
+                                .protocols(listOf(Protocol.HTTP_1_1))
+                                .callTimeout(30, TimeUnit.SECONDS)
+                                .eventListenerFactory { call ->
+                                    call.request().tag(VpnProbeTimingTrace::class.java)
+                                        ?.listenerFor(call.request().url.host) ?: EventListener.NONE
+                                }.build()
+                            try {
+                                recordBulkRequest(SyntheticTransferRecorder.Kind.Download, id) { trace, progress ->
+                                    downloadControl(client, size, id, trace, progress)
+                                }
+                                RoutePerformanceSummary(true)
+                            } finally {
+                                client.connectionPool.evictAll()
+                                client.dispatcher.executorService.shutdown()
+                            }
+                        }
+                    )
+                    val started = SystemClock.elapsedRealtime()
+                    val result = withContext(Dispatchers.IO) {
+                        manager.measureRoutePerformance(
+                            source.copy(address = edge), context.filesDir.absolutePath, settings.dpiCompatibilityEnabled
+                        )
+                    }
+                    if (result.success) completed++
+                    report("event=isolated_edge_download route=$label sample=${index + 1} " +
+                        "completed=${result.success} elapsed_ms=${SystemClock.elapsedRealtime() - started} ${correlation(id)}")
+                    check(connectivity.activeNetwork == physical) { "Physical network changed during an edge control" }
+                }
+            }
+        } finally {
+            traceIdentity.releaseConnections()
+            assertTrue("Comparison changed selection", selection == repository.activeSelection.value)
+            assertTrue("Comparison changed saved profiles", saved == repository.profiles.value)
+            assertTrue("Comparison changed settings", settings == prefs.readSettings())
+            report("event=isolated_controls_restored selection_unchanged=true profiles_unchanged=true settings_unchanged=true")
+        }
+        assertEquals("Some isolated XHTTP downloads did not complete; compare the per-arm records", 3 * arms.size, completed)
+        if (startupControl) assertEquals("Not all startup probes succeeded", 3, successfulWarmups)
+    }
+
+    private data class DownloadArm(
+        val label: String, val edge: String, val alpn: String? = null, val probeFirst: Boolean = false
+    )
+
+    // Compare H1 vs H2 with the same TLS implementation, alongside the untouched
+    // production profile. Only this ephemeral loopback probe sees the override.
+    private fun downloadBridge(alpn: String?): XrayBridge {
+        val delegate = ReflectionXrayBridge()
+        if (alpn == null) return delegate
+        require(alpn == "h2" || alpn == "http/1.1")
+        return object : XrayBridge by delegate {
+            override fun newRunFromJsonRequest(datDir: String, configJson: String): String {
+                val root = JSONObject(configJson)
+                val stream = root.getJSONArray("outbounds").getJSONObject(0).getJSONObject("streamSettings")
+                check(stream.getString("network") == "xhttp" && stream.getString("security") == "tls")
+                val tls = stream.getJSONObject("tlsSettings")
+                check(!tls.getBoolean("allowInsecure") && tls.getString("serverName").isNotBlank())
+                tls.put("fingerprint", "hellogolang").put("alpn", JSONArray().put(alpn))
+                return delegate.newRunFromJsonRequest(datDir, root.toString())
+            }
+        }
     }
 
     @Test
@@ -971,6 +1291,7 @@ class LiveVpnDeviceTest {
         transferOnly: Boolean = false,
         videoOnly: Boolean = false,
         naturalIdleWake: Boolean = false,
+        standbyControl: CodespaceStandby? = null,
         acceptanceCheck: (suspend (Context, OkHttpClient) -> Unit)? = null
     ) = runBlocking {
         val args = InstrumentationRegistry.getArguments()
@@ -1003,13 +1324,17 @@ class LiveVpnDeviceTest {
             require(tuning == "saved") { "A transport comparison must preserve the saved XHTTP tuning" }
             sameEdgeProfile(savedSource, args, requireNotNull(transport))
         } else savedSource
-        val expectedCodespace = args.getString("expectedCodespace")
-        if (expectedCodespace != null) {
+        val expectedCodespace = standbyControl?.codespaceName ?: args.getString("expectedCodespace")
+        if (standbyControl != null) {
+            require(!uiStart && args.getString("liveStandby") == "true" &&
+                args.getString("expectedStandby") == standbyControl.codespaceName &&
+                standbyControl.accountId == VpnEnginePreferences(context.secureStore).getStandbyAccountId())
+        } else if (expectedCodespace != null) {
             assertExpectedDirectWake(context, expectedCodespace, savedProfile.accountId, parsedProfile)
         }
         val factors = Regex("ablate-(60000|1000000)-(10|30)-(0|20)").matchEntire(tuning)
         val profile = when {
-            tuning == "saved" -> parsedProfile
+            tuning == "saved" -> standbyControl?.profile ?: parsedProfile
             tuning == "core-default" -> SyntheticProfileVariants.withoutXhttpExtra(parsedProfile)
             factors != null -> SyntheticProfileVariants.controlledXhttp(parsedProfile,
                 factors.groupValues[1].toInt(), factors.groupValues[2].toInt(), factors.groupValues[3].toInt())
@@ -1102,8 +1427,9 @@ class LiveVpnDeviceTest {
                 } else {
                     ContextCompat.startForegroundService(activity, Intent(activity, G2RayVpnService::class.java).apply {
                         action = G2RayVpnService.ACTION_START
+                        putExtra(G2RayVpnService.EXTRA_DIAGNOSTIC_SESSION, true)
                         putExtra(G2RayVpnService.EXTRA_RAW_PROFILE_URI, profile.rawUri)
-                        putExtra(G2RayVpnService.EXTRA_ACCOUNT_ID, selection.accountId)
+                        putExtra(G2RayVpnService.EXTRA_ACCOUNT_ID, standbyControl?.accountId ?: selection.accountId)
                         putExtra(G2RayVpnService.EXTRA_VPN_ENGINE_MODE, mode.storageValue)
                     })
                 }
@@ -1599,16 +1925,7 @@ class LiveVpnDeviceTest {
         val started = SystemClock.elapsedRealtime()
         val downloadId = traceIdentity.nextRequestId()
         recordBulkRequest(SyntheticTransferRecorder.Kind.Download, downloadId) { trace, progress ->
-            transferClient.newCall(Request.Builder()
-                .url("https://speed.cloudflare.com/__down?bytes=$downloadBytes&nonce=$nonce")
-                .tag(VpnProbeTimingTrace::class.java, trace)
-                .header("Accept-Encoding", "identity")
-                .header("Cache-Control", "no-store")
-                .build()).execute().use { response ->
-                    assertEquals("Download endpoint rejected the transfer", 200, response.code)
-                    val body = response.body ?: throw IOException("Download response has no body")
-                    body.byteStream().use { readTransferBody(it, downloadBytes, progress, downloadId) }
-            }
+            downloadControl(transferClient, downloadBytes, downloadId, trace, progress)
         }
         val downloadFinished = SystemClock.elapsedRealtime()
         onCompletedRequest(started, downloadFinished)
@@ -1655,11 +1972,17 @@ class LiveVpnDeviceTest {
     private fun correlation(requestId: Long?): String =
         "run_id=${traceIdentity.runId} request_id=${requestId ?: "unknown"}"
 
-    private suspend fun verifyUploadControls(context: Context, client: OkHttpClient) = withContext(Dispatchers.IO) {
+    private suspend fun verifyTransferControls(
+        context: Context, client: OkHttpClient, kind: SyntheticTransferRecorder.Kind
+    ) = withContext(Dispatchers.IO) {
         val args = InstrumentationRegistry.getArguments()
-        require(args.getString("smallProbesOnly") == "true") { "Controls have their own explicit upload budget" }
-        val samples = (args.getString("uploadSamples") ?: "4").toInt().also { require(it in 1..12) }
-        val size = (args.getString("uploadMiB") ?: "2").toInt().also { require(it in 1..8) } * 1024 * 1024
+        require(args.getString("smallProbesOnly") == "true") { "Controls have their own explicit transfer budget" }
+        val direction = kind.name.lowercase()
+        val downloading = kind == SyntheticTransferRecorder.Kind.Download
+        val samples = (args.getString("${direction}Samples") ?: if (downloading) "2" else "4")
+            .toInt().also { require(it in 1..12) }
+        val size = (args.getString("${direction}MiB") ?: if (downloading) "8" else "2")
+            .toInt().also { require(it in 1..8) } * 1024 * 1024
         val socksFirst = when (args.getString("controlOrder")) {
             null, "tun-first" -> false
             "socks-first" -> true
@@ -1672,22 +1995,25 @@ class LiveVpnDeviceTest {
         val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         fun requireSameTunnel() {
             check(SocketProtector.vpnService === service && core.activeSocksPort() == port) {
-                "Runtime changed during the matched upload comparison"
+                "Runtime changed during the matched transfer comparison"
             }
             check(connectivity.getNetworkCapabilities(connectivity.activeNetwork)
                 ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) { "Full VPN routing was lost" }
         }
-        val socks = client.newBuilder().strictSyntheticRequests()
+        val tun = client.newBuilder().strictSyntheticRequests().apply {
+            if (args.getString("controlHttp1") == "true") protocols(listOf(Protocol.HTTP_1_1))
+        }.connectionPool(ConnectionPool(5, 10, TimeUnit.MINUTES)).build()
+        val socks = tun.newBuilder()
             .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port)))
             .connectionPool(ConnectionPool(5, 10, TimeUnit.MINUTES)).build()
-        val payload = ByteArray(size) { (it and 255).toByte() }
+        val payload = if (downloading) null else ByteArray(size) { (it and 255).toByte() }
         var failed = 0
         var attempted = 0
-        report("event=upload_control_budget samples_per_path=$samples upload_bytes_each=$size " +
+        report("event=${direction}_control_budget samples_per_path=$samples ${direction}_bytes_each=$size " +
             "payload_budget_bytes=${2L * samples * size} same_core=true no_direct_egress=true")
         try {
             repeat(samples) { index ->
-                val paths = listOf("tun" to client, "socks" to socks).let {
+                val paths = listOf("tun" to tun, "socks" to socks).let {
                     if ((index % 2 == 0) == socksFirst) it.reversed() else it
                 }
                 for ((path, pathClient) in paths) {
@@ -1697,47 +2023,69 @@ class LiveVpnDeviceTest {
                     val id = traceIdentity.nextRequestId()
                     attempted++
                     try {
-                        recordBulkRequest(SyntheticTransferRecorder.Kind.Upload, id) { trace, progress ->
-                            val request = Request.Builder()
-                                .url("https://speed.cloudflare.com/__up?nonce=${SystemClock.elapsedRealtimeNanos()}")
-                                .tag(VpnProbeTimingTrace::class.java, trace)
-                                .post(SyntheticProgressRequestBody(
-                                    payload.toRequestBody("application/octet-stream".toMediaType()), progress))
-                                .build()
-                            pathClient.newCall(request).execute().use { response ->
-                                check(response.code == 200) { "Synthetic upload rejected" }
-                                response.body?.byteStream()?.use { input ->
-                                    val buffer = ByteArray(65_537)
-                                    var count = 0
-                                    while (count < buffer.size) {
-                                        val next = input.read(buffer, count, buffer.size - count)
-                                        if (next < 0) break
-                                        count += next
+                        recordBulkRequest(kind, id) { trace, progress ->
+                            if (downloading) {
+                                downloadControl(pathClient, size, id, trace, progress)
+                            } else {
+                                val nonce = SystemClock.elapsedRealtimeNanos()
+                                val request = Request.Builder().tag(VpnProbeTimingTrace::class.java, trace)
+                                    .url("https://speed.cloudflare.com/__up?nonce=$nonce")
+                                    .header("Cache-Control", "no-store")
+                                    .post(SyntheticProgressRequestBody(
+                                        requireNotNull(payload).toRequestBody("application/octet-stream".toMediaType()),
+                                        progress))
+                                pathClient.newCall(request.build()).execute().use { response ->
+                                    check(response.code == 200) { "Synthetic upload rejected" }
+                                    response.body?.byteStream()?.use { input ->
+                                        val buffer = ByteArray(65_537)
+                                        var count = 0
+                                        while (count < buffer.size) {
+                                            val next = input.read(buffer, count, buffer.size - count)
+                                            if (next < 0) break
+                                            count += next
+                                        }
+                                        check(count <= 65_536) { "Synthetic upload response exceeded budget" }
                                     }
-                                    check(count <= 65_536) { "Synthetic upload response exceeded budget" }
                                 }
                             }
                         }
-                        report("event=upload_control ${correlation(id)} path=$path attempt=${index + 1} " +
+                        report("event=${direction}_control ${correlation(id)} path=$path attempt=${index + 1} " +
                             "outcome=completed expected_bytes=$size network_generation=$generation")
                     } catch (error: Exception) {
                         coroutineContext.ensureActive()
                         failed++
-                        report("event=upload_control ${correlation(id)} path=$path attempt=${index + 1} " +
+                        report("event=${direction}_control ${correlation(id)} path=$path attempt=${index + 1} " +
                             "outcome=failed error_type=${error.javaClass.simpleName} expected_bytes=$size " +
                             "network_generation=$generation")
                     }
                     requireSameTunnel()
                     check(generation == SocketProtector.underlyingNetworkGeneration()) {
-                        "Physical network changed during a matched upload; do not attribute it to TUN"
+                        "Physical network changed during a matched transfer; do not attribute it to TUN"
                     }
                 }
-                assertResponsiveQuorum(probeHttpsQuorum(client, "after_upload_pair_${index + 1}"), "after_upload_pair")
+                val phase = "after_${direction}_pair_${index + 1}"
+                assertResponsiveQuorum(probeHttpsQuorum(client, phase), phase)
             }
-            report("event=upload_control_acceptance attempts=$attempted failed=$failed")
-            assertEquals("Matched upload attempts failed; inspect per-call progress without discarding failures", 0, failed)
+            report("event=${direction}_control_acceptance attempts=$attempted failed=$failed")
+            assertEquals("Matched $direction attempts failed; inspect per-call progress without discarding failures", 0, failed)
         } finally {
+            tun.connectionPool.evictAll()
             socks.connectionPool.evictAll()
+        }
+    }
+
+    private fun downloadControl(
+        client: OkHttpClient, size: Int, id: Long?, trace: VpnProbeTimingTrace, progress: SyntheticTransferProgress
+    ) {
+        val nonce = SystemClock.elapsedRealtimeNanos()
+        client.newCall(Request.Builder().tag(VpnProbeTimingTrace::class.java, trace)
+            .url("https://speed.cloudflare.com/__down?bytes=$size&nonce=$nonce")
+            .header("Accept-Encoding", "identity")
+            .header("Cache-Control", "no-store")
+            .build()).execute().use { response ->
+            if (response.code != 200) throw IOException("Synthetic download rejected: HTTP ${response.code}")
+            val body = response.body ?: throw IOException("Synthetic download has no body")
+            body.byteStream().use { readTransferBody(it, size, progress, id) }
         }
     }
 

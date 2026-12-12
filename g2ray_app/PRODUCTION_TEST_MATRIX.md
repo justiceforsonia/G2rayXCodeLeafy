@@ -85,6 +85,102 @@ Publishing a replacement network must not clear its first genuine dialer error.
 Descriptor ordering fixtures simulate binding; real descriptor protection and
 duplication still require packaged-core/device acceptance.
 
+An explicitly configured, already reachable standby may be tried after a
+failed route and an exact primary response of `ShuttingDown`, `Shutdown` or
+`Stopped` with `pending_operation=false`. Only the latter two can establish
+full shutdown for a start request. Cover available, ambiguous, wrong-identity,
+and failed backup responses, stale network generations, and the original
+one-wake and cooldown behavior if standby fails. A live two-origin test must
+show a complete response and the expected backup egress, retain the Android
+VPN interface, and leave account selection, saved profiles, and routing
+unchanged. Unit tests do not establish stream continuity or a 24-hour session.
+
+Use the debug build on a physical device, with the VPN stopped, the intended
+primary selected and a distinct running standby configured in Settings. Both
+must have working saved profiles. For this test use direct GitHub on the
+primary. Verify the identities, idle policy and ability to restart before
+interrupting any shared host.
+
+```powershell
+$runner = 'com.g2ray.client.test/androidx.test.runner.AndroidJUnitRunner'
+$handoff = @('-e','class','com.g2ray.client.vpn.LiveVpnDeviceTest#selectedProfileHandsOffToLiveStandby',
+    '-e','liveVpn','true','-e','liveStandby','true','-e','engine','hev','-e','smallProbesOnly','true',
+    '-e','expectedCodespace',$env:CODESPACE_NAME,'-e','expectedStandby',$env:STANDBY_CODESPACE_NAME)
+adb shell am instrument -w -r @handoff -e simulateShutdownSignal true $runner
+```
+
+The rehearsal injects the failure signal and provider reply only. The live
+test omits `-e simulateShutdownSignal true` and waits up to 180 seconds for
+an independently authorized outage after `standby_ready_for_operator`.
+Never interrupt a host before this marker. The test sends no stop request.
+Optionally add `-e standbyTrafficControl true` for one extra 512 KiB body;
+compare its timing with non-resetting Xray counters on the standby. Both
+origins can share an exit IP, so require the active account, verified profile,
+unchanged TUN, matched backup exit, DNS and HTTPS checks together. Report the
+observed interval between successful samples, not an exact outage duration.
+Restore the primary and confirm its service, settings and identity separately.
+
+For operator-authorized additive imports, `CodespaceImportDeviceTest` accepts
+only a current schema-2 bundle staged under the **debug app's private cache**
+as `g2ray-import-SHA256.json` using its lowercase digest. Pass `liveImport=true`,
+`expectedCodespace` and `bundleSha256` to `importMissingRoutesFromPrivateBundle`.
+It requires an existing matching credential on the selected or standby account,
+checks the complete batch before writing and discards the temporary file.
+Never put a credential, raw URI or exported bundle in test arguments or logs.
+
+Use matched full-body transfers as well as small HTTPS checks. Run the same
+8 MiB request over Android TUN and local SOCKS on the same core, verify its
+exact body length, and keep failures in the sample. Use isolated edge
+comparisons and matching server-side controls to separate packet-engine
+problems from variability on the end-to-end route. An HTTP 200 without the
+complete body does not count.
+
+With the VPN off, use `LiveVpnDeviceTest#selectedProfileSamplesOptimizerWithoutSaving`
+with `-e liveOptimizerSample true -e expectedCodespace NAME` to test the real
+manual transfer probe without changing selection or importing routes. A manual
+scan checks up to three finalists (including the selected route if confirmed),
+2 MiB down and 64 KiB up per route. Automatic scans retain the smaller 384 KiB
+download, with at most two transfer targets. A passing probe is not an 8 MiB
+download or loaded-page acceptance result.
+
+`LiveVpnDeviceTest#compareXhttpEdgeDownloadWithoutChangingSelection` takes
+`-e liveEdgeDownloads true -e expectedCodespace NAME -e alternateEdge IPV4`.
+Use another authorized edge serving the same endpoint. With the VPN off it
+compares six 8 MiB downloads over temporary loopback SOCKS clients, in AB,
+BA, AB order. No app traffic is routed through those test clients. The test
+fails if any transfer is incomplete; retain partial byte counts and timing.
+These tests require a selected direct GitHub account, matching XHTTP profile
+and VPN permission. Verify `event=manual_transfer_probe` or six
+`event=isolated_edge_download` records, not just the runner exit code.
+
+To isolate the outer transport, replace `-e alternateEdge IPV4` with
+`-e compareOuterHttp true`. This keeps one edge and rotates three arms across
+three rounds: the saved profile, Go TLS with H2, and Go TLS with HTTP/1.1.
+The two Go TLS arms differ only in their offered ALPN. The inner request is
+HTTP/1.1 in every arm. This opt-in test needs a plain TLS XHTTP profile with
+no custom mask or ciphers and DPI compatibility off. It never disables TLS
+verification or persists a modified config. Require nine completion records
+and `event=isolated_controls_restored`. A partial response is a failure.
+
+Alternatively, use only `-e compareStartupProbe true` in place of the edge
+or outer HTTP comparison. Six fresh cores rotate cold/probed, probed/cold,
+cold/probed on the selected edge. The probed arm runs the normal local
+SOCKS HTTPS quorum before the *same* 8 MiB download. Its elapsed time
+includes that quorum. Inspect the separate `event=isolated_startup_probe`
+and `phase=bulk_download` timings. Failed quorums are reported and are not
+excluded from the transfer sample. These are independent loopback clients,
+not the Android VPN path or evidence of rendered-page performance.
+
+Explicit non-UI service starts from the debug instrumentation may recover
+through a stored backup without saving that backup. Controlled comparisons
+still reject changed runtime routes. Normal UI recovery continues to promote
+a verified same-account backup. After any interruption, verify the selection
+and use `OptionMatrixDeviceTest#restoreSettingsAfterInterruptedOptionRun` with
+`-e liveOptions true`. If the settings were already restored and only the
+selection check failed, reselect the original config first; the optional
+`-e expectedProfileId ID` checks both identity and exact option values before
+clearing the interrupted snapshot.
+
 ## Isolated Linux retained-flow diagnosis
 
 This opt-in check uses the private current bundle and a separate loopback

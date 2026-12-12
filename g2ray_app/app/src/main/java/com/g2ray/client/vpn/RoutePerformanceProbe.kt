@@ -1,5 +1,7 @@
 package com.g2ray.client.vpn
 
+import com.g2ray.client.model.StoredG2RayProfile
+import com.g2ray.client.network.RouteMeasurementContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -19,6 +21,8 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.concurrent.TimeUnit
 
+internal const val DOWNLOAD_FAILURE_COOLDOWN_MS = 15 * 60 * 1000L
+
 data class RoutePerformanceSummary(
     val success: Boolean,
     val downloadBps: Long? = null,
@@ -26,12 +30,21 @@ data class RoutePerformanceSummary(
     val error: String? = null
 )
 
+internal fun StoredG2RayProfile.hasRecentFailedDownload(
+    nowMs: Long, networkKey: String?, maxAgeMs: Long
+): Boolean {
+    val testedAt = lastThroughputTestedAt ?: return false
+    return lastDownloadBps?.let { it > 0L } != true && !lastThroughputError.isNullOrBlank() &&
+        nowMs - testedAt in 0..maxAgeMs &&
+        RouteMeasurementContext.matches(lastThroughputNetworkKey, networkKey)
+}
+
 fun interface RoutePerformanceProbe {
     suspend fun probe(socksPort: Int): RoutePerformanceSummary
 }
 
 class SocksRoutePerformanceProbe(
-    private val downloadBytes: Int = 384 * 1024,
+    internal val downloadBytes: Int = 384 * 1024,
     private val uploadBytes: Int = 64 * 1024,
     private val clientBuilder: () -> OkHttpClient.Builder = { OkHttpClient.Builder() }
 ) : RoutePerformanceProbe {
@@ -62,10 +75,11 @@ class SocksRoutePerformanceProbe(
             val downloadStarted = System.nanoTime()
             val context = currentCoroutineContext()
             val downloaded = executeCancellable(client.newCall(downloadRequest)) { response ->
-                if (!response.isSuccessful) {
+                if (response.code != 200) {
                     throw IllegalStateException("Download probe returned HTTP ${response.code}")
                 }
                 val body = response.body ?: throw IllegalStateException("Download probe returned no body")
+                check(body.contentLength() <= downloadBytes) { "Download probe exceeded $downloadBytes bytes" }
                 val input = body.byteStream()
                 val buffer = ByteArray(32 * 1024)
                 var total = 0L
@@ -74,6 +88,10 @@ class SocksRoutePerformanceProbe(
                     val read = input.read(buffer, 0, minOf(buffer.size, downloadBytes - total.toInt()))
                     if (read < 0) break
                     total += read
+                }
+                if (total == downloadBytes.toLong()) {
+                    context.ensureActive()
+                    check(input.read() == -1) { "Download probe exceeded $downloadBytes bytes" }
                 }
                 total
             }
@@ -127,6 +145,12 @@ class SocksRoutePerformanceProbe(
     }
 
     internal companion object {
+        fun forOptimization(manual: Boolean) = if (manual) {
+            SocksRoutePerformanceProbe(downloadBytes = 2 * 1024 * 1024)
+        } else {
+            SocksRoutePerformanceProbe()
+        }
+
         internal suspend fun <T> executeCancellable(call: Call, read: (Response) -> T): T = coroutineScope {
             val cancellation = launch(start = CoroutineStart.UNDISPATCHED) {
                 try {

@@ -14,6 +14,7 @@ internal class CodespaceIdleWakeTimer {
         val minutes: Int,
         val dueMs: Long,
         var claimed: Boolean = false,
+        var dueProbeClaimed: Boolean = false,
         var refreshRequested: Boolean = false,
         var lastFailureStatusCheckMs: Long? = null
     )
@@ -49,6 +50,15 @@ internal class CodespaceIdleWakeTimer {
     @Synchronized
     fun isNear(elapsedMs: Long): Boolean =
         estimate?.let { !it.claimed && elapsedMs - it.dueMs in -WINDOW_MS..WINDOW_MS } == true
+
+    /** Advance one ordinary health check to the first monitor tick at the estimate. No wake is claimed. */
+    @Synchronized
+    fun claimDueRouteProbe(elapsedMs: Long): Boolean {
+        val current = estimate ?: return false
+        if (current.dueProbeClaimed || elapsedMs < current.dueMs || !isNear(elapsedMs)) return false
+        current.dueProbeClaimed = true
+        return true
+    }
 
     @Synchronized
     fun beginFailureStatusCheck(requested: IdleWakeTarget, elapsedMs: Long): Boolean {

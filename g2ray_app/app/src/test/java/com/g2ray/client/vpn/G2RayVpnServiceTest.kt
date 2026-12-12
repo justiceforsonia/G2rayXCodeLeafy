@@ -1454,6 +1454,36 @@ class G2RayVpnServiceTest {
     }
 
     @Test
+    fun livePoolDoesNotUseAnOptionalEdgeWithARecentDownloadFailure() {
+        val now = 100_000_000L
+        val selected = liveProfile("20.0.0.1")
+        val backup = liveProfile("20.0.0.2")
+        val failed = storedProfile("backup", backup.address, 80, backup.rawUri).copy(
+            lastDelayTestedAt = now, lastDelayNetworkKey = "lte",
+            lastDelaySuccessfulSamples = 2, lastDelaySampleCount = 2,
+            lastThroughputTestedAt = now, lastThroughputNetworkKey = "lte",
+            lastThroughputError = "Download timeout"
+        )
+        val sample = G2RayVpnService.updatedSessionProfileHealth(null, true, 80L, now)
+        val sessions = mapOf(backup.rawUri to sample)
+        assertEquals(listOf(selected), G2RayVpnService.selectLiveRouteProfiles(
+            selected, listOf(failed to backup), sessions, now, "lte"
+        ))
+        for (reconsidered in listOf(
+            failed.copy(lastThroughputTestedAt = now - 15 * 60 * 1_000L - 1),
+            failed.copy(lastThroughputNetworkKey = "wifi"),
+            failed.copy(lastDownloadBps = 300_000L, lastThroughputError = "Upload timeout")
+        )) {
+            assertEquals(listOf(selected, backup), G2RayVpnService.selectLiveRouteProfiles(
+                selected, listOf(reconsidered to backup), sessions, now, "lte"
+            ))
+        }
+        assertEquals(listOf(backup), G2RayVpnService.selectLiveRouteProfiles(
+            backup, listOf(failed to backup), sessions, now, "lte"
+        ))
+    }
+
+    @Test
     fun liveRoutePoolKeepsAnUnmeasuredDomainFallbackForBlockedIpPaths() {
         assertTrue(G2RayVpnService.isExplorableLiveEndpoint("edge.example"))
         assertFalse(G2RayVpnService.isExplorableLiveEndpoint("2001:db8::1"))

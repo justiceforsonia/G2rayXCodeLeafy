@@ -248,7 +248,9 @@ fun AccountsScreen(
     val keys by viewModel.apiKeys.collectAsStateWithLifecycle()
     val profiles by viewModel.profiles.collectAsStateWithLifecycle()
     val controlPlane by viewModel.workerControlPlane.collectAsStateWithLifecycle()
+    val standbyAccountId by viewModel.standbyAccountId.collectAsStateWithLifecycle()
     var accountPendingDelete by remember { mutableStateOf<G2RayAccount?>(null) }
+    var standbyError by remember { mutableStateOf<String?>(null) }
 
     Scaffold(
         topBar = {
@@ -305,9 +307,11 @@ fun AccountsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = if (controlPlane == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                standbyError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
                 accounts.forEach { account ->
                     val isActive = account.id == activeSelection.accountId
                     val accountProfs = profiles.filter { it.accountId == account.id }
+                    val isStandby = account.id == standbyAccountId
 
                     Card(
                         modifier = Modifier
@@ -388,6 +392,16 @@ fun AccountsScreen(
                                 TextButton(onClick = { onManageKeys(account.id) }) { Text("Keys") }
                                 TextButton(onClick = { onManageQuota(account.id) }) { Text("Usage") }
                                 TextButton(onClick = { onManageVersions(account.id) }) { Text("Versions") }
+                            }
+                            if (isStandby || (!isActive && account.enabled && accountProfs.isNotEmpty())) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(onClick = {
+                                        viewModel.setStandbyAccount(if (isStandby) null else account.id) { result ->
+                                            standbyError = result.exceptionOrNull()?.localizedMessage
+                                        }
+                                    }) { Text(if (isStandby) "Remove standby" else "Set as standby") }
+                                    FeatureInfoButton(FeatureHelp.Standby)
+                                }
                             }
                         }
                     }
