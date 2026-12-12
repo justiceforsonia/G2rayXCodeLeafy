@@ -23,6 +23,14 @@ class XrayBridgeTest {
         val legacy = ReflectionXrayBridge(Any::class.java)
         assertFalse(legacy.warmPairedRoute(true))
         assertFalse(legacy.selectPairedRoute(false))
+        assertEquals(null, legacy.pickStandbyEdge())
+        assertEquals(2, modern.pickStandbyEdge())
+        assertTrue(modern.selectPairedRoute(true, 2))
+        assertEquals("g2rayUseStandby2", org.json.JSONObject(ModernLibXray.lastRequest!!).getString("method"))
+        assertTrue(modern.selectPairedRoute(false, 2))
+        assertEquals("g2rayUsePrimary", org.json.JSONObject(ModernLibXray.lastRequest!!).getString("method"))
+        assertFalse(modern.selectPairedRoute(true, -1))
+        assertFalse(modern.selectPairedRoute(true, 3))
     }
 
     @Test
@@ -143,6 +151,7 @@ class XrayBridgeTest {
             lastRequest = request
             val method = org.json.JSONObject(request).getString("method")
             return when (method) {
+                "g2rayPickStandby" -> """{"success":true,"data":2,"error":""}"""
                 "ping" -> """{"success":true,"data":{"delay":123},"error":""}"""
                 "pingBatch" -> """{"success":true,"data":{"results":[{"success":true,"delay":123},{"success":false,"error":"timeout"}]},"error":""}"""
                 "getXrayState" -> """{"success":true,"data":{"running":true},"error":""}"""

@@ -812,9 +812,12 @@ class LiveVpnDeviceTest {
     @Test
     fun selectedProfileMakesOneLiveStandbyRoundTrip() {
         val args = InstrumentationRegistry.getArguments()
-        assumeTrue("Requires explicit approval for one live primary restart",
+        val resetMode = args.getString("livePrimaryRestart")
+        val simulateReset = resetMode == "simulate"
+        assumeTrue("Choose one authorized restart or a read-only provider simulation",
             args.getString("liveVpn") == "true" && args.getString("liveStandby") == "true" &&
-                args.getString("livePrimaryRestart") == "once")
+                (resetMode == "once" || simulateReset))
+        require(!simulateReset || args.getString("coldStandby") != "true")
         require(args.getString("smallProbesOnly") == "true" && args.getString("transport") == null &&
             args.getString("sameEdgeComparison") == null && args.getString("xhttpTuning") == null)
         val context = ApplicationProvider.getApplicationContext<G2RayApplication>()
@@ -853,7 +856,8 @@ class LiveVpnDeviceTest {
             val fresh = probe.newBuilder().connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS)).build()
             val control = fresh.newBuilder().connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
                 .callTimeout(8, TimeUnit.SECONDS).build()
-            report("event=round_trip_control cold=${coldToken != null} numeric_peer=${SocketProtector.isNumericAddress(backup.profile.address)}")
+            report("event=round_trip_control cold=${coldToken != null} numeric_peer=${SocketProtector.isNumericAddress(backup.profile.address)} " +
+                "provider_reset=$resetMode")
             try {
                 StandbyRoundTripAcceptance(
                     requireNotNull(SocketProtector.vpnService), context.getSystemService(ConnectivityManager::class.java),
@@ -861,6 +865,7 @@ class LiveVpnDeviceTest {
                 ).run(
                     primaryToken = requireNotNull(selectedWakeRequest(context).githubToken),
                     coldStandbyToken = coldToken,
+                    simulateReset = simulateReset,
                     checkBackup = {
                         val liveExit = observeIpv4Egress(control).ip
                         if (coldToken != null) {
@@ -1231,9 +1236,10 @@ class LiveVpnDeviceTest {
         assumeTrue("Edge controls require -e liveEdgeDownloads true", args.getString("liveEdgeDownloads") == "true")
         val outerControl = args.getString("compareOuterHttp")?.toBooleanStrict() ?: false
         val startupControl = args.getString("compareStartupProbe")?.toBooleanStrict() ?: false
+        val standbyControl = args.getString("compareStandbyEdges")?.toBooleanStrict() ?: false
         val alternateEdge = args.getString("alternateEdge")
-        require(listOf(outerControl, startupControl, alternateEdge != null).count { it } == 1) {
-            "Choose exactly one comparison: alternateEdge, compareOuterHttp or compareStartupProbe"
+        require(listOf(outerControl, startupControl, standbyControl, alternateEdge != null).count { it } == 1) {
+            "Choose exactly one comparison: alternateEdge, compareOuterHttp, compareStandbyEdges or compareStartupProbe"
         }
         require(alternateEdge == null || VlessUriParser.isUsablePublicIpv4(alternateEdge))
         val context = ApplicationProvider.getApplicationContext<G2RayApplication>()
@@ -1255,8 +1261,28 @@ class LiveVpnDeviceTest {
             "Stop the VPN before running isolated edge download controls"
         }
 
-        val size = BOUNDED_DOWNLOAD_BYTES
-        val arms = if (startupControl) {
+        val size = if (standbyControl) 512 * 1024 else BOUNDED_DOWNLOAD_BYTES
+        val probeProfile = if (standbyControl) {
+            val backup = requireNotNull(selectCodespaceStandby(
+                profile.accountId, expected, source, settings.standbyAccountId, repository.accounts.value, saved
+            ))
+            require(backup.codespaceName == args.getString("expectedStandby"))
+            require(backup.profile.transport == Transport.XHTTP && VlessUriParser.isUsablePublicIpv4(backup.profile.address))
+            backup
+        } else null
+        val arms = if (probeProfile != null) {
+            val selected = probeProfile.profile
+            val candidates = saved.asSequence().filter { it.accountId == probeProfile.accountId }
+                .mapNotNull { VlessUriParser.parse(it.rawUri).getOrNull() }
+                .filter { !it.allowInsecure && VlessUriParser.isUsablePublicIpv4(it.address) &&
+                    VlessUriParser.transportTemplateKey(it) == VlessUriParser.transportTemplateKey(selected) }
+                .map { it.address }.filter { it != selected.address }.distinct()
+                .sortedByDescending { it == source.address }.take(4).toList()
+            report("event=standby_edge_controls alternatives=${candidates.size} selected_matches_primary=${source.address == selected.address}")
+            listOf(DownloadArm("standby", selected.address)) + candidates.mapIndexed { index, edge ->
+                DownloadArm(if (edge == source.address) "same_edge" else "alternative_$index", edge)
+            }
+        } else if (startupControl) {
             listOf(DownloadArm("cold", source.address), DownloadArm("probed", source.address, probeFirst = true))
         } else if (outerControl) {
             require(!settings.dpiCompatibilityEnabled && source.finalMaskJson == null && source.cipherSuites == null)
@@ -1288,7 +1314,7 @@ class LiveVpnDeviceTest {
                             val client = OkHttpClient.Builder().strictSyntheticRequests()
                                 .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port)))
                                 .protocols(listOf(Protocol.HTTP_1_1))
-                                .callTimeout(30, TimeUnit.SECONDS)
+                                .callTimeout(if (standbyControl) 8L else 30L, TimeUnit.SECONDS)
                                 .eventListenerFactory { call ->
                                     call.request().tag(VpnProbeTimingTrace::class.java)
                                         ?.listenerFor(call.request().url.host) ?: EventListener.NONE
@@ -1307,7 +1333,8 @@ class LiveVpnDeviceTest {
                     val started = SystemClock.elapsedRealtime()
                     val result = withContext(Dispatchers.IO) {
                         manager.measureRoutePerformance(
-                            source.copy(address = edge), context.filesDir.absolutePath, settings.dpiCompatibilityEnabled
+                            (probeProfile?.profile ?: source).copy(address = edge),
+                            context.filesDir.absolutePath, settings.dpiCompatibilityEnabled
                         )
                     }
                     if (result.success) completed++

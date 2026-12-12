@@ -197,7 +197,8 @@ interface XrayBridge {
         error = "libXray pingBatch is not available in this build"
     )
     fun warmPairedRoute(standby: Boolean): Boolean = false
-    fun selectPairedRoute(standby: Boolean): Boolean = false
+    fun pickStandbyEdge(): Int? = null
+    fun selectPairedRoute(standby: Boolean, edge: Int = 0): Boolean = false
     fun stop(): XrayCallResult
     fun getState(): Boolean
 }
@@ -402,8 +403,23 @@ class ReflectionXrayBridge internal constructor(
     override fun warmPairedRoute(standby: Boolean) =
         invokeRoute(if (standby) "g2rayWarmStandby" else "g2rayWarmPrimary")
 
-    override fun selectPairedRoute(standby: Boolean) =
-        invokeRoute(if (standby) "g2rayUseStandby" else "g2rayUsePrimary")
+    override fun pickStandbyEdge(): Int? {
+        if (findInvokeMethodOrNull() == null) return null
+        val request = JSONObject().put("apiVersion", 1).put("method", "g2rayPickStandby")
+        val response = JSONObject(callInvoke(request.toString()))
+        if (response.opt("success") != true) return null
+        return (response.opt("data") as? Int)?.takeIf { it in 0..2 }
+    }
+
+    override fun selectPairedRoute(standby: Boolean, edge: Int): Boolean {
+        if (!standby) return invokeRoute("g2rayUsePrimary")
+        return when (edge) {
+            0 -> invokeRoute("g2rayUseStandby")
+            1 -> invokeRoute("g2rayUseStandby1")
+            2 -> invokeRoute("g2rayUseStandby2")
+            else -> false
+        }
+    }
 
     private fun invokeRoute(method: String): Boolean {
         if (findInvokeMethodOrNull() == null) return false

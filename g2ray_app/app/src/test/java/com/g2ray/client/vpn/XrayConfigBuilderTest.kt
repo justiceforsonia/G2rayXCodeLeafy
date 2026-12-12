@@ -2,6 +2,7 @@ package com.g2ray.client.vpn
 
 import com.g2ray.client.model.G2RayProfile
 import com.g2ray.client.model.ActiveVpnEngine
+import com.g2ray.client.model.StoredG2RayProfile
 import com.g2ray.client.model.Transport
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -45,6 +46,56 @@ class XrayConfigBuilderTest {
                 assertEquals("proxy-balancer", rules.getJSONObject(i).getString("balancerTag"))
             }
         }
+    }
+
+    @Test
+    fun standbyAlternativesAreBoundedNumericAndUseOnlyTheSameVerifiedTransport() {
+        val primary = testXhttpProfile()
+        val backup = primary.copy(sni = "other.example.com", address = "8.8.8.8")
+        val first = backup.copy(address = "1.1.1.1")
+        val second = backup.copy(address = "8.8.4.4")
+        val candidates = listOf(
+            primary, backup, first.copy(address = "192.168.1.1"), first.copy(address = "host.example.com"),
+            first.copy(allowInsecure = true), first.copy(uuid = "different"), first.copy(hostHeader = primary.sni + ".invalid"),
+            first.copy(path = "/other"), first, first, second, first.copy(address = "1.0.0.1")
+        )
+        assertEquals(listOf(backup, first, second), XrayConfigBuilder.standbyRoutes(backup, candidates))
+        for (engine in ActiveVpnEngine.entries) {
+            val root = JSONObject(XrayConfigBuilder.buildVpnConfig(
+                primary, engine = engine, standbyProfile = backup, standbyAlternatives = candidates
+            ))
+            val outbounds = root.getJSONArray("outbounds")
+            assertEquals(
+                listOf("proxy-0", "g2ray-standby", "g2ray-alt-1", "g2ray-alt-2", "block", "dns-out"),
+                (0 until outbounds.length()).map { outbounds.getJSONObject(it).getString("tag") }
+            )
+            assertFalse(root.has("observatory"))
+            assertEquals("""["proxy-"]""", root.getJSONObject("routing").getJSONArray("balancers")
+                .getJSONObject(0).getJSONArray("selector").toString())
+            val unpaired = XrayConfigBuilder.buildVpnConfig(primary, engine = engine, standbyAlternatives = candidates)
+            assertFalse(unpaired.contains("g2ray-alt-"))
+        }
+    }
+
+    @Test
+    fun activeStandbyEdgeCanOnlyBeChosenFromTheStillSavedPeerProfiles() {
+        val primary = testXhttpProfile()
+        val backup = primary.copy(address = "8.8.8.8")
+        val edge = backup.copy(address = "1.1.1.1", rawUri = "alternate")
+        val pair = LoadedStandbyPair("p", primary, CodespaceStandby("b", "backup", "B", backup), listOf(edge))
+        val stored = StoredG2RayProfile("id", "b", "alternate", edge.rawUri, edge.transport, edge.address, edge.port,
+            edge.sni.orEmpty(), edge.hostHeader.orEmpty(), edge.path, false, 0L, 0L)
+        assertTrue(pair.hasAlternatives)
+        assertTrue(pair.selectEdge(1, listOf(stored)))
+        assertEquals(1, pair.standbyEdge)
+        assertEquals(false, pair.direction("b", backup, "p", primary))
+        assertEquals(1, pair.standbyEdge)
+        assertFalse(pair.selectEdge(1, listOf(stored.copy(accountId = "p"))))
+        assertEquals(0, pair.standbyEdge)
+        assertFalse(pair.selectEdge(1, emptyList()))
+        assertFalse(pair.selectEdge(null, listOf(stored)))
+        assertFalse(pair.selectEdge(2, listOf(stored)))
+        assertTrue(pair.selectEdge(0, emptyList()))
     }
 
     @Test

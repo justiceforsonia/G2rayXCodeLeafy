@@ -31,7 +31,8 @@ import retrofit2.Response
  * Instrumentation only. Shorten just the local estimate for one unchanged idle
  * session. Both routes, provider operations, health proofs and the TUN are real.
  * Refuse a second reset or a change in developer activity. Cold mode also
- * permits exactly one acknowledged standby start and post-handback stop.
+ * permits exactly one acknowledged standby start and post-handback stop. The
+ * opt-in simulation uses two real exits but never sends a provider mutation.
  */
 internal class StandbyRoundTripAcceptance(
     private val service: G2RayVpnService,
@@ -68,12 +69,14 @@ internal class StandbyRoundTripAcceptance(
     suspend fun run(
         primaryToken: String,
         coldStandbyToken: String?,
+        simulateReset: Boolean,
         checkBackup: () -> Unit,
         checkHandback: () -> Unit,
         probe: () -> String,
         freshProbe: () -> String
     ) = coroutineScope {
         check(route() == "primary" && read("standbyHandoffJob") == null)
+        require(!simulateReset || coldStandbyToken == null)
         val api = GitHubNetwork.createApiService(false, SocketProtector::protectControlPlane, SocketProtector::lookupControlPlane)
         val realStop = GitHubNetwork.createStopApiService(false, SocketProtector::protectControlPlane, SocketProtector::lookupControlPlane)
         val anchor = requireNotNull(GitHubCodespaceCoordinator(api).readIdleStatus(primaryName, primaryToken))
@@ -113,6 +116,10 @@ internal class StandbyRoundTripAcceptance(
             override suspend fun getCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
                 check(codespaceName == primaryName || codespaceName == backup.codespaceName)
                 val response = api.getCodespace(codespaceName, authorization)
+                if (simulateReset && codespaceName == primaryName && stopCount.get() == 1 && startCount.get() == 0) {
+                    check(response.body() == anchor && route() == "standby")
+                    return Response.success(anchor.copy(state = "Shutdown"), response.headers())
+                }
                 if (codespaceName == backup.codespaceName && response.isSuccessful) {
                     val status = response.body()
                     val pending = pendingPeerSession.get()
@@ -152,6 +159,10 @@ internal class StandbyRoundTripAcceptance(
                     return response
                 }
                 check(codespaceName == primaryName && stopCount.get() == 1 && startCount.incrementAndGet() == 1)
+                if (simulateReset) {
+                    report("event=simulated_primary_start t_ms=${elapsed()}")
+                    return api.getCodespace(primaryName, authorization)
+                }
                 report("event=primary_start t_ms=${elapsed()}")
                 return api.startCodespace(codespaceName, authorization)
             }
@@ -171,6 +182,13 @@ internal class StandbyRoundTripAcceptance(
                 checkBackup()
                 check(api.getCodespace(primaryName, authorization).body() == anchor && route() == "standby")
                 check(stopCount.incrementAndGet() == 1)
+                if (simulateReset) {
+                    report("event=simulated_primary_stop standby_exit_verified=true t_ms=${elapsed()}")
+                    // Exercise the phone under sustained load without disrupting other clients.
+                    delay(55_000L)
+                    check(route() == "standby")
+                    return Response.success(anchor.copy(state = "Shutdown"))
+                }
                 report("event=primary_stop standby_exit_verified=true t_ms=${elapsed()}")
                 return realStop.stopCodespace(codespaceName, authorization)
             }
@@ -223,7 +241,8 @@ internal class StandbyRoundTripAcceptance(
                 report("event=cold_standby_final shutdown_confirmed=true t_ms=${elapsed()}")
             }
             report("event=core_continuity same_listener=${socksPort == (read("core") as XrayCoreManager).activeSocksPort()}")
-            report("event=round_trip_complete tun_retained=true stops=1 starts=1 t_ms=${elapsed()}")
+            val operations = if (simulateReset) "stops=0 starts=0 simulated_reset=true" else "stops=1 starts=1"
+            report("event=round_trip_complete tun_retained=true $operations t_ms=${elapsed()}")
         } finally {
             active?.cancel()
             synchronized(service) {

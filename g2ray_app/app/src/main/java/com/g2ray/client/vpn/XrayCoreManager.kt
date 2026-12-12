@@ -865,7 +865,8 @@ class XrayCoreManager : TunnelCore {
         dpiCompatibilityEnabled: Boolean = false,
         fallbackProfiles: List<G2RayProfile> = emptyList(),
         routingPolicy: RoutingPolicy = RoutingPolicy(),
-        standbyProfile: G2RayProfile? = null
+        standbyProfile: G2RayProfile? = null,
+        standbyAlternatives: List<G2RayProfile> = emptyList()
     ) {
         startupRetryAllowed = true
         if (!bridge.isAvailable()) {
@@ -920,6 +921,7 @@ class XrayCoreManager : TunnelCore {
                     fallbackProfiles = fallbackProfiles,
                     routingPolicy = routingPolicy,
                     standbyProfile = standbyProfile,
+                    standbyAlternatives = standbyAlternatives,
                     // invoke(runXrayFromJson) does not have a data-directory field.
                     assetDirectory = datDir.takeIf { RoutingGeoData.isRequired(routingPolicy) }
                 )
@@ -979,8 +981,11 @@ class XrayCoreManager : TunnelCore {
     internal fun warmPairedRoute(standby: Boolean): Boolean =
         nativeLease != null && _state.value == TunnelCoreState.Connected && bridge.warmPairedRoute(standby)
 
-    internal fun selectPairedRoute(standby: Boolean): Boolean =
-        nativeLease != null && _state.value == TunnelCoreState.Connected && bridge.selectPairedRoute(standby)
+    internal fun pickStandbyEdge(): Int? =
+        if (nativeLease != null && _state.value == TunnelCoreState.Connected) bridge.pickStandbyEdge() else null
+
+    internal fun selectPairedRoute(standby: Boolean, edge: Int = 0): Boolean =
+        nativeLease != null && _state.value == TunnelCoreState.Connected && bridge.selectPairedRoute(standby, edge)
 
     private fun logCoreStartupPhase(phase: String, engine: ActiveVpnEngine, startedAt: Long, success: Boolean) {
         if (BuildConfig.DEBUG) {

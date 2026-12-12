@@ -20,8 +20,26 @@ internal data class CodespaceStandby(
 internal class LoadedStandbyPair(
     private val primaryId: String,
     private val primary: G2RayProfile,
-    private val backup: CodespaceStandby
+    private val backup: CodespaceStandby,
+    private val alternatives: List<G2RayProfile> = emptyList()
 ) {
+    // Accessed only inside the lifecycle mutex. Remember the actual edge so a
+    // failed handback can restore the exact path that carried traffic.
+    var standbyEdge: Int = 0
+        private set
+
+    val hasAlternatives: Boolean get() = alternatives.isNotEmpty()
+
+    fun selectEdge(index: Int?, saved: List<StoredG2RayProfile>): Boolean {
+        standbyEdge = 0
+        if (index == null || index !in 0..alternatives.size) return false
+        if (index > 0 && saved.none {
+                it.accountId == backup.accountId && it.rawUri == alternatives[index - 1].rawUri
+            }) return false
+        standbyEdge = index
+        return true
+    }
+
     fun direction(fromId: String, from: G2RayProfile, toId: String, to: G2RayProfile): Boolean? = when {
         fromId == primaryId && from == primary && toId == backup.accountId && to == backup.profile -> true
         fromId == backup.accountId && from == backup.profile && toId == primaryId && to == primary -> false

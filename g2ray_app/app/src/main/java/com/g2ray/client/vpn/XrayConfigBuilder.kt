@@ -3,6 +3,7 @@ package com.g2ray.client.vpn
 import com.g2ray.client.model.G2RayProfile
 import com.g2ray.client.model.ActiveVpnEngine
 import com.g2ray.client.model.Transport
+import com.g2ray.client.parser.VlessUriParser
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONArray
 import org.json.JSONObject
@@ -83,7 +84,8 @@ object XrayConfigBuilder {
         fallbackProfiles: List<G2RayProfile> = emptyList(),
         routingPolicy: RoutingPolicy = RoutingPolicy(),
         assetDirectory: String? = null,
-        standbyProfile: G2RayProfile? = null
+        standbyProfile: G2RayProfile? = null,
+        standbyAlternatives: List<G2RayProfile> = emptyList()
     ): String {
         require(healthSocksPort in 1..65535) { "Health SOCKS port must be valid" }
         val root = JSONObject()
@@ -155,7 +157,11 @@ object XrayConfigBuilder {
             }
             // Outside the "proxy-" prefix: never probe or select an inactive
             // peer. Only the native balancer override can route traffic here.
-            standbyProfile?.let { addProxy(it, "g2ray-standby") }
+            standbyProfile?.let { selected ->
+                standbyRoutes(selected, standbyAlternatives).forEachIndexed { index, route ->
+                    addProxy(route, if (index == 0) "g2ray-standby" else "g2ray-alt-$index")
+                }
+            }
             // There is no direct egress unless the user opted in to bypass.
             if (routingPolicy.hasDomainBypass || customRules.any { it.action == RoutingAction.Direct }) put(JSONObject().apply {
                 put("tag", "bypass")
@@ -281,6 +287,11 @@ object XrayConfigBuilder {
 
         return root.toString(2)
     }
+
+    internal fun standbyRoutes(selected: G2RayProfile, candidates: List<G2RayProfile>): List<G2RayProfile> =
+        compatibleRouteProfiles(selected, candidates.filter {
+            !it.allowInsecure && VlessUriParser.isUsablePublicIpv4(it.address)
+        })
 
     private fun compatibleRouteProfiles(
         selected: G2RayProfile,

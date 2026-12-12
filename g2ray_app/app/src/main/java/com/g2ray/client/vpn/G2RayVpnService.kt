@@ -2347,6 +2347,12 @@ class G2RayVpnService : VpnService() {
         val peer = if (primaryId != null && binding == null) {
             runCatching { standbyForCore(profile, lifecycleToken) }.getOrNull()
         } else null
+        val peerAlternatives = if (peer != null && seamlessFailoverEnabled) {
+            runCatching {
+                val candidates = liveRouteProfilesFor(peer.profile, peer.accountId)
+                XrayConfigBuilder.standbyRoutes(peer.profile, candidates).drop(1)
+            }.getOrDefault(emptyList())
+        } else emptyList()
         suspend fun launchCore(standby: G2RayProfile?) = core.start(
             profile = runtimeProfile,
             tunFd = tun.fd,
@@ -2359,12 +2365,13 @@ class G2RayVpnService : VpnService() {
             dpiCompatibilityEnabled = dpiCompatibilityEnabled,
             fallbackProfiles = runtimeProfiles.drop(1),
             standbyProfile = standby,
+            standbyAlternatives = if (standby == null) emptyList() else peerAlternatives,
             routingPolicy = routingPolicy
         )
         launchCore(peer?.profile)
         if (peer != null && primaryId != null) {
             if (core.state.value == TunnelCoreState.Connected) {
-                loadedStandbyPair = LoadedStandbyPair(primaryId, profile, peer)
+                loadedStandbyPair = LoadedStandbyPair(primaryId, profile, peer, peerAlternatives)
             } else if (isTunnelCurrent(lifecycleToken, tun) && routeNetworkIsCurrent(resolutionNetworkGeneration)) {
                 // An optional peer must never make a valid primary unusable.
                 currentCoroutineContext().ensureActive()
@@ -2860,21 +2867,30 @@ class G2RayVpnService : VpnService() {
                 val previousStandbyName = activeStandbyName
                 val binding = RouteBinding(targetAccountId, useLiveSiblingRoutes)
                 val swapStartedAt = SystemClock.elapsedRealtime()
-                val direction = loadedStandbyPair?.direction(
+                val pair = loadedStandbyPair
+                val direction = pair?.direction(
                     previousAccountId, previousProfile, targetAccountId, targetProfile
                 )
                 if (direction != null) {
                     // Warm while normal traffic and the previous verified state
                     // are intact. A TLS handshake alone cannot authorize a stop.
-                    val warmed = runCatching { core.warmPairedRoute(direction) }.getOrDefault(false)
-                    if (BuildConfig.DEBUG) Log.i("G2RayVpnService", "standby_warm backup=$direction success=$warmed")
+                    // No periodic transfer: race only as the standby is being
+                    // prepared. A blocked sample host must not disable recovery.
+                    val sampled = direction && pair.hasAlternatives && pair.selectEdge(
+                        runCatching { core.pickStandbyEdge() }.getOrNull(), accountRepository.profiles.value
+                    )
+                    val warmed = sampled || runCatching { core.warmPairedRoute(direction) }.getOrDefault(false)
+                    if (BuildConfig.DEBUG) Log.i("G2RayVpnService", "standby_warm backup=$direction success=$warmed " +
+                        "sampled=$sampled edge=${pair.standbyEdge}")
                     currentCoroutineContext().ensureActive()
                     if (!currentOperation()) return@withLock false
                 }
                 markTunnelUnverified("Checking the replacement VPN route...")
                 needsRecoveryAfterRollbackFailure = true
                 val cutoverAt = SystemClock.elapsedRealtime()
-                val switched = direction != null && runCatching { core.selectPairedRoute(direction) }.getOrDefault(false)
+                val switched = direction != null && runCatching {
+                    core.selectPairedRoute(direction, pair.standbyEdge)
+                }.getOrDefault(false)
                 if (BuildConfig.DEBUG) Log.i("G2RayVpnService", "standby_cutover in_place=$switched " +
                     "backup=$direction elapsed_ms=${SystemClock.elapsedRealtime() - cutoverAt}")
                 var reverted = false
@@ -2911,7 +2927,7 @@ class G2RayVpnService : VpnService() {
                     // A cancelled probe must not leave the native selector pointing
                     // at a different account than the one recovery will verify.
                     if (switched && needsRecoveryAfterRollbackFailure) {
-                        reverted = runCatching { core.selectPairedRoute(!direction) }.getOrDefault(false)
+                        reverted = runCatching { core.selectPairedRoute(!direction, pair.standbyEdge) }.getOrDefault(false)
                     }
                 }
 
