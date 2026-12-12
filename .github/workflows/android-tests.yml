@@ -157,9 +157,16 @@ jobs:
         with:
           packages: "platform-tools platforms;android-36.1 build-tools;36.0.0"
           log-accepted-android-sdk-licenses: false
+      - name: Cache Robolectric Android runtimes outside the Gradle cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.m2/repository/org/robolectric/android-all-instrumented
+          key: robolectric-${{ runner.os }}-${{ hashFiles('g2ray_app/gradle/libs.versions.toml', 'g2ray_app/app/build.gradle.kts') }}
       - name: Test source and verify native build inputs
         env:
-          JAVA_TOOL_OPTIONS: -Dg2ray.configFixtureDir=${{ github.workspace }}/g2ray_app/app/build/vpn-config-fixtures
+          JAVA_TOOL_OPTIONS: >-
+            -Dg2ray.configFixtureDir=${{ github.workspace }}/g2ray_app/app/build/vpn-config-fixtures
+            -Drobolectric.dependency.repo.url=https://repo.maven.apache.org/maven2
         run: >-
           bash ./gradlew :app:testDebugUnitTest :app:lintDebug
           :app:compileDebugAndroidTestKotlin
