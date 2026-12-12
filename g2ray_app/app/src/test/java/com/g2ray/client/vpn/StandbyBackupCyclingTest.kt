@@ -297,6 +297,28 @@ class StandbyBackupCyclingTest {
     }
 
     @Test
+    fun backupNearItsOwnIdleDeadlineCannotCoverADeliberateReset() {
+        val peer = sampleCandidate().first
+        val epoch = 1_893_456_000_000L
+        val available = GitHubCodespaceResponse(
+            name = peer.codespaceName, state = "Available", pending_operation = false,
+            last_used_at = java.time.Instant.ofEpochMilli(epoch).toString(), idle_timeout_minutes = 89
+        )
+        val due = epoch + 89 * 60_000L
+        val limit = due - PrimaryCodespaceResetCoordinator.TOTAL_RESET_BUDGET_MS - 30_000L
+        fun allowed(now: Long, doc: GitHubCodespaceResponse = available) =
+            StandbyBackupHandoff.canCoverReset(peer, doc, now)
+        assertTrue(allowed(epoch))
+        assertTrue(allowed(limit - 1L))
+        assertFalse(allowed(limit))
+        assertFalse(allowed(due + 11_000L))
+        assertFalse(allowed(epoch, available.copy(name = "cs-primary")))
+        assertFalse(allowed(epoch, available.copy(pending_operation = null)))
+        assertFalse(allowed(epoch, available.copy(last_used_at = null)))
+        assertFalse(allowed(epoch, available.copy(state = "ShuttingDown")))
+    }
+
+    @Test
     fun simulatedHandoffFromClosingPeerRequiresVerifiedReturnBeforeCleanup() = runBlocking {
         val backup = sampleCandidate().first
         val primary = samplePrimaryCandidate()
@@ -304,7 +326,7 @@ class StandbyBackupCyclingTest {
         val epoch = 1_893_456_000_000L
         val minute = 60_000L
         for (startAck in listOf("Starting", "Available")) {
-            for (scenario in listOf("success", "stop timeout", "billing denied", "endpoint unavailable", "handback failed")) {
+            for (scenario in listOf("success", "slow shutdown", "stop timeout", "billing denied", "endpoint unavailable", "handback failed")) {
                 var now = 0L
                 val events = mutableListOf<String>()
                 val timer = CodespaceIdleWakeTimer()
@@ -352,6 +374,8 @@ class StandbyBackupCyclingTest {
                     resetPrimary = {
                         assertTrue(timer.confirmsIdleWindow(target, initial, epoch + now, now))
                         val stopAt = now
+                        // A real stop took about 62s, past the old confirmation deadline.
+                        val shutdownDelay = if (scenario == "slow shutdown") 62_100L else 10_000L
                         PrimaryCodespaceResetCoordinator.resetPrimary(primary.codespaceName, PrimaryResetCallbacks(
                             stopPrimary = {
                                 assertEquals(backup, carrying)
@@ -359,12 +383,12 @@ class StandbyBackupCyclingTest {
                                 true
                             },
                             readStatus = {
-                                if (scenario == "stop timeout" || now - stopAt < 10_000L)
+                                if (scenario == "stop timeout" || now - stopAt < shutdownDelay)
                                     initial.copy(state = "ShuttingDown", pending_operation = true)
                                 else initial.copy(state = "Shutdown")
                             },
                             wakePrimary = {
-                                assertTrue(now - stopAt >= 10_000L)
+                                assertTrue(now - stopAt >= shutdownDelay)
                                 events += "wake primary"
                                 if (scenario == "billing denied") GitHubCodespaceOutcome.Failed("billing", httpCode = 402)
                                 else GitHubCodespaceOutcome.Ready(running(primary.codespaceName))
@@ -387,7 +411,7 @@ class StandbyBackupCyclingTest {
                     },
                     isStillDesired = { true }
                 ))
-                assertEquals(scenario == "success", restored)
+                assertEquals("$startAck / $scenario", scenario in setOf("success", "slow shutdown"), restored)
                 assertEquals(if (restored) primary else backup, carrying)
                 val expected = mutableListOf("start peer", "verify peer", "stop primary")
                 if (scenario != "stop timeout") expected += "wake primary"
@@ -400,6 +424,29 @@ class StandbyBackupCyclingTest {
                 assertEquals("$startAck / $scenario", expected, events)
             }
         }
+    }
+
+    @Test
+    fun slowBackupShutdownCanBeConfirmedAfterSixtySecondsWithoutAnotherStop() = runBlocking {
+        var clock = 0L
+        var stops = 0
+        var reads = 0
+        val confirmed = StandbyBackupShutdownCoordinator.stopAndConfirm("cs-backup", BackupStopCallbacks(
+            stopBackup = { stops++; false },
+            readStatus = {
+                reads++
+                when {
+                    clock < 10_000L -> null
+                    clock < 62_100L -> GitHubCodespaceResponse(name = "cs-backup", state = "ShuttingDown", pending_operation = true)
+                    else -> GitHubCodespaceResponse(name = "cs-backup", state = "Shutdown", pending_operation = false)
+                }
+            },
+            nowMs = { clock }, delayMs = { clock += it }
+        ))
+        assertTrue(confirmed)
+        assertEquals(1, stops)
+        assertTrue(clock in 62_100L..67_100L)
+        assertTrue(reads in 1..30)
     }
 
     @Test

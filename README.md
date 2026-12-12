@@ -184,6 +184,13 @@ workspaces you control. An acknowledged peer start does not prove exclusive use.
 An unconfirmed start, interrupted switch or failed cleanup can leave a workspace
 running and billable. Check the actual state in GitHub.
 
+Before a planned reset, the peer must have enough confirmed idle time left
+to cover the reset budget and switch. A peer near its own deadline is not
+a safe bridge. The client sends at most one stop per operation and checks
+for a confirmed shutdown for up to two minutes, polling less often during
+slow shutdowns. If confirmation fails, it keeps the verified route instead
+of assuming the other workspace stopped.
+
 After a failed route and confirmation that the primary is shutting down or
 stopped, the app tries the standby before normal recovery. An in-progress
 shutdown does not authorize a GitHub start. The app verifies the full VPN path before

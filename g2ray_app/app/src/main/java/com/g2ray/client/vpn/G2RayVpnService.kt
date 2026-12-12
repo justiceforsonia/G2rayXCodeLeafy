@@ -2741,8 +2741,16 @@ class G2RayVpnService : VpnService() {
                         val endpointReady = waitUntilCodespaceEndpointReady(
                             peer.profile, maxWaitMs = 35_000L, pollIntervalMs = 1_000L
                         )
+                        val canCoverReset = runningOnStandby ||
+                            StandbyBackupHandoff.canCoverReset(peer, outcome.response, System.currentTimeMillis())
                         if (!currentOperation()) {
                             BackupPreparationOutcome.Cancelled(startConfirmedByHandoff = startConfirmed)
+                        } else if (!canCoverReset) {
+                            // Ownership is unchanged: never stop a peer that was already up.
+                            BackupPreparationOutcome.StartedButEndpointUnavailable(
+                                detail = "Insufficient confirmed standby time for a primary reset",
+                                origin = origin
+                            )
                         } else if (endpointReady) {
                             BackupPreparationOutcome.Ready(origin = origin)
                         } else {

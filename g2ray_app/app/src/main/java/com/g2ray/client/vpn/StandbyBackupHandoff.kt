@@ -97,14 +97,27 @@ internal data class BackupStopCallbacks(
     val delayMs: suspend (Long) -> Unit
 )
 
+// GitHub can take more than a minute to finish shutting down. Allow for
+// that tail without increasing the normal first-check latency or reposting.
+private const val SHUTDOWN_CONFIRM_MS = 120_000L
+
+private fun nextStopPollMs(nowMs: Long, deadlineMs: Long): Long {
+    val remaining = (deadlineMs - nowMs).coerceAtLeast(0L)
+    val interval = when {
+        remaining > SHUTDOWN_CONFIRM_MS - 15_000L -> 1_500L
+        remaining > SHUTDOWN_CONFIRM_MS - 60_000L -> 3_000L
+        else -> 5_000L
+    }
+    return minOf(interval, remaining)
+}
+
 /**
  * Pure, deterministic state machine for confirming that a standby backup Codespace
  * reached terminal shutdown (`Shutdown` / `Stopped` with `pending_operation == false`
  * and exact Codespace identity).
  */
 internal object StandbyBackupShutdownCoordinator {
-    const val STOP_CONFIRM_TIMEOUT_MS = 30_000L
-    const val STOP_POLL_INTERVAL_MS = 1_500L
+    const val STOP_CONFIRM_TIMEOUT_MS = SHUTDOWN_CONFIRM_MS
 
     suspend fun stopAndConfirm(
         expectedCodespaceName: String,
@@ -135,7 +148,7 @@ internal object StandbyBackupShutdownCoordinator {
             if (callbacks.nowMs() >= deadline) break
             if (status.confirmsStoppedCodespace(expected)) return true
             if (status?.name != null && status.name != expected) return false
-            callbacks.delayMs(minOf(STOP_POLL_INTERVAL_MS, (deadline - callbacks.nowMs()).coerceAtLeast(0L)))
+            callbacks.delayMs(nextStopPollMs(callbacks.nowMs(), deadline))
         }
         return false
     }
@@ -146,11 +159,10 @@ internal object StandbyBackupShutdownCoordinator {
  * idle cycle while live VPN traffic runs on the standby backup.
  */
 internal object PrimaryCodespaceResetCoordinator {
-    const val STOP_CONFIRM_TIMEOUT_MS = 60_000L
+    const val STOP_CONFIRM_TIMEOUT_MS = SHUTDOWN_CONFIRM_MS
     const val WAKE_BUDGET_MS = 120_000L
     const val ENDPOINT_BUDGET_MS = 35_000L
     const val TOTAL_RESET_BUDGET_MS = STOP_CONFIRM_TIMEOUT_MS + WAKE_BUDGET_MS + ENDPOINT_BUDGET_MS
-    const val STOP_POLL_INTERVAL_MS = 1_500L
 
     suspend fun resetPrimary(
         expectedCodespaceName: String,
@@ -193,7 +205,7 @@ internal object PrimaryCodespaceResetCoordinator {
                 confirmedShutdown = true
                 break
             }
-            callbacks.delayMs(minOf(STOP_POLL_INTERVAL_MS, (stopConfirmDeadline - callbacks.nowMs()).coerceAtLeast(0L)))
+            callbacks.delayMs(nextStopPollMs(callbacks.nowMs(), stopConfirmDeadline))
         }
 
         if (!callbacks.isStillCurrent()) return PrimaryResetOutcome.Cancelled(diag())
@@ -307,6 +319,17 @@ internal data class StandbyReturnToPrimaryCallbacks(
  * - Pre-existing backups and ambiguous start outcomes are NEVER stopped automatically.
  */
 internal object StandbyBackupHandoff {
+    // A successful probe does not mean the peer will stay up through a reset.
+    // This check is only for deliberate handoffs, never emergency fallback.
+    fun canCoverReset(peer: StandbyBackupCandidate, status: GitHubCodespaceResponse, wallMs: Long): Boolean {
+        if (status.pending_operation != false) return false
+        val timer = CodespaceIdleWakeTimer()
+        val target = IdleWakeTarget(0L, peer.accountId, peer.codespaceName)
+        timer.observe(target, status, wallMs, 0L)
+        val remaining = timer.confirmedRemainingMs(target, 0L) ?: return false
+        return remaining > PrimaryCodespaceResetCoordinator.TOTAL_RESET_BUDGET_MS + 30_000L
+    }
+
     private val READY_WS_HTTP_STATUSES = setOf(200, 400, 405, 426)
     private val statusLine = Regex("""HTTP/1\.[01] ([0-9]{3})(?: .*)?""")
 
@@ -468,12 +491,12 @@ internal object StandbyBackupHandoff {
             is BackupPreparationOutcome.StartedButEndpointUnavailable -> {
                 backupOwnedByHandoff = (prep.origin == BackupOrigin.STARTED_BY_HANDOFF)
                 if (backupOwnedByHandoff) {
-                    val stopped = cleanupBackupOnce("Standby backup Xray endpoint was not ready")
+                    val stopped = cleanupBackupOnce("Standby not ready for handoff")
                     if (stopped) {
-                        callbacks.onStatus(StandbyBackupPhase.IDLE, "Standby backup endpoint unavailable; backup stopped, staying on primary.")
+                        callbacks.onStatus(StandbyBackupPhase.IDLE, "Standby not ready for handoff; backup stopped, staying on primary.")
                     }
                 } else {
-                    callbacks.onStatus(StandbyBackupPhase.IDLE, "Pre-existing standby backup endpoint unavailable; staying on primary.")
+                    callbacks.onStatus(StandbyBackupPhase.IDLE, "Existing standby not ready for handoff; staying on primary.")
                 }
                 return false
             }
