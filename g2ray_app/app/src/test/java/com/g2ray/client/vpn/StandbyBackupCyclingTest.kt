@@ -297,6 +297,112 @@ class StandbyBackupCyclingTest {
     }
 
     @Test
+    fun simulatedHandoffFromClosingPeerRequiresVerifiedReturnBeforeCleanup() = runBlocking {
+        val backup = sampleCandidate().first
+        val primary = samplePrimaryCandidate()
+        val target = IdleWakeTarget(1L, primary.accountId, primary.codespaceName)
+        val epoch = 1_893_456_000_000L
+        val minute = 60_000L
+        for (startAck in listOf("Starting", "Available")) {
+            for (scenario in listOf("success", "stop timeout", "billing denied", "endpoint unavailable", "handback failed")) {
+                var now = 0L
+                val events = mutableListOf<String>()
+                val timer = CodespaceIdleWakeTimer()
+                fun running(name: String) = GitHubCodespaceResponse(
+                    name = name, state = "Available", pending_operation = false,
+                    last_used_at = java.time.Instant.ofEpochMilli(epoch + now).toString(), idle_timeout_minutes = 89
+                )
+                val initial = running(primary.codespaceName)
+                timer.observe(target, initial, epoch, now)
+                now = 86 * minute
+                assertTrue(timer.confirmsIdleWindow(target, initial, epoch + now, now))
+                var carrying = primary
+                val api = object : GitHubCodespacesApiService {
+                    var reads = 0
+                    override suspend fun getCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
+                        assertEquals(backup.codespaceName, codespaceName)
+                        val doc = running(codespaceName)
+                        return Response.success(when (++reads) {
+                            1 -> doc.copy(state = "ShuttingDown", pending_operation = true)
+                            2 -> doc.copy(state = "Shutdown")
+                            else -> doc
+                        })
+                    }
+                    override suspend fun startCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
+                        assertEquals(2, reads)
+                        events += "start peer"
+                        return Response.success(running(codespaceName).copy(state = startAck, pending_operation = startAck == "Starting"))
+                    }
+                }
+                val coordinator = GitHubCodespaceCoordinator(api, nowMs = { now }, sleep = { now += it })
+                val restored = StandbyBackupHandoff.execute(primary.profile, backup, StandbyHandoffCallbacks(
+                    onStatus = { _, _ -> },
+                    prepareBackup = { peer ->
+                        val result = coordinator.ensureAvailable(peer.codespaceName, peer.githubToken, requireExactIdentity = true)
+                        assertTrue(result is GitHubCodespaceOutcome.Ready)
+                        val owned = result.startProvenance == GitHubStartProvenance.START_SENT_ACKNOWLEDGED
+                        assertEquals(startAck == "Starting", owned)
+                        BackupPreparationOutcome.Ready(if (owned) BackupOrigin.STARTED_BY_HANDOFF else BackupOrigin.PRE_EXISTING)
+                    },
+                    hotSwapToBackup = { peer, _ ->
+                        events += "verify peer"
+                        carrying = peer
+                        true
+                    },
+                    resetPrimary = {
+                        assertTrue(timer.confirmsIdleWindow(target, initial, epoch + now, now))
+                        val stopAt = now
+                        PrimaryCodespaceResetCoordinator.resetPrimary(primary.codespaceName, PrimaryResetCallbacks(
+                            stopPrimary = {
+                                assertEquals(backup, carrying)
+                                events += "stop primary"
+                                true
+                            },
+                            readStatus = {
+                                if (scenario == "stop timeout" || now - stopAt < 10_000L)
+                                    initial.copy(state = "ShuttingDown", pending_operation = true)
+                                else initial.copy(state = "Shutdown")
+                            },
+                            wakePrimary = {
+                                assertTrue(now - stopAt >= 10_000L)
+                                events += "wake primary"
+                                if (scenario == "billing denied") GitHubCodespaceOutcome.Failed("billing", httpCode = 402)
+                                else GitHubCodespaceOutcome.Ready(running(primary.codespaceName))
+                            },
+                            waitEndpointReady = { scenario != "endpoint unavailable" },
+                            isStillCurrent = { carrying == backup },
+                            nowMs = { now }, delayMs = { now += it }
+                        ))
+                    },
+                    onPrimaryResetConfirmed = { timer.resetForFreshCycle(target, it, epoch + now, now) },
+                    hotSwapToPrimary = { profile, _ ->
+                        assertEquals(primary.profile, profile)
+                        events += "verify primary"
+                        (scenario != "handback failed").also { if (it) carrying = primary }
+                    },
+                    stopBackupCodespace = {
+                        assertEquals(primary, carrying)
+                        events += "stop peer"
+                        true
+                    },
+                    isStillDesired = { true }
+                ))
+                assertEquals(scenario == "success", restored)
+                assertEquals(if (restored) primary else backup, carrying)
+                val expected = mutableListOf("start peer", "verify peer", "stop primary")
+                if (scenario != "stop timeout") expected += "wake primary"
+                if (restored || scenario == "handback failed") {
+                    expected += "verify primary"
+                    assertFalse(timer.isNear(now))
+                    assertTrue(timer.isInStandbyPrewarmWindow(target, now + 86 * minute))
+                }
+                if (restored && startAck == "Starting") expected += "stop peer"
+                assertEquals("$startAck / $scenario", expected, events)
+            }
+        }
+    }
+
+    @Test
     fun handoffStartedBackupIsStoppedAfterPrimaryRestore() = runBlocking {
         val (candidate, _) = sampleCandidate()
         var stopCalls = 0
