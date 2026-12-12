@@ -254,6 +254,7 @@ class G2RayVpnService : VpnService() {
     private val secureStore by lazy { (application as G2RayApplication).secureStore }
     private val vpnPreferences by lazy { VpnEnginePreferences(secureStore) }
     private val accountRepository by lazy { (application as G2RayApplication).accountRepository }
+    private val quotaEstimates by lazy { (application as G2RayApplication).quotaEstimates }
     private val workerCoordinator by lazy {
         WorkerRouteCoordinator(
             WorkerNetwork.createApiService(
@@ -2633,7 +2634,13 @@ class G2RayVpnService : VpnService() {
             configuredStandbyAccountId = configuredStandbyId,
             savedPrimaryAccountId = savedPrimaryId
         ) ?: return
-        val quotaStore = (application as G2RayApplication).quotaEstimates
+        // An unavailable keystore is not evidence of unused quota. Skip only
+        // the optional handoff; the active health monitor must keep running.
+        fun blockedOrUnreadable(accountId: String): Boolean = try {
+            quotaEstimates.isConfirmedBlocked(accountId)
+        } catch (_: Exception) {
+            true
+        }
         val candidate = StandbyBackupHandoff.selectCandidate(
             primaryAccountId = target.accountId,
             primaryCodespaceName = currentCodespace,
@@ -2642,7 +2649,7 @@ class G2RayVpnService : VpnService() {
             accounts = accountRepository.accounts.value,
             profiles = accountRepository.profiles.value,
             apiKeys = accountRepository.apiKeys.value,
-            isQuotaBlocked = { quotaStore.isConfirmedBlocked(it) }
+            isQuotaBlocked = ::blockedOrUnreadable
         ) ?: return
 
         val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -2664,7 +2671,7 @@ class G2RayVpnService : VpnService() {
                     accounts = accountRepository.accounts.value,
                     profiles = accountRepository.profiles.value,
                     apiKeys = accountRepository.apiKeys.value,
-                    isQuotaBlocked = { quotaStore.isConfirmedBlocked(it) }
+                    isQuotaBlocked = ::blockedOrUnreadable
                 ) == candidate
             }
 
@@ -3074,7 +3081,7 @@ class G2RayVpnService : VpnService() {
         }
         if (outcome is CodespaceWakeOutcome.Ready && isTunnelCurrent(lifecycleToken, tun)) {
             activeAccountId?.let { id ->
-                runCatching { (application as G2RayApplication).quotaEstimates.clearConfirmedBlock(id) }
+                runCatching { quotaEstimates.clearConfirmedBlock(id) }
             }
             val keyId = when (outcome.backend) {
                 WakeControlBackend.WORKER -> wake.workerApiKeyId
@@ -3565,7 +3572,7 @@ class G2RayVpnService : VpnService() {
             is CodespaceWakeOutcome.Failed -> {
                 if (outcome.httpCode == 402 || outcome.workerResponse?.quota_blocked == true) {
                     activeAccountId?.let { id ->
-                        runCatching { (application as G2RayApplication).quotaEstimates.recordConfirmedBlock(id) }
+                        runCatching { quotaEstimates.recordConfirmedBlock(id) }
                     }
                 }
                 if (outcome.retryAllowed) retryCooldown.record(outcome.retryAfterMs)

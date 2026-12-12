@@ -7,6 +7,7 @@ import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import com.g2ray.client.data.AccountRepository
+import com.g2ray.client.data.QuotaEstimateStore
 import com.g2ray.client.G2RayApplication
 import com.g2ray.client.data.AccountRepositoryTest.InMemorySecureStore
 import com.g2ray.client.model.ActiveVpnEngine
@@ -1034,6 +1035,11 @@ class G2RayVpnServiceStartupTest {
             method.invoke(service)
             assertNull(job.get(service))
             setField(service, "diagnosticLifecycleToken", null)
+            val unreadable = lazy<QuotaEstimateStore> { throw java.security.KeyStoreException("fixture unavailable") }
+            setField(service, "quotaEstimates\$delegate", unreadable)
+            method.invoke(service)
+            assertNull("Unreadable storage cannot authorize a handoff", job.get(service))
+            setField(service, "quotaEstimates\$delegate", lazyOf(QuotaEstimateStore(InMemorySecureStore())))
             method.invoke(service)
             assertTrue(job.get(service) is kotlinx.coroutines.Job)
             runCurrent()
