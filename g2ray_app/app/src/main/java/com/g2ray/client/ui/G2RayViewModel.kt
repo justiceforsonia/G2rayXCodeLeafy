@@ -21,7 +21,9 @@ import com.g2ray.client.network.MobileUpdateRepository
 import com.g2ray.client.network.MobileUpdateResult
 import com.g2ray.client.network.MobileVersionResult
 import com.g2ray.client.network.MobileVersionStatus
+import com.g2ray.client.network.DiscoveredRouteCandidate
 import com.g2ray.client.network.RouteCandidateDiscovery
+import com.g2ray.client.network.RouteEndpoint
 import com.g2ray.client.network.RouteMeasurementContext
 import com.g2ray.client.network.WakeBackendSelector
 import com.g2ray.client.network.WakeControlBackend
@@ -311,20 +313,22 @@ class G2RayViewModel internal constructor(
             requireNotNull(MobileUpdateRepository.parse(BuildConfig.PROJECT_RELEASE_REPOSITORY))
         )
     }
-    private val routeCandidateDiscovery by lazy {
-        val client = WorkerNetwork.createHttpClient(
-            loggingEnabled = false,
-            protectSocket = SocketProtector::protectControlPlane,
-            dnsLookup = SocketProtector::lookupControlPlane
-        ).newBuilder()
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(4, TimeUnit.SECONDS)
-            .callTimeout(5, TimeUnit.SECONDS)
-            .build()
-        RouteCandidateDiscovery(client, SocketProtector::lookupControlPlane)
-    }
+    private val routeCandidateDiscovery by lazy { newRouteDiscovery() }
 
     companion object {
+        internal fun newRouteDiscovery(): RouteCandidateDiscovery {
+            val client = WorkerNetwork.createHttpClient(
+                loggingEnabled = false,
+                protectSocket = SocketProtector::protectControlPlane,
+                dnsLookup = SocketProtector::lookupControlPlane
+            ).newBuilder()
+                .connectTimeout(4, TimeUnit.SECONDS)
+                .readTimeout(4, TimeUnit.SECONDS)
+                .callTimeout(5, TimeUnit.SECONDS)
+                .build()
+            return RouteCandidateDiscovery(client, systemLookup = SocketProtector::lookupControlPlane)
+        }
+
         private fun rankedCodespaceProfiles(
             profiles: List<StoredG2RayProfile>, accountId: String?, networkKey: String?
         ): List<StoredG2RayProfile> = ProfileHealth.sortForBrowsing(
@@ -349,20 +353,35 @@ class G2RayViewModel internal constructor(
         private fun savedDataMessage(data: String?, settings: String?): String? =
             listOfNotNull(data, settings).distinct().joinToString("\n").takeIf { it.isNotBlank() }
 
+        internal fun discoveryTargets(profiles: List<G2RayProfile>): Map<RouteEndpoint, List<String>> =
+            profiles.mapNotNull { profile -> discoveryEndpoint(profile)?.let { it to profile.address } }
+                .groupBy({ it.first }, { it.second })
+
+        private fun discoveryEndpoint(profile: G2RayProfile): RouteEndpoint? {
+            // For a numeric dial address the TLS identity supplies the lookup
+            // name. A custom front must use its own DNS, not the HTTP Host.
+            val dial = profile.address.trim()
+            val name = if (SocketProtector.isNumericAddress(dial)) profile.sni else dial
+            return RouteCandidateDiscovery.normalizeHostname(name.orEmpty())?.let { RouteEndpoint(it, profile.port) }
+        }
+
         internal fun generateRouteCandidates(
             existing: List<G2RayProfile>,
-            addresses: List<String>,
+            candidates: List<DiscoveredRouteCandidate>,
             limit: Int = MAX_GENERATED_ROUTE_PROBES
         ): List<G2RayProfile> {
             val known = existing.mapTo(hashSetOf(), VlessUriParser::semanticRouteKey)
-            val templates = preferredRouteTemplates(existing)
+            val templates = existing.groupBy(::discoveryEndpoint).mapValues { (_, profiles) ->
+                profiles.groupBy { it.sni?.lowercase() to it.hostHeader?.lowercase() }
+                    .values.flatMap(::preferredRouteTemplates)
+            }
             return buildList {
-                candidateLoop@ for (address in addresses.distinct()) {
+                candidateLoop@ for (discovery in candidates) {
                     // Share the bounded budget between transports, not just the
                     // first template when DNS discovers many new addresses.
-                    for (template in templates) {
+                    for (template in templates[discovery.endpoint].orEmpty()) {
                         if (size >= limit) break@candidateLoop
-                        val candidate = VlessUriParser.withEndpointAddress(template, address).getOrNull()
+                        val candidate = VlessUriParser.withEndpointAddress(template, discovery.address).getOrNull()
                             ?: continue
                         if (known.add(VlessUriParser.semanticRouteKey(candidate))) add(candidate)
                     }
@@ -1869,20 +1888,13 @@ class G2RayViewModel internal constructor(
             vpnEnginePreferences.setLastRouteOptimizationAttemptAt(accountId, System.currentTimeMillis(), networkKey)
         }
         _statusMessage.value = "Discovering Codespaces routes from the phone network..."
-        val hostnames = parsedProfiles.asSequence()
-            .flatMap { (_, profile) -> sequenceOf(profile.sni, profile.hostHeader, profile.address) }
-            .filterNotNull()
-            .map(String::trim)
-            .filter { it.isNotEmpty() && !VlessUriParser.isIpv4Literal(it) }
-            .distinctBy { it.lowercase() }
-            .toList()
-        val existingAddresses = parsedProfiles.map { it.second.address }
-        val discovered = routeCandidateDiscovery.discover(hostnames, existingAddresses)
-
-        val generatedProfiles = generateRouteCandidates(
-            parsedProfiles.map { it.second }, discovered.map { it.address },
-            limit = if (manual) discovered.size * 2 else MAX_GENERATED_ROUTE_PROBES
-        )
+        val generatedProfiles = withContext(Dispatchers.IO) {
+            val profiles = parsedProfiles.map { it.second }
+            val discovered = routeCandidateDiscovery.discover(discoveryTargets(profiles), measurement)
+            checkMeasurementNetwork(measurement)
+            generateRouteCandidates(profiles, discovered,
+                limit = if (manual) discovered.size * 2 else MAX_GENERATED_ROUTE_PROBES)
+        }
 
         val now = System.currentTimeMillis()
         val orderedExisting = parsedProfiles.sortedWith(
@@ -1942,7 +1954,7 @@ class G2RayViewModel internal constructor(
         }
 
         val generatedSuccesses = successful.mapNotNull { (probe, summary) ->
-            probe.profile.takeIf { probe.generated && (!manual || routeIsConfirmed(summary)) }
+            probe.profile.takeIf { probe.generated && routeIsConfirmed(summary) }
         }
         val idsBeforeImport = repository.profiles.value.mapTo(hashSetOf()) { it.id }
         val importedGenerated = withContext(Dispatchers.IO) {

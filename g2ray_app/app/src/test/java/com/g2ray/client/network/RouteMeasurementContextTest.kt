@@ -264,6 +264,11 @@ class RouteMeasurementContextTest {
     }
 
     @Test
+    fun optimizerDoesNotImportAOnePingDiscoveryOutsideTheConfirmationRound() = runBlocking {
+        exerciseOptimization(listOf(70L, 80L, 90L), expectSecondary = true, addDiscovery = true)
+    }
+
+    @Test
     fun optimizerDiscardsConfirmationAcrossNetworkChangesWithoutMutatingProfiles() = runBlocking {
         exerciseOptimization(listOf(70L, 80L, 90L), expectSecondary = false, changeNetwork = true)
     }
@@ -272,6 +277,7 @@ class RouteMeasurementContextTest {
         secondarySamples: List<Long?>,
         expectSecondary: Boolean,
         currentSamples: List<Long?> = listOf(160L, 160L, 160L),
+        addDiscovery: Boolean = false,
         changeNetwork: Boolean = false
     ) {
         defaultNetwork = physical(100)
@@ -297,14 +303,21 @@ class RouteMeasurementContextTest {
         VpnStateRepository.state.value = AppConnectionState(RouteState.Ready, TunnelState.Disconnected, "Fixture")
         G2RayApplication::class.java.getDeclaredField("accountRepository\$delegate")
             .apply { isAccessible = true }.set(application, lazyOf(repository))
+        val discoveryBatches = mutableListOf<Int>()
         val bridge = DelayBridge(delayFor = { config, batch ->
             if (changeNetwork && batch == 3) {
                 defaultNetwork = physical(101)
                 callbacks.toList().forEach { it.onAvailable(defaultNetwork!!) }
             }
-            val primary = JSONObject(java.io.File(config.configPath).readText()).getJSONArray("outbounds")
+            val address = JSONObject(java.io.File(config.configPath).readText()).getJSONArray("outbounds")
                 .getJSONObject(0).getJSONObject("settings").getJSONArray("vnext")
-                .getJSONObject(0).getString("address") == imported.first().address
+                .getJSONObject(0).getString("address")
+            val primary = address == imported.first().address
+            if (address == "20.85.77.48") return@DelayBridge 300L
+            if (address == "20.85.77.49") {
+                discoveryBatches.add(batch)
+                return@DelayBridge 400L
+            }
             if (batch <= 2) { if (primary) 160L else 40L }
             else (if (primary) currentSamples else secondarySamples)[batch - 3]
         }) {}
@@ -320,7 +333,10 @@ class RouteMeasurementContextTest {
             val viewModel = G2RayViewModel(application, { manager }, VpnEnginePreferences(InMemorySecureStore()))
             store.put("fixture", viewModel)
             G2RayViewModel::class.java.getDeclaredField("routeCandidateDiscovery\$delegate")
-                .apply { isAccessible = true }.set(viewModel, lazyOf(RouteCandidateDiscovery(client) { emptyList() }))
+                .apply { isAccessible = true }.set(viewModel, lazyOf(RouteCandidateDiscovery(client) {
+                    if (addDiscovery) listOf("20.85.77.48", "20.85.77.49").map(java.net.InetAddress::getByName)
+                    else emptyList()
+                }))
             withTimeout(10_000L) { viewModel.measurementNetworkKey.first { it != null } }
 
             viewModel.autoOptimizeRoutesIfNeeded()
@@ -333,6 +349,12 @@ class RouteMeasurementContextTest {
             assertEquals(if (expectSecondary) imported[1].id else imported[0].id,
                 repository.activeSelection.value.profileId)
             assertFalse(viewModel.isRouteOptimizing.value)
+            val after = repository.profiles.value
+            assertEquals(before.map { it.id }, after.take(before.size).map { it.id })
+            if (addDiscovery) {
+                assertEquals(listOf(2), discoveryBatches)
+                assertEquals(listOf("20.85.77.48"), after.drop(before.size).map { it.address })
+            } else assertEquals(before.size, after.size)
             if (changeNetwork) {
                 assertEquals(3, bridge.batchCalls)
                 assertEquals(before, repository.profiles.value)

@@ -3,6 +3,8 @@ package com.g2ray.client.ui
 import com.g2ray.client.model.StoredG2RayProfile
 import com.g2ray.client.model.Transport
 import com.g2ray.client.model.TunnelState
+import com.g2ray.client.network.DiscoveredRouteCandidate
+import com.g2ray.client.network.RouteEndpoint
 import com.g2ray.client.parser.VlessUriParser
 import com.g2ray.client.vpn.DOWNLOAD_FAILURE_COOLDOWN_MS
 import com.g2ray.client.vpn.RoutePerformanceSummary
@@ -14,6 +16,24 @@ import org.robolectric.RobolectricTestRunner
 
 @RunWith(RobolectricTestRunner::class)
 class RouteOptimizationCandidatesTest {
+    private fun candidate(ip: String, host: String = "demo-443.app.github.dev", port: Int = 443) =
+        DiscoveredRouteCandidate(RouteEndpoint(host, port), ip, setOf("system_dns"))
+
+    @Test
+    fun discoveredIpsNeverCrossDialHostOrPortAndKeepBothVirtualHosts() {
+        val first = profile("xhttp", "front.example")
+        val second = VlessUriParser.parse(first.rawUri.replace("demo-443", "other-443")).getOrThrow()
+        val third = VlessUriParser.parse(first.rawUri.replace(":443?", ":8443?")).getOrThrow()
+        val generated = G2RayViewModel.generateRouteCandidates(
+            listOf(profile("ws"), first, second, third),
+            listOf(candidate("20.85.77.2", "front.example"), candidate("20.85.77.3", "front.example", 8443),
+                candidate("20.85.77.4", "wrong.example"), candidate("20.85.77.5"))
+        )
+        assertEquals(listOf("20.85.77.2", "20.85.77.2", "20.85.77.3", "20.85.77.5"), generated.map { it.address })
+        assertEquals(listOf(first, second, third, profile("ws")).map(VlessUriParser::transportTemplateKey),
+            generated.map(VlessUriParser::transportTemplateKey))
+    }
+
     private fun profile(type: String, address: String = "20.85.77.1") = VlessUriParser.parse(
         "vless://11111111-1111-4111-8111-111111111111@$address:443?encryption=none&security=tls" +
             "&sni=demo-443.app.github.dev&host=demo-443.app.github.dev&type=$type&path=%2F&mode=packet-up" +
@@ -82,7 +102,7 @@ class RouteOptimizationCandidatesTest {
     @Test
     fun largeDiscoverySharesBudgetBetweenWsAndXhttp() {
         val existing = listOf(profile("xhttp"), profile("ws"))
-        val generated = G2RayViewModel.generateRouteCandidates(existing, (2..25).map { "20.85.77.$it" })
+        val generated = G2RayViewModel.generateRouteCandidates(existing, (2..25).map { candidate("20.85.77.$it") })
         assertEquals(12, generated.size)
         assertEquals(6, generated.count { it.transport == Transport.XHTTP })
         assertEquals(6, generated.count { it.transport == Transport.WS })
@@ -119,7 +139,7 @@ class RouteOptimizationCandidatesTest {
         val xhttp = profile("xhttp")
         val existing = listOf(xhttp, profile("ws"), profile("xhttp", "20.85.77.2"))
         val generated = G2RayViewModel.generateRouteCandidates(
-            existing, listOf("20.85.77.1", "20.85.77.2", "20.85.77.2", "20.85.77.3"), 3
+            existing, listOf(1, 2, 2, 3).map { candidate("20.85.77.$it") }, 3
         )
         assertEquals(3, generated.size)
         assertEquals(Transport.WS, generated.first().transport)

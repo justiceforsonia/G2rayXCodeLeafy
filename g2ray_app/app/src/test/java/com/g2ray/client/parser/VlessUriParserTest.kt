@@ -396,6 +396,9 @@ class VlessUriParserTest {
     @Test
     fun routeCandidateValidation_acceptsPublicAndRejectsSpecialRanges() {
         assertTrue(VlessUriParser.isUsablePublicIpv4("20.85.77.48"))
+        assertFalse(VlessUriParser.isUsablePublicIpv4("010.1.2.3"))
+        assertFalse(VlessUriParser.isUsablePublicIpv4("020.085.077.048"))
+        assertFalse(VlessUriParser.isUsablePublicIpv4("\u06f2\u06f0.85.77.48"))
         assertFalse(VlessUriParser.isUsablePublicIpv4("10.0.0.1"))
         assertFalse(VlessUriParser.isUsablePublicIpv4("100.64.0.1"))
         assertFalse(VlessUriParser.isUsablePublicIpv4("127.0.0.1"))

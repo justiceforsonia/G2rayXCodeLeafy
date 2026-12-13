@@ -144,6 +144,14 @@ comparisons and matching server-side controls to separate packet-engine
 problems from variability on the end-to-end route. An HTTP 200 without the
 complete body does not count.
 
+With the VPN off, use `LiveVpnDeviceTest#selectedAccountDiscoversAndMeasuresEdgesWithoutSaving`
+with `-e liveDiscovery true -e expectedCodespace NAME` to check the selected
+origin, network-scoped discovery and three real probes per route (the saved
+selection and up to four generated routes). The test requires a fresh address
+and a successful majority on the selected route. Read the per-route counts:
+unavailable discoveries are not a pass for those individual edges. Selection,
+saved profiles and settings must not change.
+
 With the VPN off, use `LiveVpnDeviceTest#selectedProfileSamplesOptimizerWithoutSaving`
 with `-e liveOptimizerSample true -e expectedCodespace NAME` to test the real
 manual transfer probe without changing selection or importing routes. A manual

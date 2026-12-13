@@ -35,6 +35,36 @@ import java.util.concurrent.CountDownLatch
 
 @RunWith(RobolectricTestRunner::class)
 class RouteCandidateDiscoveryTest {
+    private suspend fun RouteCandidateDiscovery.discover(
+        hostnames: List<String>, existingAddresses: List<String> = emptyList(),
+        maxCandidates: Int = RouteCandidateDiscovery.MAX_CANDIDATES
+    ) = discover(hostnames.ifEmpty { listOf("") }.associate {
+        RouteEndpoint(it, 443) to existingAddresses
+    }, maxCandidates = maxCandidates)
+
+    @Test
+    fun unrelatedAndFailedDnsAnswersNeverBecomeRouteCandidates() = runBlocking {
+        val host = "demo-443.app.github.dev"
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val question = if (chain.request().url.host == "cloudflare-dns.com") "other.example" else host
+            val status = if (chain.request().url.queryParameter("edns_client_subnet") == null) 0 else 2
+            val body = """{"Status":$status,"Question":[{"name":"$question","type":1}],"Answer":[
+                {"name":"unrelated.example","type":1,"data":"20.85.77.42"},
+                {"name":"$host","type":5,"data":"edge.example."},
+                {"name":"EDGE.example","type":1,"data":"20.85.77.43"}]}"""
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200)
+                .message("OK").body(body.toResponseBody()).build()
+        }.build()
+        try {
+            val found = RouteCandidateDiscovery(client) { emptyList() }.discover(listOf(host))
+            assertEquals(listOf("20.85.77.43"), found.map { it.address })
+            assertEquals(setOf("google_doh"), found.single().sources)
+        } finally {
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+        }
+    }
+
     @Test
     fun discover_cancellationInterruptsAnOutstandingSystemLookup() = runBlocking {
         val started = CompletableDeferred<Unit>()
@@ -109,7 +139,9 @@ class RouteCandidateDiscoveryTest {
                 val address = if (chain.request().url.host == "cloudflare-dns.com") "20.85.77.48" else "20.120.56.11"
                 Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
                     .code(200).message("OK")
-                    .body("""{"Answer":[{"type":1,"data":"$address"}]}""".toResponseBody("application/dns-json".toMediaType()))
+                    .body("""{"Status":0,"Question":[{"name":"space-443.app.github.dev","type":1}],
+                        "Answer":[{"name":"space-443.app.github.dev.","type":1,"data":"$address"}]}"""
+                        .toResponseBody("application/dns-json".toMediaType()))
                     .build()
             }
             .build()
@@ -164,7 +196,9 @@ class RouteCandidateDiscoveryTest {
     @Test
     fun discover_oversizedDohIsRejectedWithoutLosingSystemOrSavedCandidates() = runTest {
         for (unknownLength in listOf(false, true)) {
-            val payload = """{"Answer":[{"type":1,"data":"20.85.77.48"}],"padding":"${"x".repeat(65_536)}"}"""
+            val payload = """{"Status":0,"Question":[{"name":"space-443.app.github.dev","type":1}],
+                "Answer":[{"name":"space-443.app.github.dev","type":1,"data":"20.85.77.48"}],
+                "padding":"${"x".repeat(65_536)}"}"""
             val client = OkHttpClient.Builder()
                 .addInterceptor { chain ->
                     val body = if (unknownLength) object : ResponseBody() {
@@ -237,20 +271,96 @@ class RouteCandidateDiscoveryTest {
     fun extractIpv4Answers_keepsOnlyPublicARecordsAndDeduplicates() {
         val json = """
             {
+              "Status": 0, "Question": [{"name": "edge.example", "type": 1}],
               "Answer": [
-                {"type": 1, "data": "20.85.77.48"},
-                {"type": 28, "data": "2606:4700::1"},
-                {"type": 1, "data": "10.0.0.1"},
-                {"type": 1, "data": "20.85.77.48"},
-                {"type": 1, "data": "20.120.56.11"}
+                {"name": "edge.example", "type": 1, "data": "20.85.77.48"},
+                {"name": "edge.example", "type": 28, "data": "2606:4700::1"},
+                {"name": "edge.example", "type": 1, "data": "10.0.0.1"},
+                {"name": "edge.example", "type": 1, "data": "20.85.77.48"},
+                {"name": "edge.example", "type": 1, "data": "20.120.56.11"}
               ]
             }
         """.trimIndent()
 
         assertEquals(
             listOf("20.85.77.48", "20.120.56.11"),
-            RouteCandidateDiscovery.extractIpv4Answers(json)
+            RouteCandidateDiscovery.extractIpv4Answers(json, "edge.example").addresses
         )
+    }
+
+    @Test
+    fun refusesTruncationAmbiguousChainsInvalidOwnersAndLoops() {
+        val a = """{"name":"space.example","type":1,"data":"20.85.77.48"}"""
+        val alias = """{"name":"space.example","type":5,"data":"edge.example"}"""
+        val target = """{"name":"edge.example","type":1,"data":"20.85.77.48"}"""
+        val cycle = """{"name":"edge.example","type":5,"data":"space.example"}"""
+        fun parse(records: String, truncated: Boolean = false) = RouteCandidateDiscovery.extractIpv4Answers(
+            """{"Status":0,"TC":$truncated,"Question":[{"name":"space.example","type":1}],"Answer":[$records]}""",
+            "space.example"
+        ).addresses
+        assertEquals(listOf("20.85.77.48"), parse("$target,$alias"))
+        assertTrue(parse(a, truncated = true).isEmpty())
+        assertTrue(parse("$alias,$target,$a").isEmpty())
+        assertTrue(parse("$alias,$target," + a.replace("20.85.77.48", "10.0.0.1")).isEmpty())
+        assertTrue(parse("$alias,$cycle").isEmpty())
+        assertTrue(parse("$alias,$target," + alias.replace("edge.", "other.")).isEmpty())
+        assertTrue(parse(target).isEmpty())
+        assertTrue(parse(alias.replace("edge.example", "invalid/address")).isEmpty())
+    }
+
+    @Test
+    fun ttlUsesShortestLinkAndNetworkScopeAndDoesNotRefreshOnHits() = runBlocking {
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        var now = 1_000L
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            calls.incrementAndGet()
+            val json = """{"Status":0,"Question":[{"name":"space.example","type":1}],"Answer":[
+                {"name":"space.example","type":5,"data":"edge.example.","TTL":10},
+                {"name":"edge.example","type":1,"data":"20.85.77.48","TTL":300}]}"""
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200)
+                .header("Age", "2").message("OK").body(json.toResponseBody()).build()
+        }.build()
+        try {
+            val discovery = RouteCandidateDiscovery(client, nowMs = { now }) { emptyList() }
+            val network = RouteMeasurementContext.Snapshot("cell", 1L, 1L)
+            val targets = mapOf(RouteEndpoint("space.example", 443) to emptyList<String>(),
+                RouteEndpoint("space.example", 8443) to listOf("20.85.77.49"))
+            val first = discovery.discover(targets, network)
+            assertEquals(listOf(443, 8443, 8443), first.map { it.endpoint.port })
+            assertEquals(7, calls.get())
+            now += 7_999L
+            assertEquals(first, discovery.discover(targets, network))
+            assertEquals(7, calls.get())
+            now++
+            discovery.discover(targets, network)
+            assertEquals(14, calls.get())
+            discovery.discover(targets, network.copy(generation = 2L))
+            assertEquals(21, calls.get())
+            discovery.discover(targets, network.copy(networkKey = "wifi"))
+            assertEquals(28, calls.get())
+        } finally {
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun resolverFailuresKeepSavedRoutesSeparateAndBoundTheWholeScan() = runBlocking {
+        val client = OkHttpClient.Builder().addInterceptor { throw IOException("offline") }.build()
+        val release = CountDownLatch(1)
+        try {
+            val discovery = RouteCandidateDiscovery(client) { release.await(); emptyList() }
+            val a = RouteEndpoint("a.example", 443)
+            val b = RouteEndpoint("b.example", 443)
+            val result = withTimeout(7_000) {
+                discovery.discover(mapOf(a to listOf("20.85.77.1", "20.85.77.2"),
+                    b to listOf("20.85.77.3")), maxCandidates = 2)
+            }
+            assertEquals(listOf(a to "20.85.77.1", b to "20.85.77.3"), result.map { it.endpoint to it.address })
+        } finally {
+            release.countDown()
+            client.dispatcher.executorService.shutdown()
+        }
     }
 
     @Test

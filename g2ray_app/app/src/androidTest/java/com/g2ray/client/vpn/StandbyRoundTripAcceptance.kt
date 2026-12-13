@@ -98,6 +98,7 @@ internal class StandbyRoundTripAcceptance(
         val near = anchor.copy(idle_timeout_minutes = shortened)
         val stopCount = AtomicInteger()
         val startCount = AtomicInteger()
+        var simulatedShutdownAt = Long.MAX_VALUE
         val peerStart = AtomicBoolean()
         val peerAck = AtomicBoolean()
         val pendingPeerSession = AtomicReference<String?>()
@@ -118,7 +119,11 @@ internal class StandbyRoundTripAcceptance(
                 val response = api.getCodespace(codespaceName, authorization)
                 if (simulateReset && codespaceName == primaryName && stopCount.get() == 1 && startCount.get() == 0) {
                     check(response.body() == anchor && route() == "standby")
-                    return Response.success(anchor.copy(state = "Shutdown"), response.headers())
+                    val done = elapsed() >= simulatedShutdownAt
+                    return Response.success(anchor.copy(
+                        state = if (done) "Shutdown" else "ShuttingDown",
+                        pending_operation = !done
+                    ), response.headers())
                 }
                 if (codespaceName == backup.codespaceName && response.isSuccessful) {
                     val status = response.body()
@@ -184,10 +189,9 @@ internal class StandbyRoundTripAcceptance(
                 check(stopCount.incrementAndGet() == 1)
                 if (simulateReset) {
                     report("event=simulated_primary_stop standby_exit_verified=true t_ms=${elapsed()}")
-                    // Exercise the phone under sustained load without disrupting other clients.
-                    delay(55_000L)
-                    check(route() == "standby")
-                    return Response.success(anchor.copy(state = "Shutdown"))
+                    // The provider acknowledges the POST before the slow shutdown completes.
+                    simulatedShutdownAt = elapsed() + 55_000L
+                    return Response.success(anchor.copy(state = "ShuttingDown", pending_operation = true))
                 }
                 report("event=primary_stop standby_exit_verified=true t_ms=${elapsed()}")
                 return realStop.stopCodespace(codespaceName, authorization)

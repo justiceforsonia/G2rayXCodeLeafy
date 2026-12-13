@@ -1194,6 +1194,63 @@ class LiveVpnDeviceTest {
     }
 
     @Test
+    fun selectedAccountDiscoversAndMeasuresEdgesWithoutSaving() = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Requires liveDiscovery=true", args.getString("liveDiscovery") == "true")
+        val context = ApplicationProvider.getApplicationContext<G2RayApplication>()
+        val repo = context.accountRepository
+        val selection = repo.activeSelection.value
+        val saved = repo.profiles.value.toList()
+        val prefs = VpnEnginePreferences(context.secureStore)
+        val settings = prefs.readSettings()
+        val selected = saved.single { it.id == selection.profileId && it.accountId == selection.accountId }
+        val profile = VlessUriParser.parse(selected.rawUri).getOrThrow()
+        val expected = requireNotNull(args.getString("expectedCodespace"))
+        assertExpectedDirectWake(context, expected, selected.accountId, profile)
+        val profiles = saved.filter { it.accountId == selected.accountId }
+            .mapNotNull { VlessUriParser.parse(it.rawUri).getOrNull() }
+            .filter { CodespaceProfileIdentity.matches(it, expected) }
+        val networks = context.routeMeasurementContext
+        val observer = launch { networks.changes().collect {} }
+        try {
+            val network = withTimeout(5_000L) {
+                while (networks.capture() == null) delay(50)
+                requireNotNull(networks.capture())
+            }
+            val targets = G2RayViewModel.discoveryTargets(profiles)
+            val discovery = G2RayViewModel.newRouteDiscovery()
+            val start = SystemClock.elapsedRealtime()
+            val found = discovery.discover(targets, network)
+            val elapsed = SystemClock.elapsedRealtime() - start
+            check(networks.isCurrent(network))
+            val generated = G2RayViewModel.generateRouteCandidates(profiles, found)
+            check(generated.all { CodespaceProfileIdentity.matches(it, expected) })
+            val fresh = found.count { item -> item.sources.any { it != "saved" } }
+            val doh = found.count { item -> item.sources.any { it.endsWith("_doh") || it.startsWith("google_ecs_") } }
+            report("event=discovery saved=${profiles.size} targets=${targets.size} candidates=${found.size} " +
+                "fresh=$fresh doh=$doh generated=${generated.size} elapsed_ms=$elapsed")
+            val samples = listOf(profile) + generated.take(4)
+            val results = withContext(Dispatchers.IO) {
+                XrayCoreManager().measureDelaySummaryBatch(
+                    samples, context.filesDir.absolutePath, dpiCompatibilityEnabled = settings.dpiCompatibilityEnabled,
+                    checkActive = { check(networks.isCurrent(network)) }
+                )
+            }
+            check(networks.isCurrent(network))
+            check(results.size == samples.size)
+            results.forEachIndexed { index, result ->
+                report("event=discovery_measure saved=${index == 0} success=${result.successfulSamples} " +
+                    "total=${result.totalSamples} median_ms=${result.medianMs}")
+            }
+            check(results.first().successfulSamples >= 2) { "Selected route did not pass repeated probes" }
+            check(fresh > 0) { "Only saved addresses were available on this network" }
+        } finally {
+            observer.cancelAndJoin()
+            check(selection == repo.activeSelection.value && saved == repo.profiles.value && settings == prefs.readSettings())
+        }
+    }
+
+    @Test
     fun selectedProfileSamplesOptimizerWithoutSaving() = runBlocking {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue("Requires liveOptimizerSample=true", args.getString("liveOptimizerSample") == "true")

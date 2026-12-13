@@ -2,6 +2,7 @@ package com.g2ray.client.network
 
 import com.g2ray.client.parser.VlessUriParser
 import java.io.IOException
+import java.net.IDN
 import java.net.Inet4Address
 import java.net.InetAddress
 import kotlinx.coroutines.CancellationException
@@ -21,7 +22,10 @@ import okhttp3.Request
 import okhttp3.Response
 import org.json.JSONObject
 
-data class DiscoveredRouteCandidate(
+internal data class RouteEndpoint(val hostname: String, val port: Int)
+
+internal data class DiscoveredRouteCandidate(
+    val endpoint: RouteEndpoint,
     val address: String,
     val sources: Set<String>
 )
@@ -31,26 +35,25 @@ data class DiscoveredRouteCandidate(
  * Compatibility is established later by a real libXray request from the phone;
  * DNS presence by itself never makes a candidate eligible for persistence.
  */
-class RouteCandidateDiscovery(
-    private val httpClient: OkHttpClient,
+internal class RouteCandidateDiscovery(
+    httpClient: OkHttpClient,
+    private val nowMs: () -> Long = { android.os.SystemClock.elapsedRealtime() },
     private val systemLookup: (String) -> List<InetAddress>
 ) {
+    private val httpClient = httpClient.newBuilder().followRedirects(false).build()
+    internal data class Answer(val addresses: List<String>, val ttlSeconds: Long)
+    private data class Cached(val addresses: List<String>, val expiresMs: Long)
+    private val cache = linkedMapOf<Pair<RouteMeasurementContext.Snapshot, String>, Cached>()
+
     suspend fun discover(
-        hostnames: Collection<String>,
-        existingAddresses: Collection<String> = emptyList(),
+        targets: Map<RouteEndpoint, List<String>>,
+        network: RouteMeasurementContext.Snapshot? = null,
         maxCandidates: Int = MAX_CANDIDATES
     ): List<DiscoveredRouteCandidate> = coroutineScope {
-        val normalizedHosts = hostnames.asSequence()
-            .map(String::trim)
-            .filter { it.isNotEmpty() && !VlessUriParser.isIpv4Literal(it) }
-            .distinctBy(String::lowercase)
-            .take(MAX_HOSTNAMES)
-            .toList()
-
-        val observations = mutableListOf<Pair<String, String>>()
-
-        val jobs = normalizedHosts.flatMap { hostname ->
-            listOf(
+        val limit = maxCandidates.coerceIn(1, MAX_CANDIDATES)
+        val hosts = targets.keys.mapNotNull { normalizeHostname(it.hostname) }.distinct().take(MAX_HOSTNAMES)
+        val lookups = hosts.associateWith { hostname ->
+            mutableListOf(
                 async(Dispatchers.IO) {
                     queryOrEmpty {
                         interruptibleDnsLookup { systemLookup(hostname) }
@@ -60,48 +63,52 @@ class RouteCandidateDiscovery(
                     }
                 },
                 async(Dispatchers.IO) {
-                    queryOrEmpty { queryDoh(CLOUDFLARE_DOH, hostname).map { it to SOURCE_CLOUDFLARE } }
+                    queryOrEmpty { queryDoh(CLOUDFLARE_DOH, hostname, network).map { it to SOURCE_CLOUDFLARE } }
                 },
                 async(Dispatchers.IO) {
-                    queryOrEmpty { queryDoh(GOOGLE_DOH, hostname).map { it to SOURCE_GOOGLE } }
+                    queryOrEmpty { queryDoh(GOOGLE_DOH, hostname, network).map { it to SOURCE_GOOGLE } }
                 }
             )
-        }.toMutableList()
+        }
         // A few curated ECS views can expose legitimate anycast answers that
         // the phone's default resolver does not return. Keep this to the first
         // hostname and a small fixed list so discovery stays fast and bounded.
-        normalizedHosts.firstOrNull()?.let { hostname ->
+        lookups.entries.firstOrNull()?.let { (hostname, jobs) ->
             GOOGLE_ECS_SUBNETS.forEach { subnet ->
                 jobs += async(Dispatchers.IO) {
                     queryOrEmpty {
-                        queryDoh(GOOGLE_DOH, hostname, subnet)
+                        queryDoh(GOOGLE_DOH, hostname, network, subnet)
                             .map { it to "google_ecs_$subnet" }
                     }
                 }
             }
         }
-        jobs.awaitAll().forEach(observations::addAll)
-        // Fresh phone-network answers lead the bounded list. Saved endpoints
-        // remain as a fallback and collect an additional source label when a
-        // resolver returns the same address.
-        existingAddresses.forEach { observations += it to SOURCE_EXISTING }
-
-        val sourcesByAddress = linkedMapOf<String, LinkedHashSet<String>>()
-        observations.forEach { (address, source) ->
-            val normalized = address.trim()
-            if (VlessUriParser.isUsablePublicIpv4(normalized)) {
-                sourcesByAddress.getOrPut(normalized) { linkedSetOf() } += source
+        val answers = lookups.mapValues { (_, jobs) -> jobs.awaitAll().flatten() }
+        val groups = targets.map { (endpoint, saved) ->
+            val sources = linkedMapOf<String, MutableSet<String>>()
+            fun observe(address: String, source: String) {
+                val ip = address.trim()
+                if (VlessUriParser.isUsablePublicIpv4(ip)) sources.getOrPut(ip) { linkedSetOf() } += source
             }
+            answers[normalizeHostname(endpoint.hostname)].orEmpty().forEach { (ip, source) -> observe(ip, source) }
+            saved.forEach { observe(it, SOURCE_EXISTING) }
+            sources.entries.take(limit).map { (ip, labels) -> DiscoveredRouteCandidate(endpoint, ip, labels) }
         }
-        sourcesByAddress.entries.take(maxCandidates.coerceIn(1, MAX_CANDIDATES)).map { (address, sources) ->
-            DiscoveredRouteCandidate(address, sources)
+        // Give each origin a turn before spending the rest of the scan on one large RRset.
+        buildList {
+            for (index in 0 until limit) {
+                for (group in groups) {
+                    group.getOrNull(index)?.let(::add)
+                    if (size == limit) return@buildList
+                }
+            }
         }
     }
 
     private suspend fun queryOrEmpty(query: suspend () -> List<Pair<String, String>>): List<Pair<String, String>> {
         currentCoroutineContext().ensureActive()
         return try {
-            query().also { currentCoroutineContext().ensureActive() }
+            withTimeoutOrNull(QUERY_TIMEOUT_MS) { query() }.orEmpty()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -113,6 +120,7 @@ class RouteCandidateDiscovery(
     private suspend fun queryDoh(
         endpoint: String,
         hostname: String,
+        network: RouteMeasurementContext.Snapshot?,
         ednsClientSubnet: String? = null
     ): List<String> {
         val url = endpoint.toHttpUrl().newBuilder()
@@ -122,6 +130,11 @@ class RouteCandidateDiscovery(
                 ednsClientSubnet?.let { addQueryParameter("edns_client_subnet", it) }
             }
             .build()
+        val key = network?.let { it to url.toString() }
+        val start = nowMs()
+        if (key != null) synchronized(cache) {
+            cache[key]?.takeIf { start < it.expiresMs }?.let { return it.addresses }
+        }
         val request = Request.Builder()
             .url(url)
             .header("Accept", "application/dns-json")
@@ -129,42 +142,55 @@ class RouteCandidateDiscovery(
             .build()
         // Include dispatcher queue time in the deadline and cancel obsolete
         // network requests when the caller starts VPN or changes networks.
-        return withTimeoutOrNull(DOH_QUERY_TIMEOUT_MS) {
-            suspendCancellableCoroutine { continuation ->
-                val call = httpClient.newCall(request)
-                continuation.invokeOnCancellation { call.cancel() }
-                call.enqueue(object : Callback {
-                    override fun onFailure(call: Call, e: IOException) {
-                        continuation.resumeWith(Result.failure(e.cause as? CancellationException ?: e))
-                    }
+        val answer = suspendCancellableCoroutine<Answer> { continuation ->
+            val call = httpClient.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    continuation.resumeWith(Result.failure(e.cause as? CancellationException ?: e))
+                }
 
-                    override fun onResponse(call: Call, response: Response) {
-                        val result = try {
-                            Result.success(response.use { extractResponse(it) })
-                        } catch (error: Exception) {
-                            Result.failure(error)
-                        }
-                        continuation.resumeWith(result)
+                override fun onResponse(call: Call, response: Response) {
+                    val result = try {
+                        Result.success(response.use { extractResponse(it, hostname) })
+                    } catch (error: Exception) {
+                        Result.failure(error)
                     }
-                })
+                    continuation.resumeWith(result)
+                }
+            })
+        }
+        if (key != null && answer.addresses.isNotEmpty() && answer.ttlSeconds > 0) {
+            synchronized(cache) {
+                if (cache.size >= MAX_CACHE_ENTRIES) cache.remove(cache.keys.first())
+                cache[key] = Cached(answer.addresses, start + answer.ttlSeconds * 1_000L)
             }
-        } ?: emptyList()
+        }
+        return answer.addresses
     }
 
-    private fun extractResponse(response: Response): List<String> {
-        if (!response.isSuccessful) throw IOException("DoH returned HTTP ${response.code}")
+    private fun extractResponse(response: Response, hostname: String): Answer {
+        if (response.code != 200) throw IOException("DoH returned HTTP ${response.code}")
         val body = response.body ?: throw IOException("DoH returned an empty response")
         if (body.contentLength() > MAX_DOH_RESPONSE_BYTES) throw IOException("DoH response is too large")
         val source = body.source()
         source.request(MAX_DOH_RESPONSE_BYTES + 1)
         if (source.buffer.size > MAX_DOH_RESPONSE_BYTES) throw IOException("DoH response is too large")
-        return extractIpv4Answers(source.readUtf8())
+        val answer = extractIpv4Answers(source.readUtf8(), hostname)
+        val age = response.header("Age")?.let { it.toLongOrNull()?.coerceAtLeast(0) ?: Long.MAX_VALUE } ?: 0
+        val policy = response.cacheControl
+        if (policy.noStore || policy.noCache) return answer.copy(ttlSeconds = 0)
+        val maxAge = policy.maxAgeSeconds.takeIf { it >= 0 }?.toLong() ?: MAX_TTL_SECONDS
+        return answer.copy(ttlSeconds = minOf(answer.ttlSeconds, maxAge) - age)
     }
 
     companion object {
         private const val MAX_HOSTNAMES = 4
         const val MAX_CANDIDATES = 24
-        private const val DOH_QUERY_TIMEOUT_MS = 5_000L
+        private const val QUERY_TIMEOUT_MS = 5_000L
+        private const val MAX_CACHE_ENTRIES = 48
+        private const val MAX_TTL_SECONDS = 300L
+        private const val MAX_CNAME_DEPTH = 8
         private const val MAX_DOH_RESPONSE_BYTES = 65_536L
         private const val CLOUDFLARE_DOH = "https://cloudflare-dns.com/dns-query"
         private const val GOOGLE_DOH = "https://dns.google/resolve"
@@ -180,18 +206,60 @@ class RouteCandidateDiscovery(
             "185.228.168.0/24"
         )
 
-        internal fun extractIpv4Answers(json: String): List<String> {
-            val answers = JSONObject(json).optJSONArray("Answer") ?: return emptyList()
-            return buildList {
-                for (index in 0 until answers.length()) {
-                    val answer = answers.optJSONObject(index) ?: continue
-                    if (answer.optInt("type", -1) != 1) continue
-                    answer.optString("data")
-                        .trim()
-                        .takeIf(VlessUriParser::isUsablePublicIpv4)
-                        ?.let(::add)
+        fun normalizeHostname(value: String): String? {
+            val host = value.trim().removeSuffix(".")
+            if (host.isEmpty() || host.length > 253) return null
+            val ascii = try {
+                IDN.toASCII(host, IDN.USE_STD3_ASCII_RULES).lowercase()
+            } catch (_: IllegalArgumentException) {
+                return null
+            }
+            return ascii.takeIf {
+                it.length in 1..253 && '.' in it && !it.endsWith('.') && it.any { c -> c in 'a'..'z' }
+            }
+        }
+
+        // Follow only the answer chain for the requested name. A CNAME is
+        // evidence for the next owner, never an independently trusted dial host.
+        internal fun extractIpv4Answers(json: String, requested: String): Answer {
+            val empty = Answer(emptyList(), 0L)
+            val root = JSONObject(json)
+            if (root.optInt("Status", -1) != 0 || root.optBoolean("TC", false)) return empty
+            val questions = root.optJSONArray("Question") ?: return empty
+            if (questions.length() != 1) return empty
+            val question = questions.optJSONObject(0) ?: return empty
+            var owner = normalizeHostname(requested) ?: return empty
+            if (question.optInt("type") != 1 || normalizeHostname(question.optString("name")) != owner) return empty
+            val answers = root.optJSONArray("Answer") ?: return empty
+            val records = (0 until answers.length()).mapNotNull { answers.optJSONObject(it) }
+                .groupBy { normalizeHostname(it.optString("name")) }
+            var ttl = MAX_TTL_SECONDS
+            val seen = mutableSetOf<String>()
+            while (seen.size <= MAX_CNAME_DEPTH && seen.add(owner)) {
+                val ips = linkedSetOf<String>()
+                var next: String? = null
+                var hasAddress = false
+                for (record in records[owner].orEmpty()) {
+                    val data = record.optString("data").trim()
+                    when (record.optInt("type")) {
+                        1 -> {
+                            hasAddress = true
+                            if (VlessUriParser.isUsablePublicIpv4(data)) ips += data
+                        }
+                        5 -> {
+                            val target = normalizeHostname(data) ?: return empty
+                            if (next != null && next != target) return empty
+                            next = target
+                        }
+                        else -> continue
+                    }
+                    ttl = minOf(ttl, record.optLong("TTL", 0L).coerceAtLeast(0L))
                 }
-            }.distinct()
+                if (next == null) return Answer(ips.take(MAX_CANDIDATES), ttl)
+                if (hasAddress) return empty
+                owner = next
+            }
+            return empty
         }
     }
 }

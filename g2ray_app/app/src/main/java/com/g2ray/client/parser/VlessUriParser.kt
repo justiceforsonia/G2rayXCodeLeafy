@@ -342,6 +342,8 @@ object VlessUriParser {
     fun isUsablePublicIpv4(value: String): Boolean {
         if (!isIpv4Literal(value)) return false
         val octets = value.split('.').map(String::toInt)
+        // Avoid DNS or octal interpretation of a generated dial address.
+        if (octets.joinToString(".") != value) return false
         val first = octets[0]
         val second = octets[1]
         val third = octets[2]

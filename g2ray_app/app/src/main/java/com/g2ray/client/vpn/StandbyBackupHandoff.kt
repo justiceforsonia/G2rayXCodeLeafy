@@ -100,6 +100,18 @@ internal data class BackupStopCallbacks(
 // GitHub can take more than a minute to finish shutting down. Allow for
 // that tail without increasing the normal first-check latency or reposting.
 private const val SHUTDOWN_CONFIRM_MS = 120_000L
+private const val STOP_POST_TIMEOUT_MS = 15_000L
+
+// Keep the rest of the shared deadline for status reads even when a POST
+// reaches the provider but its response is lost. Never replay the mutation.
+private suspend fun sendStopOnce(remainingMs: Long, stop: suspend () -> Boolean): Boolean =
+    try {
+        withTimeoutOrNull(minOf(remainingMs, STOP_POST_TIMEOUT_MS)) { stop() } == true
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        false
+    }
 
 private fun nextStopPollMs(nowMs: Long, deadlineMs: Long): Long {
     val remaining = (deadlineMs - nowMs).coerceAtLeast(0L)
@@ -127,15 +139,7 @@ internal object StandbyBackupShutdownCoordinator {
         if (expected.isEmpty()) return false
         val deadline = callbacks.nowMs() + STOP_CONFIRM_TIMEOUT_MS
 
-        // A lost reply is not permission to stop a workspace again. Only poll
-        // after the first POST; a later Available may be a new session.
-        try {
-            withTimeoutOrNull(STOP_CONFIRM_TIMEOUT_MS) { callbacks.stopBackup() }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            // Reconcile below.
-        }
+        sendStopOnce(deadline - callbacks.nowMs(), callbacks.stopBackup)
         while (callbacks.nowMs() < deadline) {
             val remaining = deadline - callbacks.nowMs()
             val status = try {
@@ -191,7 +195,7 @@ internal object PrimaryCodespaceResetCoordinator {
             return PrimaryResetOutcome.Failed(PrimaryResetFailureStage.IDENTITY_MISMATCH, "Missing primary identity", diag())
         }
         stopAttempts++
-        val stopSent = withTimeoutOrNull(stopConfirmDeadline - callbacks.nowMs()) { callbacks.stopPrimary() } == true
+        val stopSent = sendStopOnce(stopConfirmDeadline - callbacks.nowMs(), callbacks.stopPrimary)
         while (callbacks.nowMs() < stopConfirmDeadline) {
             if (!callbacks.isStillCurrent()) return PrimaryResetOutcome.Cancelled(diag())
             val resp = withTimeoutOrNull(stopConfirmDeadline - callbacks.nowMs()) { callbacks.readStatus() }

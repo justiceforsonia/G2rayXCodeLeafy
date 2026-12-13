@@ -225,8 +225,9 @@ the VLESS route. This prevents the common DNS leak where an ISP resolver sees
 the domain names you look up outside the encrypted tunnel. It is strong
 protection, not an absolute guarantee. Hard-coded DNS-over-HTTPS and DNS-over-TLS
 destinations are still subject to full-device routing; selecting another resolver
-does not by itself bypass the VPN. This app does not enable Android's bypass API
-or exclude other apps. Device/OEM behavior, boot, process death, Private DNS, and
+does not by itself bypass the VPN. This app does not enable Android's bypass API.
+User-configured app exclusions and direct routing rules deliberately send the
+matching traffic outside the proxy. Device/OEM behavior, boot, process death, Private DNS, and
 network transitions still require packet-level acceptance with OS blocking enabled.
 The app does not claim DNS protection is a replacement for a security audit.
 
@@ -245,9 +246,17 @@ not throughput tests.
 minutes while the VPN is stopped and the selected Codespace was last known
 ready. It combines the server-exported IPs with bounded system, Cloudflare DoH,
 Google DoH, and a small curated set of Google EDNS Client Subnet views for the
-exact Codespaces hostname, then keeps only
-configs that complete a real libXray request from the phone. It adds at most 12
-new verified configs per pass and tests at most 30 total. Automatic passes run
+exact dial hostname (TLS name for numeric endpoints). Discovery is scoped to
+the hostname and port. Only answers on the matching DNS chain are used;
+aliases are not saved as new dial hosts. Positive DoH results can be reused in
+memory on the same network up to the shortest DNS/HTTP lifetime or five
+minutes, whichever comes first. No discovery runs on VPN startup.
+
+An automatic pass considers at most 12 generated configs and tests up to 30
+total, confirming up to three finalists. Both automatic and manual Optimize
+require a majority of repeated requests to pass before saving a new route.
+Manual Optimize measures all valid saved profiles without switching selection.
+Automatic passes run
 bounded 384 KiB download and 64 KiB upload samples on the current route and its
 strongest challenger when their saved samples are stale; manual Optimize tests
 up to three candidates. The last measured route rates are visible beside each

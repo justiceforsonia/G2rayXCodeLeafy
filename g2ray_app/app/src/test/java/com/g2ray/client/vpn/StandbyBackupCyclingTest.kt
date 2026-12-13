@@ -14,7 +14,10 @@ import com.g2ray.client.network.GitHubStartProvenance
 import com.g2ray.client.network.confirmsRunningSession
 import com.g2ray.client.parser.VlessUriParser
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import okhttp3.Headers.Companion.headersOf
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -31,6 +34,32 @@ import java.io.IOException
 
 @RunWith(RobolectricTestRunner::class)
 class StandbyBackupCyclingTest {
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun hungStopLeavesTimeForStrictConfirmationWithoutReplayingEitherPost() = runTest {
+        var sends = 0
+        val stopped = GitHubCodespaceResponse("peer", "Shutdown", pending_operation = false)
+        val backup = StandbyBackupShutdownCoordinator.stopAndConfirm("peer", BackupStopCallbacks(
+            stopBackup = { sends++; awaitCancellation() },
+            readStatus = { stopped },
+            nowMs = { testScheduler.currentTime }, delayMs = { delay(it) }
+        ))
+        assertTrue(backup)
+        assertEquals(1, sends)
+        assertEquals(15_000L, testScheduler.currentTime)
+
+        val result = PrimaryCodespaceResetCoordinator.resetPrimary("peer", PrimaryResetCallbacks(
+            stopPrimary = { sends++; awaitCancellation() },
+            readStatus = { stopped },
+            wakePrimary = { GitHubCodespaceOutcome.Ready(stopped.copy(state = "Available")) },
+            waitEndpointReady = { true }, isStillCurrent = { true },
+            nowMs = { testScheduler.currentTime }, delayMs = { delay(it) }
+        ))
+        assertTrue(result is PrimaryResetOutcome.Ready)
+        assertEquals(2, sends)
+        assertEquals(30_000L, testScheduler.currentTime)
+    }
+
 
     private fun sampleProfile(
         transport: Transport = Transport.XHTTP,
