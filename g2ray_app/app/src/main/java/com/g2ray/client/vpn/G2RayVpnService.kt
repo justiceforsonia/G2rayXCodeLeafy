@@ -50,6 +50,8 @@ import com.g2ray.client.network.GitHubStartProvenance
 import com.g2ray.client.network.confirmsRunningSession
 import com.g2ray.client.network.confirmsStoppedCodespace
 import com.g2ray.client.network.MAX_WAKE_RETRY_DELAY_MS
+import com.g2ray.client.network.RouteCandidateDiscovery
+import com.g2ray.client.network.RouteEndpoint
 import com.g2ray.client.network.RouteMeasurementContext
 import com.g2ray.client.network.WakeBackendSelector
 import com.g2ray.client.network.WakeControlBackend
@@ -179,6 +181,9 @@ class G2RayVpnService : VpnService() {
     @Volatile
     private var desiredConnected = false
     private var foregroundStarted = false
+    @Volatile
+    private var edgeRefreshJob: Job? = null
+    private val edgeRefreshCooldown = EdgeRefreshCooldown()
     private var routeReverifyJob: Job? = null
     private var networkHandoffJob: Job? = null
     @Volatile
@@ -307,6 +312,7 @@ class G2RayVpnService : VpnService() {
         const val ACTION_REFRESH_POLICY = "com.g2ray.client.vpn.REFRESH_POLICY"
         const val EXTRA_RAW_PROFILE_URI = "com.g2ray.client.extra.RAW_PROFILE_URI"
         const val EXTRA_ACCOUNT_ID = "com.g2ray.client.extra.ACCOUNT_ID"
+        const val EXTRA_SINGLE_EDGE = "com.g2ray.client.extra.SINGLE_EDGE"
         internal const val EXTRA_DIAGNOSTIC_SESSION = "com.g2ray.client.extra.DIAGNOSTIC_SESSION"
         const val EXTRA_VPN_ENGINE_MODE = "com.g2ray.client.extra.VPN_ENGINE_MODE"
         private const val PREF_LAST_RAW_PROFILE_URI = "last_raw_profile_uri"
@@ -594,7 +600,8 @@ class G2RayVpnService : VpnService() {
             sessionHealth: Map<String, SessionProfileHealth>,
             nowMs: Long,
             networkKey: String?,
-            maxProfiles: Int = MAX_LIVE_ROUTE_PROFILES
+            maxProfiles: Int = MAX_LIVE_ROUTE_PROFILES,
+            peerControlAddress: String? = null
         ): List<G2RayProfile> {
             // A timed-out transfer may still pass the observer's small request.
             // Keep explicit selections and recovery candidates, but do not
@@ -624,11 +631,13 @@ class G2RayVpnService : VpnService() {
                 }
                 .map { it.second }
                 .toList()
-            return selectSeamlessRouteProfiles(
-                selected,
-                verifiedCandidates + exploratoryCandidates,
-                maxProfiles
-            )
+            val ranked = verifiedCandidates + exploratoryCandidates
+            // Reserve a race slot for the primary's dial IP only if the peer already owns
+            // a compatible, eligible saved profile. Never transplant credentials or hosts.
+            val pool = if (peerControlAddress == null) ranked else ranked
+                .filter { VlessUriParser.isUsablePublicIpv4(it.address) && !it.allowInsecure }
+                .sortedByDescending { it.address == peerControlAddress }
+            return selectSeamlessRouteProfiles(selected, pool, maxProfiles)
         }
 
         internal fun isExplorableLiveEndpoint(address: String): Boolean {
@@ -1381,7 +1390,10 @@ class G2RayVpnService : VpnService() {
                     fastDnsEnabled = vpnPreferences.isFastDnsEnabled()
                     ipv4Only = vpnPreferences.isIpv4OnlyEnabled()
                     dpiCompatibilityEnabled = vpnPreferences.isDpiCompatibilityEnabled()
-                    seamlessFailoverEnabled = vpnPreferences.isSeamlessFailoverEnabled()
+                    // A controlled diagnostic compares one edge, never a pool of sibling profiles.
+                    val singleEdge = diagnosticLifecycleToken == lifecycleToken &&
+                        intent?.getBooleanExtra(EXTRA_SINGLE_EDGE, false) == true
+                    seamlessFailoverEnabled = !singleEdge && vpnPreferences.isSeamlessFailoverEnabled()
                     routingPolicy = vpnPreferences.getRoutingPolicy()
                     if (captureWasIpv4Only != ipv4Only || captureExclusions != routingPolicy.excludedPackages) {
                         tun = installTunInterface(lifecycleToken)
@@ -1650,6 +1662,7 @@ class G2RayVpnService : VpnService() {
         routeRecoveryJob = null
         reconnectRetryJob?.cancel()
         reconnectRetryJob = null
+        cancelEdgeRefresh()
         standbyHandoffJob?.cancel()
         standbyHandoffJob = null
         standbyLastFailedAttemptMs = 0L
@@ -2195,10 +2208,53 @@ class G2RayVpnService : VpnService() {
         startTrafficUpdates()
         startCoreHealthMonitor()
         observeCodespaceIdleTime()
+        scheduleEdgeRefresh(expectedNetworkGeneration)
         return true
     }
 
+    private fun cancelEdgeRefresh() {
+        edgeRefreshJob?.cancel()
+        edgeRefreshJob = null
+    }
+
+    private fun scheduleEdgeRefresh(generation: Long) {
+        val token = activeLifecycleToken
+        val tun = vpnInterface ?: return
+        val profile = activeProfile ?: return
+        if (diagnosticLifecycleToken == token || activeStandbyName != null || standbyHandoffInProgress ||
+            edgeRefreshJob?.isActive == true || !TunnelEdgeRefresh.allowed(routingPolicy)
+        ) return
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            val owner = coroutineContext[Job]
+            fun current() = owner?.isActive == true && edgeRefreshJob === owner &&
+                desiredConnected && !destroyed && isTunnelCurrent(token, tun) &&
+                routeNetworkIsCurrent(generation) && activeProfile == profile &&
+                activeStandbyName == null && !standbyHandoffInProgress && !routeRecoveryInProgress &&
+                core.state.value == TunnelCoreState.Connected && VpnStateRepository.state.value.tunnelVerified
+            try {
+                // Let startup traffic and recovery finish first. No timer, polling or periodic worker.
+                delay(2_000)
+                if (!current() || !vpnPreferences.isAutoRouteOptimizationEnabled()) return@launch
+                val endpoint = RouteEndpoint.from(profile) ?: return@launch
+                if (vpnPreferences.edgeHints(listOf(endpoint)).isNotEmpty()) return@launch
+                if (!current() || !edgeRefreshCooldown.claim(endpoint, generation, SystemClock.elapsedRealtime())) return@launch
+                val ips = TunnelEdgeRefresh.discover(
+                    getSystemService(ConnectivityManager::class.java), endpoint, ::current
+                )
+                if (current() && ips.isNotEmpty()) vpnPreferences.rememberEdgeHints(endpoint, ips)
+                if (BuildConfig.DEBUG && current()) Log.i("G2RayVpnService", "edge_refresh count=${ips.size}")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (BuildConfig.DEBUG) Log.w("G2RayVpnService", "edge_refresh failed=${error.javaClass.simpleName}")
+            }
+        }
+        edgeRefreshJob = job
+        job.start()
+    }
+
     private fun markTunnelUnverified(message: String) {
+        cancelEdgeRefresh()
         trafficJob?.cancel()
         trafficJob = null
         speedSampler = null
@@ -2349,7 +2405,7 @@ class G2RayVpnService : VpnService() {
         } else null
         val peerAlternatives = if (peer != null && seamlessFailoverEnabled) {
             runCatching {
-                val candidates = liveRouteProfilesFor(peer.profile, peer.accountId)
+                val candidates = liveRouteProfilesFor(peer.profile, peer.accountId, runtimeProfile.address)
                 XrayConfigBuilder.standbyRoutes(peer.profile, candidates).drop(1)
             }.getOrDefault(emptyList())
         } else emptyList()
@@ -2505,7 +2561,9 @@ class G2RayVpnService : VpnService() {
     private fun liveRouteProfilesFor(selected: G2RayProfile): List<G2RayProfile> =
         liveRouteProfilesFor(selected, activeAccountId ?: accountRepository.activeSelection.value.accountId)
 
-    private fun liveRouteProfilesFor(selected: G2RayProfile, accountId: String?): List<G2RayProfile> {
+    private fun liveRouteProfilesFor(
+        selected: G2RayProfile, accountId: String?, peerControlAddress: String? = null
+    ): List<G2RayProfile> {
         if (!seamlessFailoverEnabled) return listOf(selected)
         val sessionHealth = sessionProfileHealthSnapshot()
         val nowMs = System.currentTimeMillis()
@@ -2514,7 +2572,7 @@ class G2RayVpnService : VpnService() {
             profiles = profileCandidatesForAccount(accountId),
             accountId = accountId,
             currentRawUri = selected.rawUri,
-            maxCandidates = 10,
+            maxCandidates = if (peerControlAddress == null) 10 else RouteCandidateDiscovery.MAX_CANDIDATES,
             sessionHealth = sessionHealth,
             networkKey = networkKey,
             nowMs = nowMs
@@ -2528,7 +2586,8 @@ class G2RayVpnService : VpnService() {
             sessionHealth,
             nowMs,
             networkKey,
-            maxProfiles = MAX_LIVE_ROUTE_PROFILES
+            maxProfiles = MAX_LIVE_ROUTE_PROFILES,
+            peerControlAddress = peerControlAddress
         )
     }
 
@@ -2645,11 +2704,13 @@ class G2RayVpnService : VpnService() {
         if (normalizedToken.isEmpty() || normalizedName.isEmpty()) return false
         return try {
             val response = githubStopApiService.stopCodespace(normalizedName, "Bearer $normalizedToken")
+            if (BuildConfig.DEBUG) Log.i("G2RayVpnService", "standby_stop http=${response.code()}")
             response.errorBody()?.close()
             response.isSuccessful && response.body()?.name == normalizedName
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            if (BuildConfig.DEBUG) Log.i("G2RayVpnService", "standby_stop error=${error.javaClass.simpleName}")
             false
         }
     }
@@ -2828,6 +2889,17 @@ class G2RayVpnService : VpnService() {
                 }
             }
 
+            var drainPending = false
+            suspend fun drainPrevious() {
+                if (!drainPending) return
+                drainPending = false
+                val waited = StandbyBackupHandoff.drainRetiringRoute(
+                    bytes = { runCatching { core.retiringRouteBytes() }.getOrNull() },
+                    current = ::currentOperation, now = SystemClock::elapsedRealtime, pause = { delay(it) }
+                )
+                if (BuildConfig.DEBUG) Log.i("G2RayVpnService", "standby_drain elapsed_ms=$waited")
+            }
+
             suspend fun stopPeerCodespace(peer: StandbyBackupCandidate): Boolean {
                 // Never let late cleanup from an old job stop a current or newly selected route.
                 if (peerStartProvenance.get() != GitHubStartProvenance.START_SENT_ACKNOWLEDGED ||
@@ -2836,6 +2908,8 @@ class G2RayVpnService : VpnService() {
                 // A user may have opened or restarted the standby while the
                 // primary was down. Never stop a newer or unverifiable session.
                 val session = peerSession?.takeIf { it.isNotBlank() } ?: return false
+                drainPrevious()
+                if (!canStopInactiveOrigin(target.accountId, currentProfile)) return false
                 val status = githubCoordinator.readIdleStatus(peer.codespaceName, peer.githubToken)
                 if (!status.confirmsRunningSession(peer.codespaceName, session) ||
                     !canStopInactiveOrigin(target.accountId, currentProfile)
@@ -2874,11 +2948,23 @@ class G2RayVpnService : VpnService() {
                 if (direction != null) {
                     // Warm while normal traffic and the previous verified state
                     // are intact. A TLS handshake alone cannot authorize a stop.
-                    // No periodic transfer: race only as the standby is being
-                    // prepared. A blocked sample host must not disable recovery.
-                    val sampled = direction && pair.hasAlternatives && pair.selectEdge(
-                        runCatching { core.pickStandbyEdge() }.getOrNull(), accountRepository.profiles.value
-                    )
+                    // Probe before directing any user traffic to a cold standby. A single
+                    // endpoint gets the same proof as a pool; give cold routes one retry.
+                    var sampled = false
+                    if (direction) {
+                        for (attempt in 1..2) {
+                            sampled = pair.selectEdge(
+                                runCatching { core.pickStandbyEdge() }.getOrNull(), accountRepository.profiles.value
+                            )
+                            currentCoroutineContext().ensureActive()
+                            if (!currentOperation()) return@withLock false
+                            if (sampled) break
+                            if (BuildConfig.DEBUG) Log.i("G2RayVpnService", "standby_sample incomplete attempt=$attempt")
+                        }
+                        // No deliberate shutdown of a working primary based only on TLS.
+                        // Reactive recovery remains available if the primary actually goes down.
+                        if (!sampled && !runningOnStandby) return@withLock false
+                    }
                     val warmed = sampled || runCatching { core.warmPairedRoute(direction) }.getOrDefault(false)
                     if (BuildConfig.DEBUG) Log.i("G2RayVpnService", "standby_warm backup=$direction success=$warmed " +
                         "sampled=$sampled edge=${pair.standbyEdge}")
@@ -2911,6 +2997,7 @@ class G2RayVpnService : VpnService() {
                             activeProfile = targetProfile
                             activeStandbyName = targetStandbyName
                             if (markTunnelVerified(successMsg, initialGeneration)) {
+                                drainPending = switched
                                 needsRecoveryAfterRollbackFailure = false
                                 if (BuildConfig.DEBUG) {
                                     val elapsed = SystemClock.elapsedRealtime() - swapStartedAt
@@ -3008,7 +3095,8 @@ class G2RayVpnService : VpnService() {
                                 )
                             },
                             resetPrimary = reset@{
-                                if (!primaryStillIdle()) return@reset PrimaryResetOutcome.Cancelled()
+                                drainPrevious()
+                                if (!currentOperation() || !primaryStillIdle()) return@reset PrimaryResetOutcome.Cancelled()
                                 PrimaryCodespaceResetCoordinator.resetPrimary(
                                     expectedCodespaceName = currentCodespace,
                                     callbacks = PrimaryResetCallbacks(
@@ -3094,6 +3182,7 @@ class G2RayVpnService : VpnService() {
                 job.cancel()
                 return
             }
+            cancelEdgeRefresh()
             standbyHandoffJob = job
             job.start()
         }
@@ -4172,6 +4261,7 @@ class G2RayVpnService : VpnService() {
             return
         }
 
+        cancelEdgeRefresh()
         underlyingNetwork = network
         if (previous != network) underlyingLinkSnapshot = null
         waitingForUnderlyingNetwork = network == null

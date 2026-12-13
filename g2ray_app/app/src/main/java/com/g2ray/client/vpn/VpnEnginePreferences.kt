@@ -4,7 +4,12 @@ import android.content.Context
 import com.g2ray.client.data.EncryptedPrefsStore
 import com.g2ray.client.data.SecureKeyValueStore
 import com.g2ray.client.model.VpnEngineMode
+import com.g2ray.client.network.RouteCandidateDiscovery
+import com.g2ray.client.network.RouteEndpoint
+import com.g2ray.client.parser.VlessUriParser
+import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
+import org.json.JSONObject
 
 internal data class VpnSettingsSnapshot(
     val mode: VpnEngineMode = VpnEngineMode.Auto,
@@ -148,6 +153,67 @@ class VpnEnginePreferences internal constructor(
         store.putStrings(mapOf(key to timestampMs.coerceAtLeast(0L).toString(), "${key}_network" to networkKey))
     }
 
+    // Untrusted scan hints, never resolver entries, profiles or route-health evidence.
+    internal fun edgeHints(
+        endpoints: Collection<RouteEndpoint>, nowMs: Long = System.currentTimeMillis()
+    ): Map<RouteEndpoint, List<String>> {
+        val keys = endpoints.mapNotNull { it.normalized() }.toSet()
+        if (keys.isEmpty()) return emptyMap()
+        return try {
+            readEdgeHints(nowMs).filterKeys { it in keys }.mapValues { it.value.addresses }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // An unavailable optional cache must never prevent a saved-profile scan.
+            emptyMap()
+        }
+    }
+
+    private data class EdgeHints(val at: Long, val addresses: List<String>)
+
+    private fun validatedAddresses(addresses: Sequence<String>) = addresses
+        .filter(VlessUriParser::isUsablePublicIpv4).distinct()
+        .take(RouteCandidateDiscovery.MAX_CANDIDATES).toList()
+
+    private fun readEdgeHints(nowMs: Long): Map<RouteEndpoint, EdgeHints> {
+        val raw = store.getString(PREF_EDGE_HINTS, null) ?: return emptyMap()
+        if (raw.length > 32_768) return emptyMap()
+        val rows = try { JSONArray(raw) } catch (_: org.json.JSONException) { return emptyMap() }
+        return buildMap {
+            for (index in 0 until minOf(rows.length(), MAX_HINT_ENDPOINTS)) {
+                val row = rows.optJSONObject(index) ?: continue
+                val at = row.optLong("at", 0L)
+                if (at !in 1L..nowMs || nowMs - at >= EDGE_HINT_TTL_MS) continue
+                val endpoint = RouteEndpoint(row.optString("host"), row.optInt("port")).normalized() ?: continue
+                val ips = row.optJSONArray("ips") ?: continue
+                val addresses = validatedAddresses((0 until ips.length()).asSequence().map { ips.optString(it) })
+                if (addresses.isNotEmpty()) put(endpoint, EdgeHints(at, addresses))
+            }
+        }
+    }
+
+    internal fun rememberEdgeHints(
+        endpoint: RouteEndpoint, addresses: List<String>, nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val key = endpoint.normalized() ?: return false
+        val validated = validatedAddresses(addresses.asSequence())
+        if (nowMs <= 0L || validated.isEmpty()) return false
+        synchronized(store) {
+            val rows = JSONArray()
+            fun add(host: RouteEndpoint, data: EdgeHints) {
+                rows.put(JSONObject().put("host", host.hostname).put("port", host.port)
+                    .put("at", data.at).put("ips", JSONArray(data.addresses)))
+            }
+            add(key, EdgeHints(nowMs, validated))
+            for ((other, data) in readEdgeHints(nowMs)) {
+                if (rows.length() == MAX_HINT_ENDPOINTS) break
+                if (other != key) add(other, data)
+            }
+            store.putString(PREF_EDGE_HINTS, rows.toString())
+        }
+        return true
+    }
+
     private fun readBoolean(key: String, defaultValue: Boolean = false): Boolean {
         return store.getString(key, null)?.toBooleanStrictOrNull() ?: defaultValue
     }
@@ -158,6 +224,9 @@ class VpnEnginePreferences internal constructor(
     }
 
     companion object {
+        internal const val EDGE_HINT_TTL_MS = 24 * 60 * 60 * 1000L
+        private const val MAX_HINT_ENDPOINTS = 16
+        private const val PREF_EDGE_HINTS = "vpn_edge_hints_v1"
         private const val PREF_VPN_ENGINE_MODE = "vpn_engine_mode"
         private const val PREF_FAST_DNS_ENABLED = "vpn_fast_dns_enabled"
         private const val PREF_IPV4_ONLY_ENABLED = "vpn_ipv4_only_enabled"

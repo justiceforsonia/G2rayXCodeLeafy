@@ -117,7 +117,12 @@ object XrayConfigBuilder {
                 put("poolSize", FAKE_DNS_POOL_SIZE)
             })
         }
-        root.put("policy", buildClientPolicy())
+        root.put("policy", buildClientPolicy().apply {
+            if (standbyProfile != null) {
+                root.put("stats", JSONObject())
+                put("system", JSONObject().put("statsOutboundUplink", true).put("statsOutboundDownlink", true))
+            }
+        })
 
         val localInboundTag = if (engine == ActiveVpnEngine.Hev) "tun-socks" else "health-socks"
         val dnsIngressTags = JSONArray().apply {

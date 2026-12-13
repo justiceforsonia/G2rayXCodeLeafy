@@ -34,6 +34,24 @@ import java.io.IOException
 
 @RunWith(RobolectricTestRunner::class)
 class StandbyBackupCyclingTest {
+    @Test
+    fun retiringTrafficGetsQuietWindowWithoutHoldingNewConnections() = runTest {
+        var time = 0L
+        suspend fun drain(bytes: () -> Long?, current: () -> Boolean = { true }) =
+            StandbyBackupHandoff.drainRetiringRoute(bytes, current, { time }, { time += it })
+        assertEquals(0L, drain({ null }))
+        assertEquals(0L, drain({ error("cancelled") }, { false }))
+        assertEquals(1500L, drain({ 7 }))
+        time = 0L
+        assertEquals(3500L, drain({ minOf(time, 2000L) }))
+        time = 0L
+        assertEquals(8000L, drain({ time }))
+        time = 0L
+        assertEquals(500L, drain({ time }, { time < 500L }))
+        time = 0L
+        assertEquals(500L, drain({ 1000L - time }))
+    }
+
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Test
     fun hungStopLeavesTimeForStrictConfirmationWithoutReplayingEitherPost() = runTest {

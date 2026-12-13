@@ -981,6 +981,9 @@ class XrayCoreManager : TunnelCore {
     internal fun warmPairedRoute(standby: Boolean): Boolean =
         nativeLease != null && _state.value == TunnelCoreState.Connected && bridge.warmPairedRoute(standby)
 
+    internal fun retiringRouteBytes(): Long? =
+        if (nativeLease != null && _state.value == TunnelCoreState.Connected) bridge.retiringRouteBytes() else null
+
     internal fun pickStandbyEdge(): Int? =
         if (nativeLease != null && _state.value == TunnelCoreState.Connected) bridge.pickStandbyEdge() else null
 

@@ -198,6 +198,7 @@ interface XrayBridge {
     )
     fun warmPairedRoute(standby: Boolean): Boolean = false
     fun pickStandbyEdge(): Int? = null
+    fun retiringRouteBytes(): Long? = null
     fun selectPairedRoute(standby: Boolean, edge: Int = 0): Boolean = false
     fun stop(): XrayCallResult
     fun getState(): Boolean
@@ -402,6 +403,14 @@ class ReflectionXrayBridge internal constructor(
 
     override fun warmPairedRoute(standby: Boolean) =
         invokeRoute(if (standby) "g2rayWarmStandby" else "g2rayWarmPrimary")
+
+    override fun retiringRouteBytes(): Long? {
+        if (findInvokeMethodOrNull() == null) return null
+        val request = JSONObject().put("apiVersion", 1).put("method", "g2rayRetiringBytes")
+        val response = JSONObject(callInvoke(request.toString()))
+        if (response.opt("success") != true) return null
+        return (response.opt("data") as? Number)?.toLong()?.takeIf { it >= 0 }
+    }
 
     override fun pickStandbyEdge(): Int? {
         if (findInvokeMethodOrNull() == null) return null

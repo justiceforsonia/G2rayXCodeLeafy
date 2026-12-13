@@ -50,6 +50,8 @@ func TestG2RayRouteOverrideRetainsOpenConnections(t *testing.T) {
 		t.Fatal("stopped core accepted an override")
 	}
 	config := fmt.Sprintf(`{
+		"stats":{},
+		"policy":{"system":{"statsOutboundDownlink":true,"statsOutboundUplink":true}},
 		"outbounds":[
 			{"tag":"proxy-0","protocol":"freedom","settings":{"redirect":%q}},
 			{"tag":"g2ray-standby","protocol":"freedom","settings":{"redirect":%q}},
@@ -101,14 +103,35 @@ func TestG2RayRouteOverrideRetainsOpenConnections(t *testing.T) {
 	if SelectG2RayStandby(true) == nil {
 		t.Fatal("stale switch was accepted")
 	}
+	retiring := func() int64 {
+		n, err := G2RayRetiringBytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before := retiring()
 	backup := dial()
 	check(backup, 'S')
+	if retiring() != before {
+		t.Fatal("new traffic counted against retiring primary")
+	}
 	check(primary, 'P')
+	if retiring() <= before {
+		t.Fatal("retained primary traffic was not observed")
+	}
 	if err := SelectG2RayStandby(false); err != nil {
 		t.Fatal(err)
 	}
+	before = retiring()
 	check(dial(), 'P')
+	if retiring() != before {
+		t.Fatal("new traffic counted against retiring backup")
+	}
 	check(backup, 'S')
+	if retiring() <= before {
+		t.Fatal("retained backup traffic was not observed")
+	}
 	check(primary, 'P')
 	if SelectG2RayEdge(2) == nil || SelectG2RayEdge(-1) == nil || SelectG2RayEdge(3) == nil {
 		t.Fatal("missing or invalid edge was selected")

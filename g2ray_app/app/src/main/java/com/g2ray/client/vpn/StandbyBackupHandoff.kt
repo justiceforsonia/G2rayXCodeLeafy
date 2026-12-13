@@ -323,6 +323,28 @@ internal data class StandbyReturnToPrimaryCallbacks(
  * - Pre-existing backups and ambiguous start outcomes are NEVER stopped automatically.
  */
 internal object StandbyBackupHandoff {
+    // New connections already use the verified destination. Let short transfers on the
+    // retiring outbound finish, without waiting forever on pooled or streaming sockets.
+    suspend fun drainRetiringRoute(
+        bytes: () -> Long?, current: () -> Boolean, now: () -> Long, pause: suspend (Long) -> Unit
+    ): Long {
+        if (!current()) return 0L
+        val started = now()
+        var previous = bytes() ?: return 0L
+        var lastProgress = started
+        while (current()) {
+            val remaining = minOf(started + 8_000L, lastProgress + 1_500L) - now()
+            if (remaining <= 0) break
+            pause(minOf(500L, remaining))
+            if (!current()) break
+            val observed = bytes() ?: break
+            if (observed < previous) break
+            if (observed > previous) lastProgress = now()
+            previous = observed
+        }
+        return now() - started
+    }
+
     // A successful probe does not mean the peer will stay up through a reset.
     // This check is only for deliberate handoffs, never emergency fallback.
     fun canCoverReset(

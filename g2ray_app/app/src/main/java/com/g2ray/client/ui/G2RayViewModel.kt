@@ -357,13 +357,7 @@ class G2RayViewModel internal constructor(
             profiles.mapNotNull { profile -> discoveryEndpoint(profile)?.let { it to profile.address } }
                 .groupBy({ it.first }, { it.second })
 
-        private fun discoveryEndpoint(profile: G2RayProfile): RouteEndpoint? {
-            // For a numeric dial address the TLS identity supplies the lookup
-            // name. A custom front must use its own DNS, not the HTTP Host.
-            val dial = profile.address.trim()
-            val name = if (SocketProtector.isNumericAddress(dial)) profile.sni else dial
-            return RouteCandidateDiscovery.normalizeHostname(name.orEmpty())?.let { RouteEndpoint(it, profile.port) }
-        }
+        private fun discoveryEndpoint(profile: G2RayProfile): RouteEndpoint? = RouteEndpoint.from(profile)
 
         internal fun generateRouteCandidates(
             existing: List<G2RayProfile>,
@@ -1890,7 +1884,10 @@ class G2RayViewModel internal constructor(
         _statusMessage.value = "Discovering Codespaces routes from the phone network..."
         val generatedProfiles = withContext(Dispatchers.IO) {
             val profiles = parsedProfiles.map { it.second }
-            val discovered = routeCandidateDiscovery.discover(discoveryTargets(profiles), measurement)
+            val targets = discoveryTargets(profiles)
+            val discovered = routeCandidateDiscovery.discover(
+                targets, measurement, hints = vpnEnginePreferences.edgeHints(targets.keys)
+            )
             checkMeasurementNetwork(measurement)
             generateRouteCandidates(profiles, discovered,
                 limit = if (manual) discovered.size * 2 else MAX_GENERATED_ROUTE_PROBES)

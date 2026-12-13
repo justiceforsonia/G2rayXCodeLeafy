@@ -35,6 +35,23 @@ import java.util.concurrent.CountDownLatch
 
 @RunWith(RobolectricTestRunner::class)
 class RouteCandidateDiscoveryTest {
+    @Test
+    fun unavailableResolversUseOnlyMatchingCachedHintsAndKeepSavedProvenance() = runTest {
+        val client = OkHttpClient.Builder().addInterceptor { throw IOException("offline") }.build()
+        val discovery = RouteCandidateDiscovery(client) { emptyList() }
+        val endpoint = RouteEndpoint("space-443.app.github.dev", 443)
+        val other = endpoint.copy(port = 8443)
+        val results = discovery.discover(
+            targets = mapOf(endpoint to listOf("20.85.77.48"), other to emptyList()),
+            hints = mapOf(endpoint to listOf("20.85.77.48", "8.8.8.8", "127.0.0.1", "fake.host"),
+                endpoint.copy(hostname = "other.example.org") to listOf("1.1.1.1"))
+        )
+        assertEquals(listOf("20.85.77.48", "8.8.8.8"), results.map { it.address })
+        assertTrue(results.all { it.endpoint == endpoint })
+        assertEquals(setOf("saved", "tunnel_hint"), results.first().sources)
+        assertEquals(setOf("tunnel_hint"), results.last().sources)
+    }
+
     private suspend fun RouteCandidateDiscovery.discover(
         hostnames: List<String>, existingAddresses: List<String> = emptyList(),
         maxCandidates: Int = RouteCandidateDiscovery.MAX_CANDIDATES

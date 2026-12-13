@@ -69,7 +69,7 @@ index b7f3d39..4ce62a6 100644
 diff --git a/invoke.go b/invoke.go
 --- a/invoke.go
 +++ b/invoke.go
-@@ -56,4 +56,18 @@ func Invoke(requestJSON string) string {
+@@ -56,4 +56,20 @@ func Invoke(requestJSON string) string {
  	case LibXrayMethodStopXray:
  		return encodeInvokeNoDataResponse(xray.StopXray())
 +	case "g2rayWarmStandby":
@@ -78,6 +78,8 @@ diff --git a/invoke.go b/invoke.go
 +		return encodeInvokeNoDataResponse(xray.WarmG2RayRoute(false))
 +	case "g2rayUseStandby":
 +		return encodeInvokeNoDataResponse(xray.SelectG2RayStandby(true))
++	case "g2rayRetiringBytes":
++		return encodeInvokeResponse(xray.G2RayRetiringBytes())
 +	case "g2rayPickStandby":
 +		return encodeInvokeResponse(xray.PickG2RayStandby())
 +	case "g2rayUseStandby1":
@@ -92,7 +94,7 @@ diff --git a/xray/g2ray_route.go b/xray/g2ray_route.go
 new file mode 100644
 --- /dev/null
 +++ b/xray/g2ray_route.go
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,221 @@
 +package xray
 +
 +import (
@@ -110,13 +112,14 @@ new file mode 100644
 +	"github.com/xtls/xray-core/core"
 +	"github.com/xtls/xray-core/features/outbound"
 +	"github.com/xtls/xray-core/features/routing"
++	"github.com/xtls/xray-core/features/stats"
 +)
 +
 +const (
 +	g2rayBalancer = "proxy-balancer"
 +	g2rayPrimary  = "proxy-0"
 +	g2rayStandby  = "g2ray-standby"
-+	g2raySample   = 128 * 1024
++	g2raySample   = 512 * 1024
 +)
 +
 +var standbyTags = [...]string{g2rayStandby, "g2ray-alt-1", "g2ray-alt-2"}
@@ -136,6 +139,44 @@ new file mode 100644
 +		return nil, errors.New("no balancer override")
 +	}
 +	return router, nil
++}
++
++// Read only aggregate counters for the retiring side of this paired core.
++// Never hold the core lock while waiting for an old transfer to finish.
++func G2RayRetiringBytes() (int64, error) {
++	coreServerMu.Lock()
++	defer coreServerMu.Unlock()
++	router, err := g2rayRouter()
++	if err != nil {
++		return 0, err
++	}
++	active, err := router.GetOverrideTarget(g2rayBalancer)
++	if err != nil {
++		return 0, err
++	}
++	tags := standbyTags[:]
++	if active != "" {
++		if active != standbyTags[0] && active != standbyTags[1] && active != standbyTags[2] {
++			return 0, errors.New("unknown standby override")
++		}
++		tags = []string{g2rayPrimary, "proxy-1", "proxy-2"}
++	}
++	manager, ok := coreServer.GetFeature(stats.ManagerType()).(stats.Manager)
++	if !ok {
++		return 0, errors.New("no paired counters")
++	}
++	var total int64
++	for _, tag := range tags {
++		for _, direction := range []string{"uplink", "downlink"} {
++			counter := manager.GetCounter("outbound>>>" + tag + ">>>traffic>>>" + direction)
++			if counter != nil {
++				total += counter.Value()
++			} else if tag == tags[0] {
++				return 0, errors.New("missing paired counter")
++			}
++		}
++	}
++	return total, nil
 +}
 +
 +func SelectG2RayStandby(standby bool) error {
@@ -245,7 +286,7 @@ new file mode 100644
 +}
 +
 +func PickG2RayStandby() (int, error) {
-+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
++	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 +	defer cancel()
 +	return firstCompleteEdge(ctx, sampleG2RayEdge)
 +}

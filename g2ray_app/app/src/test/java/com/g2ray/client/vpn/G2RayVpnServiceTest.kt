@@ -1454,6 +1454,26 @@ class G2RayVpnServiceTest {
     }
 
     @Test
+    fun peerControlSlotUsesOnlyEligibleSavedAddressesAndKeepsPrimaryOrdering() {
+        val selected = liveProfile("20.0.0.1")
+        val candidates = listOf("20.0.0.2", "20.0.0.3", "20.0.0.4").map {
+            val parsed = liveProfile(it)
+            storedProfile(it, it, 0, parsed.rawUri) to parsed
+        }
+        fun pool(control: String?, peers: List<Pair<StoredG2RayProfile, G2RayProfile>> = candidates) =
+            G2RayVpnService.selectLiveRouteProfiles(selected, peers, emptyMap(), 999L, "lte",
+                peerControlAddress = control).map { it.address }
+        assertEquals(listOf("20.0.0.1", "20.0.0.2", "20.0.0.3"), pool(null))
+        assertEquals(listOf("20.0.0.1", "20.0.0.4", "20.0.0.2"), pool("20.0.0.4"))
+        assertEquals(pool(null), pool("20.0.0.5"))
+        val (stored, peer) = candidates.last()
+        assertEquals(pool(null), pool(peer.address, candidates.dropLast(1) + (stored.copy(
+            lastThroughputTestedAt = 999L, lastThroughputNetworkKey = "lte", lastThroughputError = "timeout"
+        ) to peer)))
+        assertEquals(pool(null), pool(peer.address, candidates.dropLast(1) + (stored to peer.copy(path = "/other"))))
+    }
+
+    @Test
     fun livePoolDoesNotUseAnOptionalEdgeWithARecentDownloadFailure() {
         val now = 100_000_000L
         val selected = liveProfile("20.0.0.1")

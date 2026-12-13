@@ -46,6 +46,7 @@ import com.g2ray.client.network.GitHubCodespaceCoordinator
 import com.g2ray.client.network.GitHubCodespaceOutcome
 import com.g2ray.client.network.GitHubCodespaceResponse
 import com.g2ray.client.network.GitHubCodespacesApiService
+import com.g2ray.client.network.RouteCandidateDiscovery
 import com.g2ray.client.network.GitHubNetwork
 import com.g2ray.client.network.WakeBackendSelector
 import com.g2ray.client.network.WakeControlBackend
@@ -430,7 +431,7 @@ class LiveVpnDeviceTest {
     }
 
     private fun sameEdgeProfile(source: G2RayProfile, args: Bundle, transport: Transport): G2RayProfile {
-        val edge = requireNotNull(args.getString("comparisonEdge"))
+        val edge = requireNotNull(args.getString("comparisonEdge")).let { if (it == "saved") source.address else it }
         require(':' !in edge && SocketProtector.isNumericAddress(edge)) { "The comparison edge must be a literal IPv4 address" }
         require(!SocketProtector.isNumericAddress(source.address) || source.address == edge) {
             "The comparison must use the saved profile's edge"
@@ -738,6 +739,89 @@ class LiveVpnDeviceTest {
             bytes.write(buffer, 0, count)
         }
         return bytes.toString(Charsets.UTF_8.name()).lineSequence().map { it.trim() }.toList()
+    }
+
+    @Test
+    fun selectedProfileComparesHevLatencyAndBulk() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("hevComparison") == "true")
+        require(args.getString("engine") == "hev" && args.getString("sameEdgeComparison") == "true")
+        runLiveTest(acceptanceCheck = { _, client ->
+            val connections = java.util.concurrent.atomic.AtomicInteger()
+            val pooled = client.newBuilder().strictSyntheticRequests()
+                .eventListener(object : EventListener() {
+                    override fun connectStart(call: okhttp3.Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+                        connections.incrementAndGet()
+                    }
+                })
+                .connectionPool(ConnectionPool(2, 30, TimeUnit.SECONDS))
+                .callTimeout(6, TimeUnit.SECONDS).build()
+            val fresh = pooled.newBuilder().connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS)).build()
+            val bulk = pooled.newBuilder().callTimeout(30, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS).build()
+            val expected = observeIpv4Egress(pooled)
+            val splitBody = object : okhttp3.RequestBody() {
+                override fun contentType() = "application/octet-stream".toMediaType()
+                override fun contentLength() = 2L
+                override fun writeTo(sink: okio.BufferedSink) {
+                    sink.writeByte(1).flush()
+                    sink.writeByte(2).flush()
+                }
+            }
+            var failures = 0
+            fun sample(kind: String, index: Int, operation: () -> Unit) {
+                val start = SystemClock.elapsedRealtime()
+                val before = connections.get()
+                val result = try {
+                    operation()
+                    check(kind != "fresh" || connections.get() > before)
+                    if (kind in setOf("pooled", "split") && connections.get() != before) "reopened" else "ok"
+                } catch (error: IOException) {
+                    failures++
+                    error.javaClass.simpleName
+                }
+                report("event=hev_sample kind=$kind index=$index result=$result " +
+                    "elapsed_ms=${SystemClock.elapsedRealtime() - start}")
+            }
+            try {
+                repeat(2) { block ->
+                    // Prime the two hosts separately and exclude both warmups from latency results.
+                    check(observeIpv4Egress(pooled) == expected)
+                    fun splitPost() {
+                        val request = Request.Builder().url("https://speed.cloudflare.com/__up")
+                            .post(splitBody).build()
+                        pooled.newCall(request).execute().use { response ->
+                            check(response.isSuccessful)
+                            requireNotNull(response.body).byteStream().use { input ->
+                                var bytes = 0
+                                while (input.read() != -1) check(++bytes <= 4096)
+                            }
+                        }
+                    }
+                    splitPost()
+                    repeat(10) { n ->
+                        val index = 10 * block + n
+                        sample("pooled", index) { check(observeIpv4Egress(pooled) == expected) }
+                        sample("fresh", index) { check(observeIpv4Egress(fresh) == expected) }
+                        if (n % 2 == 0) sample("split", index) { splitPost() }
+                    }
+                    sample("download", block) {
+                        val url = "https://speed.cloudflare.com/__down?bytes=$BOUNDED_DOWNLOAD_BYTES&nonce=" +
+                            SystemClock.elapsedRealtimeNanos()
+                        val request = Request.Builder().url(url).header("Accept-Encoding", "identity").build()
+                        bulk.newCall(request).execute().use { response ->
+                            check(response.code == 200)
+                            readTransferBody(requireNotNull(response.body).byteStream(), BOUNDED_DOWNLOAD_BYTES)
+                        }
+                    }
+                }
+                assertEquals(expected, observeIpv4Egress(fresh))
+                assertEquals("HEV comparison had failed requests", 0, failures)
+            } finally {
+                pooled.connectionPool.evictAll()
+                fresh.connectionPool.evictAll()
+            }
+        })
     }
 
     @Test
@@ -1220,12 +1304,15 @@ class LiveVpnDeviceTest {
             val targets = G2RayViewModel.discoveryTargets(profiles)
             val discovery = G2RayViewModel.newRouteDiscovery()
             val start = SystemClock.elapsedRealtime()
-            val found = discovery.discover(targets, network)
+            val hints = prefs.edgeHints(targets.keys)
+            val found = discovery.discover(targets, network, hints = hints)
             val elapsed = SystemClock.elapsedRealtime() - start
             check(networks.isCurrent(network))
             val generated = G2RayViewModel.generateRouteCandidates(profiles, found)
             check(generated.all { CodespaceProfileIdentity.matches(it, expected) })
-            val fresh = found.count { item -> item.sources.any { it != "saved" } }
+            val fresh = found.count { item -> item.sources.any { it != "saved" && it != RouteCandidateDiscovery.SOURCE_HINT } }
+            val cached = found.count { RouteCandidateDiscovery.SOURCE_HINT in it.sources }
+            report("event=discovery_hints cached=$cached endpoints=${hints.size}")
             val doh = found.count { item -> item.sources.any { it.endsWith("_doh") || it.startsWith("google_ecs_") } }
             report("event=discovery saved=${profiles.size} targets=${targets.size} candidates=${found.size} " +
                 "fresh=$fresh doh=$doh generated=${generated.size} elapsed_ms=$elapsed")
@@ -1243,7 +1330,11 @@ class LiveVpnDeviceTest {
                     "total=${result.totalSamples} median_ms=${result.medianMs}")
             }
             check(results.first().successfulSamples >= 2) { "Selected route did not pass repeated probes" }
-            check(fresh > 0) { "Only saved addresses were available on this network" }
+            if (args.getString("requireHints") == "true") {
+                check(cached > 0) { "No verified-session hints survived disconnect" }
+            } else {
+                check(fresh > 0) { "Only saved addresses were available on this network" }
+            }
         } finally {
             observer.cancelAndJoin()
             check(selection == repo.activeSelection.value && saved == repo.profiles.value && settings == prefs.readSettings())
@@ -1593,6 +1684,7 @@ class LiveVpnDeviceTest {
                     ContextCompat.startForegroundService(activity, Intent(activity, G2RayVpnService::class.java).apply {
                         action = G2RayVpnService.ACTION_START
                         putExtra(G2RayVpnService.EXTRA_DIAGNOSTIC_SESSION, true)
+                        putExtra(G2RayVpnService.EXTRA_SINGLE_EDGE, comparing)
                         putExtra(G2RayVpnService.EXTRA_RAW_PROFILE_URI, profile.rawUri)
                         putExtra(G2RayVpnService.EXTRA_ACCOUNT_ID, standbyControl?.accountId ?: selection.accountId)
                         putExtra(G2RayVpnService.EXTRA_VPN_ENGINE_MODE, mode.storageValue)

@@ -1,6 +1,8 @@
 package com.g2ray.client.network
 
+import com.g2ray.client.model.G2RayProfile
 import com.g2ray.client.parser.VlessUriParser
+import com.g2ray.client.vpn.SocketProtector
 import java.io.IOException
 import java.net.IDN
 import java.net.Inet4Address
@@ -22,7 +24,21 @@ import okhttp3.Request
 import okhttp3.Response
 import org.json.JSONObject
 
-internal data class RouteEndpoint(val hostname: String, val port: Int)
+internal data class RouteEndpoint(val hostname: String, val port: Int) {
+    fun normalized(): RouteEndpoint? {
+        if (port !in 1..65535) return null
+        return RouteCandidateDiscovery.normalizeHostname(hostname)?.let { RouteEndpoint(it, port) }
+    }
+
+    companion object {
+        fun from(profile: G2RayProfile): RouteEndpoint? {
+            // A numeric dial address uses its TLS identity; a custom front uses its own DNS, not Host.
+            val dial = profile.address.trim()
+            val host = if (SocketProtector.isNumericAddress(dial)) profile.sni else dial
+            return RouteEndpoint(host.orEmpty(), profile.port).normalized()
+        }
+    }
+}
 
 internal data class DiscoveredRouteCandidate(
     val endpoint: RouteEndpoint,
@@ -48,7 +64,8 @@ internal class RouteCandidateDiscovery(
     suspend fun discover(
         targets: Map<RouteEndpoint, List<String>>,
         network: RouteMeasurementContext.Snapshot? = null,
-        maxCandidates: Int = MAX_CANDIDATES
+        maxCandidates: Int = MAX_CANDIDATES,
+        hints: Map<RouteEndpoint, List<String>> = emptyMap()
     ): List<DiscoveredRouteCandidate> = coroutineScope {
         val limit = maxCandidates.coerceIn(1, MAX_CANDIDATES)
         val hosts = targets.keys.mapNotNull { normalizeHostname(it.hostname) }.distinct().take(MAX_HOSTNAMES)
@@ -91,6 +108,7 @@ internal class RouteCandidateDiscovery(
                 if (VlessUriParser.isUsablePublicIpv4(ip)) sources.getOrPut(ip) { linkedSetOf() } += source
             }
             answers[normalizeHostname(endpoint.hostname)].orEmpty().forEach { (ip, source) -> observe(ip, source) }
+            hints[endpoint.normalized()].orEmpty().forEach { observe(it, SOURCE_HINT) }
             saved.forEach { observe(it, SOURCE_EXISTING) }
             sources.entries.take(limit).map { (ip, labels) -> DiscoveredRouteCandidate(endpoint, ip, labels) }
         }
@@ -194,6 +212,7 @@ internal class RouteCandidateDiscovery(
         private const val MAX_DOH_RESPONSE_BYTES = 65_536L
         private const val CLOUDFLARE_DOH = "https://cloudflare-dns.com/dns-query"
         private const val GOOGLE_DOH = "https://dns.google/resolve"
+        const val SOURCE_HINT = "tunnel_hint"
         private const val SOURCE_EXISTING = "saved"
         private const val SOURCE_SYSTEM = "system_dns"
         private const val SOURCE_CLOUDFLARE = "cloudflare_doh"
