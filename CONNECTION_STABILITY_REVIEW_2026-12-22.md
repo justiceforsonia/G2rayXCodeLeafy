@@ -126,6 +126,12 @@ minutes, and apps had to reconnect.
    line. Codespaces are listed from newest to oldest.
 23. **Faster start of a stopped Codespace.** The app asks GitHub to start it beside
    the first route test, and the server opens its port while the engine starts.
+24. **A distant gateway could stay selected.** The phone was once found on a gateway
+   with a connect time of 362 ms, while near ones needed 116 to 130 ms. How it was
+   selected is not known. Two ways were closed: without recent results, backups were
+   tried in the order they were saved, and now they follow the visible list from best
+   to worst. After a switch to a backup the app compares all routes again as soon as
+   the VPN is off. The Optimize button now also selects the best route.
 
 ## Results
 

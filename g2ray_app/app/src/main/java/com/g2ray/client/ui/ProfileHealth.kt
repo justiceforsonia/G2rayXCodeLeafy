@@ -208,7 +208,6 @@ object ProfileHealth {
                 else delay + (performance[profile.id]?.let(::transferCost) ?: unknown)
             }
             .thenByDescending { it.lastDelayTestedAt ?: 0L }
-            .thenBy { it.createdAt }
-            .thenBy { it.id })
+            .thenBy { it.createdAt })
     }
 }

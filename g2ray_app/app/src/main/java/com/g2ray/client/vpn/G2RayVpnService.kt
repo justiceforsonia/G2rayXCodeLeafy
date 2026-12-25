@@ -62,6 +62,7 @@ import com.g2ray.client.network.awaitWakeRetryDelay
 import com.g2ray.client.network.interruptibleDnsLookup
 import com.g2ray.client.parser.VlessUriParser
 import com.g2ray.client.parser.CodespaceProfileIdentity
+import com.g2ray.client.ui.ProfileHealth
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -509,11 +510,16 @@ class G2RayVpnService : VpnService() {
         }
 
         private fun alternativeProfileOrder(
+            profiles: List<StoredG2RayProfile>,
             sessionHealth: Map<String, SessionProfileHealth>,
             networkKey: String?,
             nowMs: Long
-        ): Comparator<StoredG2RayProfile> =
-            compareBy<StoredG2RayProfile> {
+        ): Comparator<StoredG2RayProfile> {
+            // Without a recent result, older ones still tell a near gateway from one on another
+            // continent. This is the order that the user sees in the list.
+            val listed = ProfileHealth.sortForBrowsing(profiles, nowMs, networkKey)
+                .withIndex().associate { (position, profile) -> profile.id to position }
+            return compareBy<StoredG2RayProfile> {
                 sessionHealth[it.rawUri]?.consecutiveFailures ?: 0
             }
                 .thenBy {
@@ -537,7 +543,8 @@ class G2RayVpnService : VpnService() {
                     sessionHealth[it.rawUri]?.lastSuccessLatencyMs
                         ?: persistedRouteScore(it, networkKey, nowMs)
                 }
-                .thenBy { it.createdAt }
+                .thenBy { listed[it.id] }
+        }
 
         internal fun selectAlternativeProfiles(
             profiles: List<StoredG2RayProfile>,
@@ -550,11 +557,9 @@ class G2RayVpnService : VpnService() {
             reserveAlternateTransport: Boolean = true
         ): List<StoredG2RayProfile> {
             if (accountId.isNullOrBlank() || maxCandidates <= 0) return emptyList()
-            val ranked = profiles
-                .asSequence()
-                .filter { it.accountId == accountId && it.rawUri != currentRawUri }
-                .sortedWith(alternativeProfileOrder(sessionHealth, networkKey, nowMs))
-                .toList()
+            val candidates = profiles.filter { it.accountId == accountId && it.rawUri != currentRawUri }
+            val ranked = candidates
+                .sortedWith(alternativeProfileOrder(candidates, sessionHealth, networkKey, nowMs))
 
             val selected = ArrayList<StoredG2RayProfile>(minOf(maxCandidates, ranked.size))
             val selectedIds = HashSet<String>()
@@ -2530,18 +2535,19 @@ class G2RayVpnService : VpnService() {
         // Recovery can change transport, but the live pool cannot. Do not let
         // older templates on the same IPs consume slots before eligibility checks.
         val template = VlessUriParser.transportTemplateKey(selected)
-        val order = alternativeProfileOrder(sessionHealth, networkKey, nowMs)
-        val parsedCandidates = parsedProfilesForAccount(accountId)
+        val compatible = parsedProfilesForAccount(accountId)
             .filter { (stored, parsed) ->
                 stored.rawUri != selected.rawUri && VlessUriParser.transportTemplateKey(parsed) == template
             }
+            .toList()
+        val order = alternativeProfileOrder(compatible.map { it.first }, sessionHealth, networkKey, nowMs)
+        val parsedCandidates = compatible
             // Prefer a backup whose download worked here; a fast small reply proves less.
             .sortedWith(
                 compareByDescending<Pair<StoredG2RayProfile, G2RayProfile>> { (stored, _) ->
                     stored.hasProvenDownload(nowMs, networkKey, PROVEN_DOWNLOAD_MAX_AGE_MS)
                 }.thenBy(order) { it.first }
             )
-            .toList()
         return selectLiveRouteProfiles(
             selected,
             parsedCandidates,
@@ -3456,6 +3462,8 @@ class G2RayVpnService : VpnService() {
                 if (activeStandbyName == null && diagnosticLifecycleToken != lifecycleToken) {
                     rememberLastProfileContext(stored.rawUri, accountId)
                     runCatching { accountRepository.selectProfile(stored.id) }
+                    // Chosen in a hurry: compare all routes again as soon as the VPN is off.
+                    runCatching { vpnPreferences.setLastRouteOptimizationAttemptAt(stored.accountId, 0L) }
                 }
                 return route
             }

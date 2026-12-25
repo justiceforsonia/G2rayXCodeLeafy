@@ -810,6 +810,22 @@ class G2RayVpnServiceTest {
     }
 
     @Test
+    fun withoutRecentResultsTheLastKnownBestRouteIsTheFirstBackup() {
+        val yesterday = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
+        val far = storedProfile("far", "20.0.0.1", 900).copy(createdAt = 1L, lastDelayTestedAt = yesterday)
+        val near = storedProfile("near", "20.0.0.2", 300).copy(createdAt = 2L, lastDelayTestedAt = yesterday)
+        val selected = G2RayVpnService.selectAlternativeProfiles(
+            profiles = listOf(far, near),
+            accountId = "account",
+            currentRawUri = "vless://current@20.0.0.9:443",
+            maxCandidates = 1,
+            networkKey = "test-network"
+        )
+
+        assertEquals(listOf("near"), selected.map { it.id })
+    }
+
+    @Test
     fun preWakeBackupSelectionIsBoundedToOneMeasuredRoute() {
         val selected = G2RayVpnService.selectAlternativeProfiles(
             profiles = listOf(
