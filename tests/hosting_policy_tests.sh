@@ -81,7 +81,12 @@ pass 'Setup idle estimate is scoped, timezone-aware and read-only, including aft
     printf '%s\n' '{"CODESPACE_NAME":"compat-space"}' > "$CODESPACE_ENV_JSON_FILE"
     listener=ready
     visibility=private
-    run_config_sync() { [[ "$1" == status && "$listener" == ready ]]; }
+    run_config_sync() {
+        case "$1" in
+            check-export|enable) [[ "${allow_automatic:-0}" == 1 ]] && printf '%s\n' "$1" >> "$TMP_ROOT/sync-automatic" ;;
+            *) [[ "$1" == status && "$listener" == ready ]] ;;
+        esac
+    }
     run_gh() {
         if [[ "$*" == 'codespace ports forward 8088:0 -c compat-space' ]]; then
             [[ "$G2RAY_GH_TIMEOUT_SEC" == 6 ]] || return 1
@@ -132,6 +137,25 @@ pass 'Setup idle estimate is scoped, timezone-aware and read-only, including aft
     [[ "$visibility" == public ]] || fail 'Public access not confirmed'
     env -u G2RAY_SOURCE_ONLY bash "$POLICY_SCRIPT" --config-sync forget-public >/dev/null
     if config_sync_public_access restore; then fail 'Opt-out ignored'; fi
+
+    # Automatic pairing: a finished export is enough, a disabled service stays disabled.
+    allow_automatic=1
+    CODESPACE_BUNDLE_FILE="$TMP_ROOT/bundle.json"
+    with_file_lock() { shift 2; "$@"; }
+    visibility=private
+    printf '{}' > "$CODESPACE_BUNDLE_FILE"
+    automatic_config_sync || fail 'A disabled service was reported as an error'
+    keep_config_sync_running
+    [[ ! -e "$TMP_ROOT/sync-automatic" && "$visibility" == private ]] || fail 'Automatic pairing ignored the opt-out'
+    rm -f "$DATA_DIR/config-sync.off" "$CODESPACE_BUNDLE_FILE"
+    automatic_config_sync || fail 'A missing export was reported as an error'
+    [[ ! -e "$TMP_ROOT/sync-automatic" ]] || fail 'Automatic pairing started without an export'
+    printf '{}' > "$CODESPACE_BUNDLE_FILE"
+    automatic_config_sync || fail 'Automatic pairing did not start'
+    [[ "$visibility" == public && "$(cat "$DATA_DIR/config-sync.public")" == compat-space:8088 ]] ||
+        fail 'Automatic pairing is not reachable or not restored after a restart'
+    [[ "$(cat "$TMP_ROOT/sync-automatic")" == $'check-export\nenable' ]] || fail 'Automatic pairing skipped a check'
+    config_sync_public_access restore || fail 'Automatic pairing does not survive a restart'
 )
 pass 'Only a verified sync listener on the explicitly opted-in host and port can regain public access'
 
@@ -220,11 +244,11 @@ import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 const root = process.argv[2];
 const config = JSON.parse(readFileSync(root + '/.devcontainer/devcontainer.json', 'utf8'));
-assert.deepEqual(config.forwardPorts, [443, 8443]);
+assert.deepEqual(config.forwardPorts, [443, 8443, 8088]);
 assert.equal(config.postStartCommand, 'bash ./scripts/post-start.sh');
 assert.equal(config.postAttachCommand, 'bash ./g2ray.sh');
 assert.equal(config.otherPortsAttributes, undefined);
-assert.deepEqual(Object.keys(config.portsAttributes).sort(), ['443', '8443']);
+assert.deepEqual(Object.keys(config.portsAttributes).sort(), ['443', '8088', '8443']);
 for (const port of Object.values(config.portsAttributes)) {
   assert.equal(port.visibility, 'public');
   assert.equal(port.onAutoForward, 'silent');

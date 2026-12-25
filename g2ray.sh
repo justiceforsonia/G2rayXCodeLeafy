@@ -20,8 +20,9 @@ print_codespace_setup_checklist() {
         "  [ ] Create a new Codespace; with gh, pass --idle-timeout ${G2RAY_SETUP_IDLE_MINUTES}m." \
         '      The account default applies only to newly created workspaces.' \
         '  [ ] Verify the effective timeout in Recovery / Waker Setup > Setup Checklist.' \
-        '  [ ] Generate a config once, or reuse the saved config on an existing workspace.' \
-        '  [ ] Check the route in Diagnostics; copy the private link for client testing.' \
+        '  [ ] The first start creates the config by itself; option 1 replaces it.' \
+        '  [ ] In the Android app enter only this Codespace name and a GitHub token.' \
+        '  [ ] Check the route in Diagnostics; copy the private link for other clients.' \
         '  [ ] If needed, configure authenticated on-demand wake and test it separately.' \
         '  [ ] Stop the workspace after testing; idle running time still counts toward usage.'
 }
@@ -195,7 +196,11 @@ PORT_FORWARDING_DOMAIN="${PORT_FORWARDING_DOMAIN#http://}"
 PORT_FORWARDING_DOMAIN="${PORT_FORWARDING_DOMAIN%%/*}"
 PORT_FORWARDING_DOMAIN="${PORT_FORWARDING_DOMAIN#.}"
 [[ "$PORT_FORWARDING_DOMAIN" =~ ^[A-Za-z0-9.-]+$ && "$PORT_FORWARDING_DOMAIN" == *.* ]] || PORT_FORWARDING_DOMAIN="app.github.dev"
-DEFAULT_FALLBACK_IPS="${G2RAY_DEFAULT_FALLBACK_IPS:-20.69.79.91 20.85.77.48 20.120.56.11 20.125.70.28 20.90.66.7 20.103.221.187 48.209.130.140 20.207.70.99}"
+DEFAULT_FALLBACK_IPS="${G2RAY_DEFAULT_FALLBACK_IPS:-40.84.90.94 48.211.5.156 57.153.247.10 85.210.196.8 48.209.130.140 172.179.214.14 57.154.62.84 4.213.106.172 20.85.77.48 20.120.56.11 20.90.66.7 20.103.221.187 20.69.79.91 20.207.70.99}"
+# GitHub runs one gateway per region, each under a fixed name, and every one of them
+# reaches every Codespace. Asking for the names finds all current addresses, where
+# asking for the Codespace itself only returns the gateway nearest to the question.
+TUNNEL_GATEWAY_REGIONS="${G2RAY_TUNNEL_GATEWAY_REGIONS-use use2 usw2 usw3 euw eun1 uks1 inc1 asse jpe1 aue aue01 auc1 brs}"
 MAX_FALLBACK_LINKS="${G2RAY_MAX_FALLBACK_LINKS:-30}"
 WS_MAX_FALLBACK_LINKS="${G2RAY_WS_MAX_FALLBACK_LINKS:-3}"
 ROUTE_MONITOR_MAX_CANDIDATES="${G2RAY_ROUTE_MONITOR_MAX_CANDIDATES:-40}"
@@ -1539,6 +1544,15 @@ resolve_dns_provider_ips_with_sources() {
             pids+=("$!")
         done < <(wide_dns_ecs_subnets)
     fi
+    if [[ "$domain" == *.app.github.dev ]]; then
+        local region
+        for region in $TUNNEL_GATEWAY_REGIONS; do
+            [[ "$region" =~ ^[a-z0-9]{2,8}$ ]] || continue
+            ({ json_dns_ips "https://dns.google/resolve?name=v3-${region}.cluster.rel.tunnels.api.visualstudio.com&type=A" || true; } \
+                | awk -v source="gateway_${region}" 'NF {print source "\t" $0}' > "$tmpdir/gateway_${region}") &
+            pids+=("$!")
+        done
+    fi
     ({ curl_remote_ip "$domain" || true; } | awk 'NF {print "remote_http\t" $0}' > "$tmpdir/remote_http") &
     pids+=("$!")
     local pid
@@ -2856,6 +2870,20 @@ force_public_runtime_ports() {
     return "$failed"
 }
 
+# Changing the visibility of a port replaces its registration, which cuts off a phone
+# that is just connecting. An answer without any credentials proves it is public already.
+publish_runtime_ports_if_needed() {
+    local reason="${1:-lifecycle}" code
+    code=$(xhttp_probe_status external)
+    if xhttp_status_usable "$code"; then
+        write_epoch_stamp "$(port_public_stamp_file "$XRAY_PORT")"
+        log_event INFO "port_public already_public reason=${reason} port=${XRAY_PORT}"
+        ensure_optional_ws_port_public force >/dev/null 2>&1
+        return
+    fi
+    force_public_runtime_ports "$reason"
+}
+
 publish_runtime_ports_with_retry() {
     local reason="${1:-startup}" max_attempts="${2:-$PORT_PUBLIC_STARTUP_ATTEMPTS}" delay_sec="${3:-$PORT_PUBLIC_STARTUP_RETRY_SEC}" attempt=1
     [[ "$max_attempts" =~ ^[0-9]+$ && "$max_attempts" -ge 1 ]] || max_attempts=4
@@ -3849,12 +3877,12 @@ supervisor_mobile_checkout_enabled() {
 
 _background_tasks() {
     set +e
-    local health_tick=0 export_tick=0 route_tick=0 version_tick=0
+    local health_tick=0 export_tick=0 route_tick=0 version_tick=0 sync_tick=0
     local mobile_update mobile_repo mobile_sha mobile_identity mobile_receipt mobile_now receipt_retry_at=0
     write_background_supervisor_heartbeat \
         || log_event ERROR "background heartbeat_write_failed phase=startup"
     if [[ -f "$CONFIG_FILE" ]]; then
-        force_public_runtime_ports "supervisor_start" >/dev/null 2>&1 || true
+        publish_runtime_ports_if_needed "supervisor_start" >/dev/null 2>&1 || true
         run_with_deadline "$G2RAY_SUPERVISOR_STATS_TIMEOUT_SEC" save_xray_stats >/dev/null 2>&1 || true
         run_with_deadline "$G2RAY_SUPERVISOR_SELF_HEAL_TIMEOUT_SEC" self_heal_once >/dev/null 2>&1 || true
         refresh_degraded_routes_if_requested >/dev/null 2>&1 || true
@@ -3890,6 +3918,7 @@ _background_tasks() {
             run_with_deadline "$G2RAY_SUPERVISOR_SELF_HEAL_TIMEOUT_SEC" self_heal_once >/dev/null 2>&1 || true
             refresh_degraded_routes_if_requested >/dev/null 2>&1 || true
             save_session_uptime >/dev/null 2>&1 || true
+            (( sync_tick++ % 5 == 0 )) && { run_with_deadline 45 keep_config_sync_running >/dev/null 2>&1 || true; }
         fi
         # GitHub control-plane latency must not defer this tick's tunnel repair.
         if supervisor_mobile_checkout_enabled; then
@@ -4740,7 +4769,8 @@ JSONEOF
 }
 
 generate_config() {
-    with_runtime_lock _generate_config_impl "$@"
+    with_runtime_lock _generate_config_impl "$@" || return
+    (automatic_config_sync </dev/null >/dev/null 2>&1 &)
 }
 
 generate_config_with_feedback() {
@@ -7131,7 +7161,7 @@ _prepare_headless_runtime_impl() {
     refresh_port_domains
 
     if xray_listener_ready; then
-        force_public_runtime_ports "headless_start" >/dev/null 2>&1 \
+        publish_runtime_ports_if_needed "headless_start" >/dev/null 2>&1 \
             || log_event WARN "headless_start reason=${reason} port_public_failed port=${XRAY_PORT}"
         log_event INFO "headless_start reason=${reason} listener_ready action=continue_async"
         return 0
@@ -7139,7 +7169,7 @@ _prepare_headless_runtime_impl() {
 
     log_event WARN "headless_start reason=${reason} listener_unavailable action=start"
     if start_xray >/dev/null 2>&1 && wait_for_port >/dev/null 2>&1 && xray_listener_ready; then
-        force_public_runtime_ports "headless_start" >/dev/null 2>&1 \
+        publish_runtime_ports_if_needed "headless_start" >/dev/null 2>&1 \
             || log_event WARN "headless_start reason=${reason} port_public_failed port=${XRAY_PORT}"
         log_event INFO "headless_start reason=${reason} engine_started action=continue_async"
         return 0
@@ -7503,8 +7533,8 @@ config_sync_visibility() {
             else error("ambiguous sync port") end end'
 }
 
-# A pairing key alone never authorizes forwarding. Bind an explicit opt-in to
-# trusted host metadata, not to the panel's last-known or guessed workspace.
+# The marker binds public access to trusted host metadata, not to the panel's
+# last-known or guessed workspace.
 config_sync_public_access() {
     local action="$1" marker="$DATA_DIR/config-sync.public" name remote_visibility
     [[ "${G2RAY_SYNC_PORT:-8088}" == 8088 && "$G2RAY_CODESPACES_HOST" == 1 ]] || return 1
@@ -7518,8 +7548,9 @@ config_sync_public_access() {
         _atomic_write "$marker" "$name:8088" || return 1
         printf 'Public sync access on 8088 will be restored after successful workspace starts.\n'
     else
-        if [[ "$action" == setup ]]; then
-            [[ -t 0 && -t 1 ]] || return 1
+        if [[ "$action" == setup || "$action" == automatic ]]; then
+            [[ "$action" == automatic || ( -t 0 && -t 1 ) ]] || return 1
+            [[ "$action" == automatic && -e "$DATA_DIR/config-sync.off" ]] && return 1
             run_config_sync check-export || return 1
             run_config_sync enable || return 1
         else
@@ -7543,21 +7574,49 @@ config_sync_public_access() {
             remote_visibility=$(config_sync_visibility) || return 1
             [[ "$remote_visibility" == public ]] || return 1
         fi
-        if [[ "$action" == setup ]]; then
+        if [[ "$action" != restore ]]; then
             run_config_sync status >/dev/null || return 1
             _atomic_write "$marker" "$name:8088" || return 1
+        fi
+        if [[ "$action" == setup ]]; then
             run_config_sync pair || return 1
         fi
+    fi
+}
+
+# The phone pairs itself: it proves with one config link, or with the GitHub token
+# that wakes this workspace, that it belongs to the owner. The service only has to run.
+automatic_config_sync() {
+    [[ "$G2RAY_CODESPACES_HOST" == 1 && "${G2RAY_SYNC_PORT:-8088}" == 8088 ]] || return 0
+    [[ ! -e "$DATA_DIR/config-sync.off" && -s "$CODESPACE_BUNDLE_FILE" ]] || return 0
+    if with_file_lock "$DATA_DIR/config-sync.lock" 30 config_sync_public_access automatic >/dev/null 2>&1; then
+        log_event INFO "config_sync automatic_ready"
+        return 0
+    fi
+    log_event WARN "config_sync automatic_failed action=supervisor_retry"
+    return 1
+}
+
+# Cheap enough for every supervisor tick: GitHub is asked only until the port is public.
+keep_config_sync_running() {
+    [[ "$G2RAY_CODESPACES_HOST" == 1 && ! -e "$DATA_DIR/config-sync.off" ]] || return 0
+    if [[ -s "$DATA_DIR/config-sync.public" && -s "$DATA_DIR/config-sync.key" ]]; then
+        run_config_sync resume >/dev/null 2>&1 || log_event WARN "config_sync resume_failed"
+    else
+        automatic_config_sync
     fi
 }
 
 pair_android_sync() {
     local answer
     [[ -t 0 && -t 1 ]] || { echo "Use a private interactive terminal."; return 1; }
+    echo "The Android app normally pairs itself once it knows this Codespace's name and GitHub token,"
+    echo "or one of its config links. This QR is only needed for a phone that has neither."
     echo "Expose this workspace's read-only config sync on HTTPS port 8088 and restore it after restarts?"
     echo "Anyone with the pairing QR or code can read the VPN credentials. Use a private terminal."
     read -r -p "Type PAIR to proceed, or press Enter to cancel: " answer || return 1
     [[ "$answer" == PAIR ]] || return 0
+    rm -f -- "$DATA_DIR/config-sync.off"
     with_file_lock "$DATA_DIR/config-sync.lock" 30 config_sync_public_access setup || {
         echo "Pairing incomplete. Check the config export, sync status and port 8088 visibility."
         echo "To revoke access run: bash g2ray.sh --config-sync disable, then make port 8088 private."
@@ -7566,12 +7625,31 @@ pair_android_sync() {
 }
 
 config_sync_forget_public() {
+    # Either choice is final: nothing starts or publishes the service again by itself.
+    _atomic_write "$DATA_DIR/config-sync.off" "$1" || return 1
     rm -f -- "$DATA_DIR/config-sync.public" || return 1
     if [[ "$1" == disable ]]; then
         run_config_sync disable
     else
         echo "Public access will not be restored; make the port private separately."
     fi
+}
+
+# A new workspace gets its config at the first start, so that the phone can fetch it
+# without anybody opening the panel. It happens once; later the panel decides.
+automatic_first_setup_due() {
+    [[ "$G2RAY_CODESPACES_HOST" == 1 && "${G2RAY_AUTO_SETUP:-1}" == 1 ]] || return 1
+    [[ ! -e "$CONFIG_FILE" && ! -e "$UUID_FILE" && ! -e "$DATA_DIR/first-setup.done" ]]
+}
+
+automatic_first_setup() {
+    if generate_config >/dev/null 2>&1; then
+        _atomic_write "$DATA_DIR/first-setup.done" "$(date +%s)" || true
+        log_event INFO "first_setup automatic result=ready"
+        return 0
+    fi
+    log_event WARN "first_setup automatic result=failed action=panel"
+    return 1
 }
 
 if [[ "${G2RAY_SOURCE_ONLY:-}" == "1" ]]; then
@@ -7586,8 +7664,14 @@ if [[ "${1:-}" == "--config-sync" ]]; then
             exit 0 ;;
         forget-public|disable)
             with_file_lock "$DATA_DIR/config-sync.lock" 15 config_sync_forget_public "$2"; exit $? ;;
+        automatic)
+            rm -f -- "$DATA_DIR/config-sync.off"
+            if ! automatic_config_sync || [[ ! -s "$DATA_DIR/config-sync.public" ]]; then
+                echo "Automatic pairing is not ready. Generate a config first and check port 8088." >&2; exit 1
+            fi
+            echo "Automatic pairing is ready."; exit 0 ;;
         enable|status|pair|rotate) run_config_sync "$2"; exit $? ;;
-        *) printf '%s\n' 'Usage: bash g2ray.sh --config-sync {enable|status|pair|rotate|disable|remember-public|forget-public}' >&2; exit 2 ;;
+        *) printf '%s\n' 'Usage: bash g2ray.sh --config-sync {automatic|enable|status|pair|rotate|disable|remember-public|forget-public}' >&2; exit 2 ;;
     esac
 fi
 
@@ -7750,6 +7834,9 @@ fi
 
 if [[ "${1:-}" == "--silent-start" ]]; then
     sync_anti_sleep_runtime
+    if automatic_first_setup_due; then
+        automatic_first_setup || true
+    fi
     if [[ ! -f "$CONFIG_FILE" ]]; then
         write_boot_status "no_config" "silent_start" "No config exists yet; open the panel and generate one." "0" "0" \
             || log_event WARN "boot_status nonfatal_write_failed reason=silent_start"
@@ -7766,13 +7853,10 @@ if [[ "${1:-}" == "--silent-start" ]]; then
             start_headless_route_settling_monitor "silent_start" \
                 || log_event WARN "headless_start reason=silent_start route_settle_start_deferred"
         fi
-        if [[ -s "$DATA_DIR/config-sync.key" ]]; then
-            if ! run_config_sync resume; then
-                log_event WARN "config_sync resume_failed"
-            elif [[ -s "$DATA_DIR/config-sync.public" ]]; then
-                with_file_lock "$DATA_DIR/config-sync.lock" 15 config_sync_public_access restore ||
-                    log_event WARN "config_sync public_restore_failed"
-            fi
+        if [[ -e "$DATA_DIR/config-sync.off" && -s "$DATA_DIR/config-sync.key" ]]; then
+            run_config_sync resume || log_event WARN "config_sync resume_failed"
+        else
+            automatic_config_sync || true
         fi
     else
         read -r _boot_code _boot_ms _boot_reason < <(xhttp_probe_metrics external)
@@ -7888,7 +7972,7 @@ while true; do
     echo -e "  ${RED}19)${NC} Toggle WebSocket Fallback ($(echo -e "$_WS_LABEL"))"
     echo -e "  ${RED}20)${NC} Cloudflare WS Front ($(echo -e "$_WS_FRONT_LABEL"))"
     echo -e "  ${RED}21)${NC} XHTTP Link Mode ($(echo -e "$_XHTTP_MODE_LABEL"))"
-    echo -e "  ${RED}22)${NC} Pair Android config sync"
+    echo -e "  ${RED}22)${NC} Android pairing QR ${DIM}(pairing is automatic)${NC}"
     echo -e "  ${RED}49)${NC} Toggle Latency Focus Mode ($(echo -e "$_LATENCY_LABEL"))"
     echo ""
     echo -e "  ${WHITE}${B}● ANALYTICS & TOOLS${NC}"

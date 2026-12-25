@@ -29,9 +29,15 @@
       "protocol": "http",
       "onAutoForward": "silent",
       "visibility": "public"
+    },
+    "8088": {
+      "label": "g2ray-config-sync",
+      "protocol": "http",
+      "onAutoForward": "silent",
+      "visibility": "public"
     }
   },
-  "forwardPorts": [443, 8443],
+  "forwardPorts": [443, 8443, 8088],
   "hostRequirements": {
     "cpus": 2
   },

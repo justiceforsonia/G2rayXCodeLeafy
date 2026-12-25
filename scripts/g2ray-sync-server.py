@@ -1,4 +1,10 @@
-"""Opt-in, read-only loopback export. Port visibility is managed separately."""
+"""Read-only loopback export for the Android app. Port visibility is managed separately.
+
+A request must prove that it belongs to the owner, in one of three ways: the key of
+a pairing QR, a key derived from the UUID that every config link already contains,
+or a GitHub token that GitHub itself accepts for this workspace. The last one lets
+a phone that knows only the token and the workspace name fetch its first configs.
+"""
 import argparse
 import base64
 import hashlib
@@ -13,13 +19,37 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import deque
+import urllib.error
+import urllib.request
+from collections import OrderedDict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import BoundedSemaphore, Lock
 
 MAX_BYTES = 256 * 1024
 TOKEN = re.compile(r"[0-9a-f]{64}")
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,48}[a-z0-9]")
+GITHUB_TOKEN = re.compile(r"[A-Za-z0-9_]{20,255}")
+LINK_UUID = re.compile(r"vless://([0-9a-fA-F-]{36})@")
+OWNER_CACHE_SEC = 600
+
+
+def link_key(uuid, name):
+    # Every link holds this UUID, so its owner may read the other links as well.
+    return hmac.new(uuid.lower().encode(), f"g2ray-config-sync:{name}".encode(), hashlib.sha256).hexdigest()
+
+
+def github_accepts(token, name):
+    """True or False from GitHub, None when it could not be asked."""
+    request = urllib.request.Request(f"https://api.github.com/user/codespaces/{name}", headers={
+        "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "g2ray-config-sync"})
+    try:
+        with urllib.request.urlopen(request, timeout=6) as response:
+            return json.loads(response.read(MAX_BYTES)).get("name") == name
+    except urllib.error.HTTPError as error:
+        return False if error.code in (401, 403, 404) else None
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def read_key(path):
@@ -100,17 +130,37 @@ class ExportHandler(BaseHTTPRequestHandler):
         key = read_key(self.server.key_file)
         if not key:
             return self.reply(503)
-        auth = self.headers.get_all("Authorization", [])
-        if len(auth) != 1 or not hmac.compare_digest(auth[0].encode("latin1"), ("Bearer " + key).encode()):
-            return self.reply(self.server.failed_auth_status())
         try:
             raw = load_bundle(self.server.bundle, self.server.space, self.server.server_port)
         except (OSError, ValueError, RecursionError):
+            raw = None
+        denied = self.denied_status(key, raw)
+        if denied:
+            return self.reply(denied)
+        if raw is None:
             return self.reply(503)
         etag = '"' + hashlib.sha256(raw).hexdigest() + '"'
         if self.headers.get("If-None-Match") == etag:
             return self.reply(304, etag=etag)
         self.reply(200, raw, etag)
+
+    def denied_status(self, key, raw):
+        auth = self.headers.get_all("Authorization", [])
+        if len(auth) == 1:
+            accepted = [key]
+            uuid = LINK_UUID.search(raw.decode()) if raw else None
+            if uuid:
+                accepted.append(link_key(uuid[1], self.server.space))
+            given = auth[0].encode("latin1")
+            if any([hmac.compare_digest(given, ("Bearer " + value).encode()) for value in accepted]):
+                return None
+        tokens = self.headers.get_all("X-Github-Token", [])
+        if len(tokens) != 1 or not GITHUB_TOKEN.fullmatch(tokens[0]):
+            return self.server.failed_auth_status()
+        owner = self.server.owns_workspace(tokens[0])
+        if owner is None:
+            return 503
+        return None if owner else self.server.failed_auth_status()
 
     def do_HEAD(self):
         # Prove possession without sending the pairing key to an unknown listener.
@@ -132,6 +182,7 @@ class ExportServer(ThreadingHTTPServer):
         self.key_file, self.bundle, self.space = key_file, bundle, name
         self.failed = deque(maxlen=10)
         self.failure_lock = Lock()
+        self.owners = OrderedDict()
         self.slots = BoundedSemaphore(4)
         super().__init__(("127.0.0.1", port), ExportHandler)
 
@@ -145,6 +196,25 @@ class ExportServer(ThreadingHTTPServer):
                 return 429
             self.failed.append(now)
             return 401
+
+    def owns_workspace(self, token):
+        # Only a digest of an accepted token stays in memory, and nothing is logged.
+        digest = hashlib.sha256(token.encode()).digest()
+        with self.failure_lock:
+            now = time.monotonic()
+            if now < self.owners.get(digest, 0):
+                return True
+            while self.failed and now - self.failed[0] >= 60:
+                self.failed.popleft()
+            if len(self.failed) >= self.failed.maxlen:
+                return False
+        accepted = github_accepts(token, self.space)
+        if accepted:
+            with self.failure_lock:
+                self.owners[digest] = time.monotonic() + OWNER_CACHE_SEC
+                while len(self.owners) > 4:
+                    self.owners.popitem(last=False)
+        return accepted
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):

@@ -1714,6 +1714,7 @@ test_supervisor_repair_precedes_optional_mobile_update() (
         case "$2" in
             save_xray_stats) echo stats >> "$calls" ;;
             self_heal_once) echo repair >> "$calls" ;;
+            keep_config_sync_running) echo "sync:$1" >> "$calls" ;;
             run_mobile_checkout)
                 echo "update:$1" >> "$calls"
                 printf 'checkout=%040d\n' 1
@@ -1723,7 +1724,7 @@ test_supervisor_repair_precedes_optional_mobile_update() (
         esac
     }
     ( _background_tasks )
-    [[ "$(tail -n 4 "$calls")" == $'heartbeat\nstats\nrepair\nupdate:30' ]] ||
+    [[ "$(tail -n 5 "$calls")" == $'heartbeat\nstats\nrepair\nsync:45\nupdate:30' ]] ||
         fail "optional mobile work ran before liveness, used no deadline, or used failed output"
     pass "supervisor checks liveness before optional bounded mobile update work"
 )
@@ -4349,7 +4350,12 @@ test_headless_start_prepares_listener_without_waiting_for_edge() {
             return 0
         }
         wait_for_xhttp_route_ready() { fail "headless listener preparation must not wait synchronously for the edge"; }
+        local edge_code=200
+        xhttp_probe_status() { [[ "$1" == external ]] || fail "wrong publication check"; printf '%s' "$edge_code"; }
 
+        prepare_headless_runtime "silent_start" >/dev/null || fail "headless startup failed on a public port"
+        [[ "$publish_calls" -eq 0 ]] || fail "headless startup replaced a port registration that phones already use"
+        edge_code=302
         prepare_headless_runtime "silent_start" >/dev/null \
             || fail "headless startup did not accept a locally ready listener"
         [[ "$publish_calls" -eq 1 ]] \
@@ -4358,6 +4364,56 @@ test_headless_start_prepares_listener_without_waiting_for_edge() {
             || fail "headless startup did not record asynchronous route settling"
     )
     pass "headless startup prepares listener without blocking on the edge"
+}
+
+test_regional_gateways_are_candidates_for_codespaces_only() {
+    (
+        reset_runtime_paths
+        curl_remote_ip() { return 0; }
+        getent() { return 1; }
+        dig() { return 1; }
+        G2RAY_WIDE_DNS_DISCOVERY=0
+        TUNNEL_GATEWAY_REGIONS='use2 euw bad;name'
+        json_dns_ips() {
+            printf '%s\n' "$1" >> "$DATA_DIR/asked"
+            case "$1" in
+                *name=v3-use2.cluster.rel.tunnels.api.visualstudio.com*) printf '40.84.90.94\n' ;;
+                *name=v3-euw.cluster.rel.tunnels.api.visualstudio.com*) printf '57.153.247.10\n' ;;
+                *dns.google*behavior-space*) printf '48.211.5.156\n' ;;
+            esac
+        }
+        local rows
+        rows=$(resolve_dns_provider_ips_with_sources behavior-space-443.app.github.dev | sort)
+        [[ "$rows" == $'dns_google\t48.211.5.156\ngateway_euw\t57.153.247.10\ngateway_use2\t40.84.90.94' ]] \
+            || fail "regional gateways are missing from the candidates: $rows"
+        ! grep -Fq 'bad' "$DATA_DIR/asked" || fail "an invalid region reached a DNS request"
+        : > "$DATA_DIR/asked"
+        resolve_dns_provider_ips_with_sources vpn.example.test >/dev/null
+        ! grep -Fq 'cluster.rel' "$DATA_DIR/asked" || fail "a custom domain was mixed with GitHub gateways"
+    )
+    pass "every regional GitHub gateway is a route candidate"
+}
+
+test_first_start_creates_one_config_and_keeps_later_choices() {
+    (
+        reset_runtime_paths
+        rm -f "$CONFIG_FILE" "$UUID_FILE"
+        local created=0 result=1
+        generate_config() { created=$((created + 1)); return "$result"; }
+        automatic_first_setup_due || fail "a new Codespace would wait for the panel"
+        if automatic_first_setup; then fail "a failed first setup was reported as ready"; fi
+        automatic_first_setup_due || fail "a failed first setup is never tried again"
+        result=0
+        automatic_first_setup || fail "first setup did not finish"
+        ! automatic_first_setup_due || fail "a deleted config would come back by itself"
+        rm -f "$DATA_DIR/first-setup.done"
+        printf 'known\n' > "$UUID_FILE"
+        ! automatic_first_setup_due || fail "an existing workspace would get another identity"
+        rm -f "$UUID_FILE"
+        if G2RAY_AUTO_SETUP=0 automatic_first_setup_due; then fail "the opt-out was ignored"; fi
+        [[ "$created" -eq 2 ]] || fail "unexpected number of configs: $created"
+    )
+    pass "the first start creates one config without the panel"
 }
 
 test_generate_config_feedback_preserves_failure_status() {
@@ -6069,6 +6125,8 @@ test_xhttp_config_path_is_cached_by_config_content
 test_boot_status_helpers_record_silent_start_result
 test_boot_status_reports_state_write_failure
 test_generate_config_replaces_stale_no_config_boot_status
+test_regional_gateways_are_candidates_for_codespaces_only
+test_first_start_creates_one_config_and_keeps_later_choices
 test_generate_config_keeps_success_when_boot_status_write_fails
 test_generated_and_upgraded_configs_do_not_block_page_assets_as_ads
 test_existing_config_upgrade_preserves_uuid_and_safe_handshake_floor

@@ -9,7 +9,7 @@ import tempfile
 import time
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 SPEC = importlib.util.spec_from_file_location(
     "g2ray_sync", Path(__file__).resolve().parents[1] / "scripts" / "g2ray-sync-server.py"
@@ -143,6 +143,73 @@ class SyncServerTest(unittest.TestCase):
             self.assertEqual(body, b"")
         self.assertEqual(len(self.server.failed), 10)
         self.assertEqual(self.request()[0], 200)
+
+    def get(self, headers):
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=2)
+        try:
+            conn.request("GET", "/v1/sync", headers=headers)
+            res = conn.getresponse()
+            return res.status, res.read()
+        finally:
+            conn.close()
+
+    def test_one_link_of_the_workspace_opens_the_other_links(self):
+        uuid = "0A1B2C3D-0000-4000-8000-00000000abcd"
+        self.obj["configs"] = [f"vless://{uuid}@192.0.2.1:443#a", f"vless://{uuid}@192.0.2.2:443#b"]
+        self.bundle.write_text(json.dumps(self.obj))
+        # The phone computes the same value in SyncPair.fromLink.
+        key = sync.link_key(uuid, "demo-space")
+        self.assertEqual(key, "d267a76d977a00439354752d156feabf76d85de9a8fde98d2a0318300c356af3")
+        self.assertEqual(self.get({"Authorization": "Bearer " + key})[0], 200)
+        self.assertEqual(self.get({"Authorization": "Bearer " + sync.link_key(uuid, "other-space")})[0], 401)
+        # A regenerated config has another UUID, so an old link stops opening it.
+        self.obj["configs"] = ["vless://11111111-0000-4000-8000-000000000000@192.0.2.1:443#a"]
+        self.bundle.write_text(json.dumps(self.obj))
+        self.assertEqual(self.get({"Authorization": "Bearer " + key})[0], 401)
+
+    def test_owner_token_is_checked_by_github_once_and_never_kept(self):
+        token, asked = "gho_" + "a" * 36, []
+
+        def github(value, name):
+            asked.append((value, name))
+            return value == token
+
+        with patch.object(sync, "github_accepts", side_effect=github):
+            for _ in range(3):
+                self.assertEqual(self.get({"X-Github-Token": token})[0], 200)
+            self.assertEqual(asked, [(token, "demo-space")])
+            self.assertNotIn(token, repr(self.server.owners))
+            self.assertEqual(self.get({"X-Github-Token": "gho_" + "b" * 36})[0], 401)
+            for bad in ("short", "x" * 300, "gho_" + "c" * 30 + "!"):
+                self.assertEqual(self.get({"X-Github-Token": bad})[0], 401)
+            self.assertEqual(len(asked), 2)
+            for _ in range(8):
+                self.get({})
+            # Guessing must not turn this workspace into a stream of GitHub requests.
+            self.assertEqual(self.get({"X-Github-Token": "gho_" + "d" * 36})[0], 429)
+            self.assertEqual(len(asked), 2)
+            self.assertEqual(self.get({"X-Github-Token": token})[0], 200)
+
+    def test_unreachable_github_is_not_a_rejected_owner(self):
+        with patch.object(sync, "github_accepts", return_value=None):
+            self.assertEqual(self.get({"X-Github-Token": "gho_" + "a" * 36})[0], 503)
+        self.assertEqual(len(self.server.failed), 0)
+
+    def test_github_answers_are_read_strictly(self):
+        def answer(value):
+            response = MagicMock()
+            response.__enter__.return_value.read.return_value = value
+            return response
+
+        for value, expected in ((b'{"name":"demo-space"}', True), (b'{"name":"other"}', False), (b"[]", None), (b"<", None)):
+            with patch.object(sync.urllib.request, "urlopen", return_value=answer(value)):
+                self.assertIs(sync.github_accepts("t", "demo-space"), expected)
+        for code, expected in ((401, False), (403, False), (404, False), (429, None), (502, None)):
+            error = sync.urllib.error.HTTPError("u", code, "", {}, None)
+            with patch.object(sync.urllib.request, "urlopen", side_effect=error):
+                self.assertIs(sync.github_accepts("t", "demo-space"), expected)
+        with patch.object(sync.urllib.request, "urlopen", side_effect=TimeoutError()):
+            self.assertIsNone(sync.github_accepts("t", "demo-space"))
 
     def test_explicit_websocket_port_is_preserved_and_validated(self):
         self.bundle.write_text(json.dumps(dict(self.obj, ws_port=9443)))

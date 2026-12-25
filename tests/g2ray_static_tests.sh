@@ -224,7 +224,7 @@ test_interactive_route_refreshes_are_bounded() {
 test_supervisor_handles_resume_and_stale_code() {
     grep_fixed 'force_public_runtime_ports()' "$SCRIPT" \
         || fail 'supervisor has no lifecycle public-port reassertion helper'
-    grep_fixed 'force_public_runtime_ports "supervisor_start"' "$SCRIPT" \
+    grep_fixed 'publish_runtime_ports_if_needed "supervisor_start"' "$SCRIPT" \
         || fail 'background supervisor does not force public ports on startup/resume'
     grep_fixed 'supervisor_reexec_if_stale()' "$SCRIPT" \
         || fail 'background supervisor cannot re-exec when the script changes on disk'
@@ -522,7 +522,7 @@ test_generated_links_include_domain_and_ip_variants() {
         || fail 'script does not allow manually supplied fallback IPs'
     grep_fixed 'DEFAULT_FALLBACK_IPS=' "$SCRIPT" \
         || fail 'script does not provide built-in fallback IPs for DNS-blocked networks'
-    for ip in 20.69.79.91 20.85.77.48 20.120.56.11 20.125.70.28 20.90.66.7 20.103.221.187 48.209.130.140 20.207.70.99; do
+    for ip in 40.84.90.94 48.211.5.156 57.153.247.10 85.210.196.8 48.209.130.140 172.179.214.14 57.154.62.84 4.213.106.172 20.85.77.48 20.120.56.11 20.90.66.7 20.103.221.187 20.69.79.91 20.207.70.99; do
         grep_fixed "$ip" "$SCRIPT" \
             || fail "script does not include observed Codespaces fallback IP $ip"
     done
