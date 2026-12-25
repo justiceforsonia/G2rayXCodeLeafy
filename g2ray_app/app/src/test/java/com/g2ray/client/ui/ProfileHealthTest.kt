@@ -226,6 +226,23 @@ class ProfileHealthTest {
     }
 
     @Test
+    fun theListRanksByTheDelayOfOpenConnections() {
+        val now = 10_000_000L
+        fun row(id: String, delay: Long, edge: Long?) = profile(now, 3, 3).copy(
+            id = id, lastDelayMs = delay, lastDelayP95Ms = delay, lastDelayJitterMs = 0L, lastEdgeMs = edge
+        )
+        val american = row("american", 960L, 188L)
+        val european = row("european", 940L, 104L)
+        assertEquals(listOf("american", "european"),
+            ProfileHealth.sortForBrowsing(listOf(european, american), now, networkKey).map { it.id })
+        assertEquals("960 ms (worst of 3: 960 ms)",
+            ProfileHealth.delayLabel(ProfileHealth.displayDelay(american, null, now, networkKey)))
+        assertEquals(584L, ProfileHealth.warmDelay(960L, 188L))
+        assertEquals("an impossible connect time must not win", 100L, ProfileHealth.warmDelay(400L, 300L))
+        assertEquals(400L, ProfileHealth.warmDelay(400L, null))
+    }
+
+    @Test
     fun olderResultsStayReadableWithTheirAge() {
         val now = 10_000_000_000L
         val old = profile(now - 25 * 60_000L, 3, 3)

@@ -27,5 +27,7 @@ data class StoredG2RayProfile(
     val lastThroughputTestedAt: Long? = null,
     val lastThroughputError: String? = null,
     val lastDelayNetworkKey: String? = null,
-    val lastThroughputNetworkKey: String? = null
+    val lastThroughputNetworkKey: String? = null,
+    /** Plain connect time to the gateway, measured together with [lastDelayMs]. */
+    val lastEdgeMs: Long? = null
 )

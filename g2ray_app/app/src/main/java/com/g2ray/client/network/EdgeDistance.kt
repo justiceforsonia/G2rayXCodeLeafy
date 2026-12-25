@@ -14,10 +14,10 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /**
- * Time of a plain TCP connect from this phone to each edge. A small request through
- * the tunnel takes about equally long over every edge, because the whole way stays
- * the same. But the phone's own provider carries the part up to the edge, and there
- * packets get lost, which costs more the longer that part is.
+ * Time of a plain TCP connect from this phone to each edge. It finds the edges that this
+ * network reaches at all, and it is the part of a delay test that the running VPN saves:
+ * its connections to the edge are already open. The nearest edge is not always the best,
+ * because the way from there to the Codespace counts as well.
  *
  * Mobile carriers send connections over different paths, chosen by the port numbers.
  * One path can be 100 ms longer, so every edge gets several attempts. The core opens

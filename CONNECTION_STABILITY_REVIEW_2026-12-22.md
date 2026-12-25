@@ -132,6 +132,12 @@ minutes, and apps had to reconnect.
    tried in the order they were saved, and now they follow the visible list from best
    to worst. After a switch to a backup the app compares all routes again as soon as
    the VPN is off. The Optimize button now also selects the best route.
+25. **Routes were ranked by cold connections.** A delay test opens a new connection to
+   the gateway, two round trips that the running VPN does not pay, because it keeps
+   connections open. This favoured near gateways, and item 18 even added the distance
+   as a cost. With item 21 the long way to an American gateway no longer loses
+   downloads, so the ranking now subtracts those two round trips. The selection, the
+   list and the backups all use the same value.
 
 ## Results
 
@@ -282,6 +288,17 @@ Codespace, each round with new connections and three downloads at once:
 | Downloads below 0.5 Mbit/s | 5 of 33 | 0 of 33 |
 | Slowest download | 0.1 Mbit/s | 2.3 Mbit/s |
 | Slowest small request | 1.08 s | 0.43 s |
+
+Six gateways in turn, new core, connections already open, 12 requests and 4 downloads each:
+
+| Entry point | Small request | HTTPS page: middle, slowest | Downloads |
+| --- | --- | --- | --- |
+| US, three gateways | 0.25 to 0.30 s | 0.53 to 0.63 s, 0.67 s | 2.4 to 3.2 Mbit/s |
+| UK and Western Europe, three gateways | 0.36 to 0.45 s | 0.79 to 0.89 s, 1.53 s | 2.4 to 3.2 Mbit/s |
+
+So the advice in the previous section, a European entry for an American server, no
+longer holds with this core. Subtracting two connect times from the old cold results
+predicts 0.58 and 0.84 s, close to what was measured.
 
 That the carrier uses two paths is a conclusion from these numbers. It was measured
 on one phone, one carrier and one evening.

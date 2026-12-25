@@ -702,6 +702,13 @@ class AccountRepositoryTest {
         val repo2 = AccountRepository(store)
         val reloaded = repo2.profiles.value.single()
         assertEquals(87L, reloaded.lastDelayMs)
+        // The connect time is saved, kept by a test without one, and dropped on another network.
+        fun edge(update: Long?, network: String?): Long? {
+            val repo = AccountRepository(store)
+            repo.recordProfileDelays(listOf(ProfileDelayUpdate(profile.id, true, 87, null, networkKey = network, edgeMs = update)))
+            return AccountRepository(store).profiles.value.single().lastEdgeMs
+        }
+        assertEquals(listOf(40L, 40L, null), listOf(edge(40L, "a"), edge(null, "a"), edge(null, "b")))
         assertEquals(120L, reloaded.lastDelayP95Ms)
         assertEquals(11L, reloaded.lastDelayJitterMs)
         assertEquals(3, reloaded.lastDelaySuccessfulSamples)

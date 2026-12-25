@@ -800,7 +800,7 @@ class G2RayVpnService : VpnService() {
             val p95 = profile.lastDelayP95Ms?.takeIf { it in median..60_000L } ?: median
             val tailPenalty = (p95 - median) / 2L
             val jitterPenalty = profile.lastDelayJitterMs?.takeIf { it in 0..60_000L } ?: 0L
-            return median + tailPenalty + jitterPenalty
+            return ProfileHealth.warmDelay(median, profile.lastEdgeMs) + tailPenalty + jitterPenalty
         }
 
         internal fun persistedRouteMeasurementFresh(

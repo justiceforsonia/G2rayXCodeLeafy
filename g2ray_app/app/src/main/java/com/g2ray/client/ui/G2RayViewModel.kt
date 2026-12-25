@@ -414,9 +414,12 @@ class G2RayViewModel internal constructor(
          * close to the best route of this scan. The list then offers real alternatives, not every edge.
          */
         internal fun generatedRoutesToKeep(
-            measured: List<Triple<G2RayProfile, XrayDelaySummary, Boolean>>
+            measured: List<Triple<G2RayProfile, XrayDelaySummary, Boolean>>,
+            edgeDistances: Map<String, Long> = emptyMap()
         ): List<G2RayProfile> {
-            val scored = measured.map { it to routeOptimizationScore(it.second, it.first.transport) }
+            val scored = measured.map {
+                it to routeOptimizationScore(it.second, it.first.transport, edgeMs = edgeMs(it.first, edgeDistances))
+            }
                 .filter { it.second != Long.MAX_VALUE }.sortedBy { it.second }
             val best = scored.firstOrNull()?.second ?: return emptyList()
             return scored.filter { (route, score) ->
@@ -431,7 +434,7 @@ class G2RayViewModel internal constructor(
             ranked.firstOrNull { it.transport != selected.transport }.let(::listOfNotNull) + ranked)
             .distinctBy(VlessUriParser::semanticRouteKey).take(3)
 
-        /** The nearest edges must be confirmed as well: delay alone does not show their better downloads. */
+        /** The nearest edges are confirmed as well: on some networks a long way to the edge loses downloads. */
         internal fun optimizationConfirmationCandidates(
             selected: G2RayProfile?,
             measured: List<Pair<G2RayProfile, XrayDelaySummary>>,
@@ -439,7 +442,9 @@ class G2RayViewModel internal constructor(
         ): List<G2RayProfile> {
             val ranked = measured.filter { (_, summary) ->
                 summary.success && summary.medianMs?.let { it in 1..9999 } == true
-            }.sortedBy { (profile, summary) -> routeOptimizationScore(summary, profile.transport) }
+            }.sortedBy { (profile, summary) ->
+                routeOptimizationScore(summary, profile.transport, edgeMs = edgeMs(profile, edgeDistances))
+            }
                 .map { it.first }
             val first = selected?.takeIf { current ->
                 ranked.any { VlessUriParser.semanticRouteKey(it) == VlessUriParser.semanticRouteKey(current) }
@@ -458,7 +463,9 @@ class G2RayViewModel internal constructor(
             val byDelay = routes.sortedWith(
                 compareBy<Triple<StoredG2RayProfile, G2RayProfile, XrayDelaySummary>> {
                     if (it.first.id == selectedId) 0 else 1
-                }.thenBy { (_, profile, summary) -> routeOptimizationScore(summary, profile.transport) }
+                }.thenBy { (_, profile, summary) ->
+                    routeOptimizationScore(summary, profile.transport, edgeMs = edgeMs(profile, edgeDistances))
+                }
             )
             val selected = byDelay.filter { it.first.id == selectedId }
             val nearest = byDelay.filter { it.first.id != selectedId && EdgeDistance.key(it.second) in edgeDistances }
@@ -622,16 +629,21 @@ class G2RayViewModel internal constructor(
             }
         }
 
+        /** Connect time to the gateway of this route. A host name can lead to any, so it gets the nearest. */
+        internal fun edgeMs(profile: G2RayProfile, edgeDistances: Map<String, Long>): Long? =
+            edgeDistances[EdgeDistance.key(profile)] ?: edgeDistances.values.minOrNull()
+
         private fun routeOptimizationScore(
             summary: XrayDelaySummary,
             transport: Transport,
-            performance: RoutePerformanceSummary? = null
+            performance: RoutePerformanceSummary? = null,
+            edgeMs: Long? = null
         ): Long {
             val median = summary.medianMs?.takeIf { summary.success && it in 1..9999 }
                 ?: return Long.MAX_VALUE
             val deprecatedTransportPenalty = if (transport == Transport.WS) 20L else 0L
             return ProfileHealth.responseCost(median, summary.p95Ms, summary.jitterMs,
-                summary.successfulSamples, summary.totalSamples) + deprecatedTransportPenalty +
+                summary.successfulSamples, summary.totalSamples, edgeMs) + deprecatedTransportPenalty +
                 ProfileHealth.transferCost(performance)
         }
 
@@ -639,10 +651,11 @@ class G2RayViewModel internal constructor(
             summary: XrayDelaySummary,
             transport: Transport,
             performance: RoutePerformanceSummary?,
-            hasPerformanceEvidence: Boolean
+            hasPerformanceEvidence: Boolean,
+            edgeMs: Long? = null
         ): Long {
             if (!routeIsConfirmed(summary)) return Long.MAX_VALUE
-            val score = routeOptimizationScore(summary, transport, performance)
+            val score = routeOptimizationScore(summary, transport, performance, edgeMs)
             if (score == Long.MAX_VALUE) return score
             return score + if (hasPerformanceEvidence && performance?.success != true) {
                 ProfileHealth.UNKNOWN_TRANSFER_PENALTY_MS
@@ -678,15 +691,11 @@ class G2RayViewModel internal constructor(
                     it.xhttpExtraJson?.let { json -> org.json.JSONObject(json).has("scMaxEachPostBytes") } == true &&
                     (!hasEvidence || (transfers[selectedId]?.uploadBps ?: 0L) > 0L)
             }?.let { VlessUriParser.semanticRouteKey(it.copy(xhttpExtraJson = null)) }
-            // Every new connection to an edge pays two round trips there, for TCP and TLS.
-            val farthest = edgeDistances.values.maxOrNull() ?: 0L
-            fun score(route: Triple<StoredG2RayProfile, G2RayProfile, XrayDelaySummary>): Long {
-                val score = routeOptimizationComparisonScore(
-                    route.third, route.second.transport, transfers[route.first.id], hasEvidence
+            fun score(route: Triple<StoredG2RayProfile, G2RayProfile, XrayDelaySummary>): Long =
+                routeOptimizationComparisonScore(
+                    route.third, route.second.transport, transfers[route.first.id], hasEvidence,
+                    edgeMs(route.second, edgeDistances)
                 )
-                return if (score == Long.MAX_VALUE) score else
-                    score + 2 * (edgeDistances[EdgeDistance.key(route.second)] ?: farthest)
-            }
             val best = confirmed.asSequence()
                 .filterNot { failed(it.first) }
                 .filterNot { (stored, profile, _) ->
@@ -2122,7 +2131,7 @@ class G2RayViewModel internal constructor(
 
         val generatedSuccesses = generatedRoutesToKeep(measured.map { (probe, summary) ->
             Triple(probe.profile, summary, probe.generated)
-        })
+        }, edgeDistances)
         val idsBeforeImport = repository.profiles.value.mapTo(hashSetOf()) { it.id }
         val importedGenerated = withContext(Dispatchers.IO) {
             checkMeasurementNetwork(measurement)
@@ -2183,7 +2192,7 @@ class G2RayViewModel internal constructor(
             }
         }
 
-        val updates = measuredStored.mapNotNull { (stored, _, summary) ->
+        val updates = measuredStored.mapNotNull { (stored, profile, summary) ->
             val delayMs = summary.medianMs?.takeIf { summary.success && it in 1..9999 }
             val performance = measuredPerformance[stored.id]
             val preserveFreshAccurateHistory = summary.totalSamples < 3 && delayMs != null &&
@@ -2209,7 +2218,8 @@ class G2RayViewModel internal constructor(
                 throughputTestedAt = measuredPerformanceAt[stored.id],
                 throughputError = performance?.error,
                 delayTestedAt = if (preserveFreshAccurateHistory) stored.lastDelayTestedAt else delayMeasuredAt,
-                networkKey = networkKey
+                networkKey = networkKey,
+                edgeMs = edgeMs(profile, edgeDistances)
             )
         } + invalidProfiles.map { profile ->
             ProfileDelayUpdate(

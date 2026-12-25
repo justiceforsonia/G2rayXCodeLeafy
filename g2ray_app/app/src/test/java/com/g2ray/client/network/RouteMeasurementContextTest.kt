@@ -274,7 +274,7 @@ class RouteMeasurementContextTest {
     @Test
     fun optimizerConfirmsTheNearestDiscoveryAlthoughItsPingIsSlower() = runBlocking {
         exerciseOptimization(listOf(70L, 80L, 90L), expectSecondary = true, addDiscovery = true,
-            distances = mapOf("20.85.77.49:443" to 100L, "20.85.77.48:443" to 180L))
+            distances = mapOf("20.85.77.49:443" to 10L, "20.85.77.48:443" to 18L))
     }
 
     @Test

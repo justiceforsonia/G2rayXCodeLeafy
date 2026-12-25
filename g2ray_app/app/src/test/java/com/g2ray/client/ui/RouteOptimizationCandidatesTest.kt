@@ -147,7 +147,8 @@ class RouteOptimizationCandidatesTest {
     }
 
     // Measured on 25 December: server in the USA, phone line in Iran. "1" and "2" are
-    // American edges, "3" and "4" European ones. Small requests take equally long.
+    // American edges, "3" and "4" European ones. These cold tests take about equally long, but over
+    // open connections a page took 0.53 s through American and 0.84 s through European edges.
     private val overseas = listOf(measured("1", 960), measured("2", 990), measured("3", 1050), measured("4", 1060))
     private val distances = mapOf("20.85.77.1:443" to 188L, "20.85.77.2:443" to 185L,
         "20.85.77.3:443" to 104L, "20.85.77.4:443" to 118L)
@@ -156,7 +157,7 @@ class RouteOptimizationCandidatesTest {
     fun theNearestEdgeIsConfirmedAndItsDownloadIsTested() {
         val quick = overseas.map { it.second to it.third }
         val confirmed = G2RayViewModel.optimizationConfirmationCandidates(overseas[0].second, quick, distances)
-        assertEquals(listOf("1", "2", "3", "4"), confirmed.map { it.address.substringAfterLast('.') })
+        assertEquals(listOf("1", "2", "4", "3"), confirmed.map { it.address.substringAfterLast('.') })
         assertTrue(confirmed.size <= 5)
         assertEquals(listOf("1", "3", "2", "4"),
             G2RayViewModel.transferTestOrder(overseas, "1", distances).map { it.first.id })
@@ -167,17 +168,25 @@ class RouteOptimizationCandidatesTest {
     }
 
     @Test
-    fun aNearEdgeReplacesADistantOneThatLosesDownloadsOrWasOnlyLucky() {
+    fun theShortestWholeWayWinsUnlessItsDownloadsAreWorse() {
         fun choice(selected: String, samples: Map<String, RoutePerformanceSummary>) = G2RayViewModel.automaticRouteChoice(
             overseas, selected, Transport.XHTTP, samples, 10_000, "cell", distances
         )?.id
         val near = RoutePerformanceSummary(true, 1_200_000, 300_000)
-        val lucky = RoutePerformanceSummary(true, 700_000, 300_000)
+        val slow = RoutePerformanceSummary(true, 400_000, 100_000)
         val failed = RoutePerformanceSummary(false, error = "Timed out")
         assertEquals("3", choice("1", mapOf("1" to failed, "2" to failed, "3" to near)))
-        assertEquals("3", choice("1", mapOf("1" to lucky, "2" to failed, "3" to near)))
-        assertEquals("3", choice("3", mapOf("1" to lucky, "2" to lucky, "3" to near)))
+        assertEquals("3", choice("1", mapOf("1" to slow, "2" to failed, "3" to near)))
+        assertEquals("3", choice("3", mapOf("1" to slow, "2" to slow, "3" to near)))
         assertEquals("1", choice("1", mapOf("1" to near, "3" to failed)))
+        assertEquals("1", choice("3", mapOf("1" to near, "2" to near, "3" to near)))
+    }
+
+    @Test
+    fun aHostNameGetsTheNearestConnectTimeAndUnmeasuredEdgesChangeNothing() {
+        assertEquals(188L, G2RayViewModel.edgeMs(overseas[0].second, distances))
+        assertEquals(104L, G2RayViewModel.edgeMs(profile("xhttp", "demo-443.app.github.dev"), distances))
+        assertNull(G2RayViewModel.edgeMs(overseas[0].second, emptyMap()))
     }
 
     @Test
