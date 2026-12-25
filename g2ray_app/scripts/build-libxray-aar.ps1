@@ -22,6 +22,7 @@ $XrayXhttpWarmTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_warm_test.go
 $XrayXhttpResumeTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_resume_test.go"
 $XrayXhttpSilenceTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_silence_test.go"
 $XrayXhttpStalledTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_stalled_test.go"
+$XrayXhttpRaceTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_race_test.go"
 $XrayRouteChoiceTests = Join-Path $PSScriptRoot "fixtures\g2ray_route_choice_test.go"
 $XrayTunQuicTests = Join-Path $PSScriptRoot "fixtures\g2ray_tun_quic_test.go"
 $XrayXhttpDialTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_dial_regression_test.go"
@@ -84,7 +85,7 @@ foreach ($inputFile in @($XrayXhttpPatch, $XrayXhttpClosePatch, $XrayXhttpTests,
         throw "A required XHTTP patch or regression fixture is missing: '$inputFile'."
     }
 }
-foreach ($inputFile in @($XrayResponsivenessPatch, $XrayXhttpFramesTests, $XrayXhttpWarmTests, $XrayXhttpResumeTests, $XrayXhttpSilenceTests, $XrayXhttpStalledTests, $XrayTunQuicTests)) {
+foreach ($inputFile in @($XrayResponsivenessPatch, $XrayXhttpFramesTests, $XrayXhttpWarmTests, $XrayXhttpResumeTests, $XrayXhttpSilenceTests, $XrayXhttpStalledTests, $XrayXhttpRaceTests, $XrayTunQuicTests)) {
     if (-not (Test-Path -LiteralPath $inputFile -PathType Leaf)) {
         throw "A required responsiveness patch or regression fixture is missing: '$inputFile'."
     }
@@ -227,6 +228,7 @@ Copy-Item -LiteralPath $XrayXhttpWarmTests -Destination (Join-Path $xrayCoreDir 
 Copy-Item -LiteralPath $XrayXhttpResumeTests -Destination (Join-Path $xrayCoreDir "transport\internet\splithttp\g2ray_xhttp_resume_test.go")
 Copy-Item -LiteralPath $XrayXhttpSilenceTests -Destination (Join-Path $xrayCoreDir "transport\internet\splithttp\g2ray_xhttp_silence_test.go")
 Copy-Item -LiteralPath $XrayXhttpStalledTests -Destination (Join-Path $xrayCoreDir "transport\internet\splithttp\g2ray_xhttp_stalled_test.go")
+Copy-Item -LiteralPath $XrayXhttpRaceTests -Destination (Join-Path $xrayCoreDir "transport\internet\splithttp\g2ray_xhttp_race_test.go")
 Copy-Item -LiteralPath $XrayRouteChoiceTests -Destination (Join-Path $xrayCoreDir "app\router\g2ray_route_choice_test.go")
 Copy-Item -LiteralPath $XrayTunQuicTests -Destination (Join-Path $xrayCoreDir "proxy\tun\g2ray_tun_quic_test.go")
 Copy-Item -LiteralPath $XrayVlessXhttpTests -Destination (Join-Path $xrayCoreDir "proxy\vless\outbound\g2ray_vless_xhttp_cancel_test.go")

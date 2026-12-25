@@ -207,6 +207,37 @@ class ProfileHealthTest {
     }
 
     @Test
+    fun onASlowNetworkAnUnmeasuredDownloadDoesNotBeatAMeasuredOne() {
+        val now = 10_000_000L
+        fun row(id: String, delay: Long, rate: Long?) = profile(now, 3, 3).copy(
+            id = id, lastDelayMs = delay, lastDelayP95Ms = delay, lastDelayJitterMs = 0L,
+            lastDownloadBps = rate, lastUploadBps = rate, lastThroughputTestedAt = rate?.let { now },
+            lastThroughputNetworkKey = rate?.let { networkKey }
+        )
+        val fast = row("fast", 1_200L, 250_000L)
+        val slow = row("slow", 1_200L, 80_000L)
+        val unknown = row("unknown", 1_250L, null)
+        assertEquals(listOf("fast", "unknown", "slow"),
+            ProfileHealth.sortForBrowsing(listOf(slow, unknown, fast), now, networkKey).map { it.id })
+        // Two slow samples show that the network is slow, not that both routes are worse than an untried one.
+        val alsoSlow = row("also-slow", 1_100L, 80_000L)
+        assertEquals(listOf("also-slow", "slow", "unknown"),
+            ProfileHealth.sortForBrowsing(listOf(unknown, slow, alsoSlow), now, networkKey).map { it.id })
+    }
+
+    @Test
+    fun olderResultsStayReadableWithTheirAge() {
+        val now = 10_000_000_000L
+        val old = profile(now - 25 * 60_000L, 3, 3)
+        assertEquals("last result 100 ms, 25 min ago", ProfileHealth.lastResultLabel(old, networkKey, now))
+        assertEquals("last result 100 ms, 25 min ago, other connection",
+            ProfileHealth.lastResultLabel(old, "network-b", now))
+        assertEquals("last result 100 ms, 3 h ago",
+            ProfileHealth.lastResultLabel(old.copy(lastDelayTestedAt = now - 3 * 3_600_000L), networkKey, now))
+        assertEquals(null, ProfileHealth.lastResultLabel(old.copy(lastDelayMs = null), networkKey, now))
+    }
+
+    @Test
     fun anotherNetworksFreshSuccessIsRetainedButNeverRankedOrDisplayedAsCurrent() {
         val now = 1_000_000L
         val stored = profile(now, 3, 3)

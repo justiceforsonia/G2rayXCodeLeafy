@@ -55,6 +55,22 @@ object ProfileHealth {
         else -> "Not tested"
     }
 
+    /** The list keeps its order from older results, so it also shows them, with their age. */
+    fun lastResultLabel(
+        profile: StoredG2RayProfile, networkKey: String?, now: Long = System.currentTimeMillis()
+    ): String? {
+        val testedAt = profile.lastDelayTestedAt ?: return null
+        val delay = profile.lastDelayMs?.takeIf { it in 1L..9_999L } ?: return null
+        val minutes = (now - testedAt).takeIf { it >= 0 }?.div(60_000L) ?: return null
+        val age = when {
+            minutes < 60 -> "$minutes min"
+            minutes < 48 * 60 -> "${minutes / 60} h"
+            else -> "${minutes / (24 * 60)} days"
+        }
+        val network = if (RouteMeasurementContext.matches(profile.lastDelayNetworkKey, networkKey)) "" else ", other connection"
+        return "last result $delay ms, $age ago$network"
+    }
+
     fun tailLabel(result: ProfileDelayState): String? {
         val tail = result.p95Ms ?: return null
         val successes = result.successfulSamples
@@ -179,14 +195,17 @@ object ProfileHealth {
                     isDelayFresh(profile, now, networkKey)
                 })?.let { profile.id to it }
             }.toMap()
+        // On a slow network every measured download is slow. A route without a sample is then
+        // assumed to be like the others, not better than all routes that were really tried.
+        val measured = performance.values.map(::transferCost).sorted()
+        val unknown = if (measured.isEmpty()) 0L
+            else maxOf(UNKNOWN_TRANSFER_PENALTY_MS, measured[measured.size / 2])
         return profiles.sortedWith(compareBy<StoredG2RayProfile> { rank(it, now, networkKey) }
             .thenBy { hasFreshTransferFailure(it, now, networkKey) }
             .thenBy { profile ->
                 val delay = delays.getValue(profile.id)
-                if (delay == Long.MAX_VALUE) delay else delay + (
-                    performance[profile.id]?.let(::transferCost)
-                        ?: if (performance.isNotEmpty()) UNKNOWN_TRANSFER_PENALTY_MS else 0L
-                )
+                if (delay == Long.MAX_VALUE) delay
+                else delay + (performance[profile.id]?.let(::transferCost) ?: unknown)
             }
             .thenByDescending { it.lastDelayTestedAt ?: 0L }
             .thenBy { it.createdAt }

@@ -110,6 +110,22 @@ minutes, and apps had to reconnect.
    does. In HEV mode an upload as slow as 1 KB/s counts as active. The server also
    reports an image whose corrections were removed from the checkout, checks for a
    US exit with `--exit-location --strict`, and knows a gateway in Northern Europe.
+21. **Some connections crawled for their whole life.** Found on 25 December on the
+   phone's mobile line. Two connections to the same gateway, opened together, gave 10
+   to 46 Mbit/s and 0.0 to 0.8 Mbit/s, and kept that until they closed. The slow ones
+   needed about 100 ms more to connect, so the carrier probably sends connections over
+   two paths. The app keeps three connections for up to 50 minutes, so one bad draw
+   made the VPN crawl until a reconnect. The app core now starts six sockets, keeps
+   the first that answers, and closes the others before any data is sent. It remembers
+   the best connect time of each gateway, searches once more when only slow sockets
+   answer, and replaces a kept connection that is on the slow path.
+22. **Pairing, scanning and sorting without input.** One configuration, or a GitHub
+   token with the Codespace name, is enough. The app fetches the other configurations,
+   tests the gateways, adds the working ones and sorts them from best to worst. A
+   route without a measured download no longer ranks above a measured one on a slow
+   line. Codespaces are listed from newest to oldest.
+23. **Faster start of a stopped Codespace.** The app asks GitHub to start it beside
+   the first route test, and the server opens its port while the engine starts.
 
 ## Results
 
@@ -241,6 +257,29 @@ With the selected route silently cut, the first backup took over after 25 s.
 Requests started in between waited up to 20 s and failed. New connections returned
 to the selected route after it worked again.
 
+### Slow and fast connections on the same line, 25 December
+
+Phone on mobile data, no VPN, plain TCP connects. "Slow" is more than a quarter plus
+20 ms above the best.
+
+| Gateway | Single connection slow | First of six slow |
+| --- | --- | --- |
+| US, 40.84.90.94 | 19 of 40 | 0 of 40 |
+| US, 20.85.77.48 and 48.211.5.156 | 17 of 24 | 1 of 24 |
+| Europe, 57.153.247.10 and 20.103.221.187 | 31 of 52 | 20 of 52 |
+
+The old and the new app core on the phone in turn, through the same US gateway and
+Codespace, each round with new connections and three downloads at once:
+
+| 11 rounds each | Old core | New core |
+| --- | --- | --- |
+| Downloads below 0.5 Mbit/s | 5 of 33 | 0 of 33 |
+| Slowest download | 0.1 Mbit/s | 2.3 Mbit/s |
+| Slowest small request | 1.08 s | 0.43 s |
+
+That the carrier uses two paths is a conclusion from these numbers. It was measured
+on one phone, one carrier and one evening.
+
 ### Android, emulator with the real app
 
 The app ran on Android 16 against the new server, behind the simulated edge with
@@ -294,6 +333,8 @@ decoder also dropped frames, so it cannot judge smooth playback.
 
 ## Limits
 
+- **Item 21 depends on the carrier.** European gateways improved less than American ones.
+  If every path is slow, the app can only pick the best of them.
 - **Items 1 and 2 need both sides.** The Codespace must be rebuilt, because its core
   is part of the image, and the phone needs the new app. Until then connections
   keep dropping every five minutes.

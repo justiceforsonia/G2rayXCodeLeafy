@@ -1027,13 +1027,17 @@ fun ProfilesScreen(
                                             append(" (${effectiveSuccessfulSamples}/${effectiveSampleCount} samples)")
                                         }
                                     }
+                                    effectiveError == "Stale; refresh" -> "Real delay: " + (
+                                        ProfileHealth.lastResultLabel(profile, measurementNetworkKey)
+                                            ?: "no recent result${failureSuffix(profile.delayFailureCount)}"
+                                        )
                                     effectiveError != null -> "Real delay: ${effectiveError}${failureSuffix(profile.delayFailureCount)}"
                                     else -> "Real delay: not tested"
                                 }
                                 Text(
                                     delayText,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (effectiveError != null) {
+                                    color = if (effectiveError != null && effectiveError != "Stale; refresh") {
                                         MaterialTheme.colorScheme.error
                                     } else {
                                         MaterialTheme.colorScheme.secondary

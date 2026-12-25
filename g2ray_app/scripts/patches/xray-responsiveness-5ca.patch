@@ -272,38 +272,41 @@ index ec3128c..39e8fb3 100644
  	} else {
  		// stringify the entire HTTP/1.1 request so it can be
 diff --git a/transport/internet/splithttp/dialer.go b/transport/internet/splithttp/dialer.go
-index 0e52a42..92615fb 100644
+index 0e52a42..a1fa40c 100644
 --- a/transport/internet/splithttp/dialer.go
 +++ b/transport/internet/splithttp/dialer.go
-@@ -117,7 +117,7 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+@@ -117,16 +117,17 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
  
  	transportConfig := streamSettings.ProtocolSettings.(*Config)
  
 -	dialContext := func(ctxInner context.Context) (net.Conn, error) {
-+	dialSocket := func(ctxInner context.Context, socket *net.Conn) (net.Conn, error) {
++	dialSocket := func(ctxInner context.Context, socket *dialedSocket) (net.Conn, error) {
  		// HTTP/2 can share a physical dial between requests. Bound that dial
  		// independently; an individual stream must never close a shared socket.
  		ctxInner, cancel := context.WithTimeout(ctxInner, 8*time.Second)
-@@ -127,6 +127,7 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+ 		defer cancel()
+-		conn, err := internet.DialSystem(ctxInner, dest, streamSettings.SocketSettings)
++		dialed, err := dialSystem(ctxInner, dest, streamSettings.SocketSettings)
+ 		if err != nil {
  			return nil, err
  		}
- 		rawConn := conn
-+		*socket = rawConn
+-		rawConn := conn
++		*socket = dialed
++		conn, rawConn := dialed.conn, dialed.conn
  		ready := false
  		defer func() {
  			if !ready {
-@@ -172,6 +173,10 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+@@ -172,6 +173,9 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
  
  		return conn, nil
  	}
 +	dialContext := func(ctxInner context.Context) (net.Conn, error) {
-+		var socket net.Conn
-+		return dialSocket(ctxInner, &socket)
++		return dialSocket(ctxInner, new(dialedSocket))
 +	}
  
  	var keepAlivePeriod time.Duration
  	if streamSettings.ProtocolSettings.(*Config).Xmux != nil {
-@@ -179,6 +184,7 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+@@ -179,6 +183,7 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
  	}
  
  	var transport http.RoundTripper
@@ -311,25 +314,25 @@ index 0e52a42..92615fb 100644
  
  	if httpVersion == "3" {
  		quicParams := streamSettings.QuicParams
-@@ -306,7 +312,16 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+@@ -306,7 +311,16 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
  		}
  		transport = &http2.Transport{
  			DialTLSContext: func(ctxInner context.Context, network string, addr string, cfg *gotls.Config) (net.Conn, error) {
 -				return dialContext(ctxInner)
-+				var socket net.Conn
++				var socket dialedSocket
 +				conn, err := dialSocket(ctxInner, &socket)
 +				if err != nil {
 +					return nil, err
 +				}
-+				limitUnsent(socket)
++				limitUnsent(socket.conn)
 +				client.liveConns.Add(1)
-+				tracked := &trackedConn{Conn: conn, raw: socket, live: &client.liveConns, path: &client.path}
++				tracked := &trackedConn{Conn: conn, raw: socket.conn, dialed: socket, live: &client.liveConns, path: &client.path}
 +				client.path.add(tracked)
 +				return tracked, nil
  			},
  			IdleConnTimeout: net.ConnIdleTimeout,
  			ReadIdleTimeout: keepAlivePeriod,
-@@ -326,14 +341,26 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+@@ -326,14 +340,26 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
  		}
  	}
  
@@ -364,7 +367,7 @@ index 0e52a42..92615fb 100644
  	}
  
  	return client
-@@ -403,6 +430,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -403,6 +429,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  	requestURL2 := requestURL
  	httpClient2 := httpClient
  	xmuxClient2 := xmuxClient
@@ -372,7 +375,7 @@ index 0e52a42..92615fb 100644
  	if transportConfiguration.DownloadSettings != nil {
  		globalDialerAccess.Lock()
  		if streamSettings.DownloadSettings == nil {
-@@ -445,6 +473,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -445,6 +472,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  		requestURL2.Path = config2.GetNormalizedPath()
  		requestURL2.RawQuery = config2.GetNormalizedQuery()
  		httpClient2, xmuxClient2 = getHTTPClient(ctx, dest2, memory2)
@@ -380,7 +383,7 @@ index 0e52a42..92615fb 100644
  		errors.LogInfo(ctx, fmt.Sprintf("XHTTP is downloading from %s, mode %s, HTTP version %s, host %s", dest2, "stream-down", httpVersion2, requestURL2.Host))
  	}
  
-@@ -487,6 +516,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -487,6 +515,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  	}()
  
  	var err error
@@ -388,7 +391,7 @@ index 0e52a42..92615fb 100644
  	if mode == "stream-one" {
  		requestURL.Path = transportConfiguration.GetNormalizedPath()
  		if xmuxClient != nil {
-@@ -502,7 +532,16 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -502,7 +531,16 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  		if xmuxClient2 != nil {
  			xmuxClient2.LeftRequests.Add(-1)
  		}
@@ -406,7 +409,7 @@ index 0e52a42..92615fb 100644
  		if err != nil { // browser dialer only
  			return nil, err
  		}
-@@ -544,6 +583,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -544,6 +582,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  		defer uploadPipeReader.Interrupt()
  		var seq int64
  		var lastWrite time.Time
@@ -414,7 +417,7 @@ index 0e52a42..92615fb 100644
  
  		dynamicHTTPClient := httpClient
  		dynamicXmuxClient := xmuxClient
-@@ -587,6 +627,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -587,6 +626,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  					}
  				}
  
@@ -422,7 +425,7 @@ index 0e52a42..92615fb 100644
  				lastWrite = time.Now()
  
  				if dynamicXmuxClient != nil && (dynamicXmuxClient.LeftRequests.Add(-1) <= 0 ||
-@@ -594,14 +635,17 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -594,14 +634,17 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  					dynamicHTTPClient, dynamicXmuxClient = getHTTPClient(ctx, dest, streamSettings)
  				}
  
@@ -1129,10 +1132,10 @@ index 0000000..725bb17
 +}
 diff --git a/transport/internet/splithttp/g2ray_path.go b/transport/internet/splithttp/g2ray_path.go
 new file mode 100644
-index 0000000..fd4e7a9
+index 0000000..7af65ab
 --- /dev/null
 +++ b/transport/internet/splithttp/g2ray_path.go
-@@ -0,0 +1,319 @@
+@@ -0,0 +1,332 @@
 +package splithttp
 +
 +import (
@@ -1392,6 +1395,18 @@ index 0000000..fd4e7a9
 +	return sum
 +}
 +
++// onSlowPath reports whether a new connection would probably be much faster.
++func (w *pathWatch) onSlowPath() bool {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	for c := range w.conns {
++		if c.dialed.onSlowPath() {
++			return true
++		}
++	}
++	return false
++}
++
 +func (w *pathWatch) heardSince(t time.Time) bool {
 +	w.mu.Lock()
 +	defer w.mu.Unlock()
@@ -1431,10 +1446,11 @@ index 0000000..fd4e7a9
 +// trackedConn lets the pool notice an idle, reset, expired or silent connection.
 +type trackedConn struct {
 +	net.Conn
-+	raw  net.Conn // the socket under TLS
-+	live *atomic.Int32
-+	path *pathWatch
-+	once sync.Once
++	raw    net.Conn // the socket under TLS
++	dialed dialedSocket
++	live   *atomic.Int32
++	path   *pathWatch
++	once   sync.Once
 +}
 +
 +func (c *trackedConn) Read(b []byte) (int, error) {
@@ -1451,6 +1467,176 @@ index 0000000..fd4e7a9
 +		c.path.remove(c)
 +	})
 +	return c.Conn.Close()
++}
+diff --git a/transport/internet/splithttp/g2ray_race.go b/transport/internet/splithttp/g2ray_race.go
+new file mode 100644
+index 0000000..239adf6
+--- /dev/null
++++ b/transport/internet/splithttp/g2ray_race.go
+@@ -0,0 +1,164 @@
++package splithttp
++
++import (
++	"context"
++	"sync"
++	"time"
++
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/transport/internet"
++)
++
++// Mobile carriers spread connections over several paths, chosen by the port
++// numbers. One path can be 100 ms longer and lose so many packets that every
++// download on it crawls, while the next connection to the same address is a
++// hundred times faster. A connection never leaves its path, and the handshake
++// already shows which one it got. So several sockets start and the first wins.
++// The others cost one small packet each.
++const raceSockets = 6
++
++// connectRecord is the shortest handshake with one address.
++type connectRecord struct {
++	sync.Mutex
++	best time.Duration
++}
++
++var connectRecords sync.Map // of address to *connectRecord
++
++func connectRecordOf(dest net.Destination) *connectRecord {
++	record, _ := connectRecords.LoadOrStore(dest.NetAddr(), new(connectRecord))
++	return record.(*connectRecord)
++}
++
++// limit is what a connection on the best known path needs at most, 0 if unknown.
++func (r *connectRecord) limit() time.Duration {
++	r.Lock()
++	defer r.Unlock()
++	if r.best == 0 {
++		return 0
++	}
++	return r.best + r.best/5 + 40*time.Millisecond // room for the usual jitter
++}
++
++// learn notes a handshake. After a fair search without a better one the old
++// record belongs to another network.
++func (r *connectRecord) learn(took time.Duration, searched bool) {
++	r.Lock()
++	defer r.Unlock()
++	if searched || r.best == 0 || took < r.best {
++		r.best = took
++	}
++}
++
++type dialedSocket struct {
++	conn   net.Conn
++	took   time.Duration
++	record *connectRecord
++}
++
++// onSlowPath compares the socket's own best round trip, because a busy line
++// also delays the handshake of a good connection.
++func (s *dialedSocket) onSlowPath() bool {
++	if s.record == nil {
++		return false
++	}
++	took := s.took
++	if rtt := socketMinRTT(s.conn); rtt > 0 && rtt < took {
++		took = rtt
++	}
++	limit := s.record.limit()
++	return limit > 0 && took > limit
++}
++
++func dialSystem(ctx context.Context, dest net.Destination, sockopt *internet.SocketConfig) (dialedSocket, error) {
++	dial := func(ctx context.Context) (net.Conn, error) { return internet.DialSystem(ctx, dest, sockopt) }
++	if dest.Network != net.Network_TCP || !dest.Address.Family().IsIP() ||
++		dest.Address.IP().IsLoopback() || (sockopt != nil && sockopt.DialerProxy != "") {
++		conn, err := dial(ctx)
++		return dialedSocket{conn: conn}, err
++	}
++	return dialQuickest(ctx, connectRecordOf(dest), dial)
++}
++
++// dialQuickest returns the first connection of several. When that one is clearly
++// slower than the record, a second set gets the time of one good handshake.
++func dialQuickest(ctx context.Context, record *connectRecord, dial func(context.Context) (net.Conn, error)) (dialedSocket, error) {
++	ctx, cancel := context.WithCancel(ctx)
++	type result struct {
++		dialedSocket
++		err error
++	}
++	results := make(chan result, 2*raceSockets)
++	running := 0
++	start := func() {
++		for range raceSockets {
++			running++
++			go func() {
++				began := time.Now()
++				conn, err := dial(ctx)
++				results <- result{dialedSocket{conn, time.Since(began), record}, err}
++			}()
++		}
++	}
++	defer func() {
++		cancel()
++		go func(left int) {
++			for range left {
++				if r := <-results; r.err == nil {
++					_ = r.conn.Close()
++				}
++			}
++		}(running)
++	}()
++
++	limit := record.limit()
++	var timeout <-chan time.Time
++	if limit > 0 {
++		timer := time.NewTimer(limit)
++		defer timer.Stop()
++		timeout = timer.C
++	}
++	var held *result // connected, but on a slow path
++	second, over := false, limit == 0
++	start()
++	for {
++		select {
++		case r := <-results:
++			running--
++			switch {
++			case r.err != nil:
++				if running == 0 {
++					if held != nil {
++						record.learn(held.took, true)
++						return held.dialedSocket, nil
++					}
++					return dialedSocket{}, r.err
++				}
++			case over || r.took <= limit:
++				if held != nil {
++					_ = held.conn.Close()
++				}
++				record.learn(r.took, over && limit > 0)
++				return r.dialedSocket, nil
++			case held == nil:
++				held = &r
++			default:
++				_ = r.conn.Close()
++			}
++		case <-timeout:
++			if !second {
++				second = true
++				start()
++				timer := time.NewTimer(limit)
++				defer timer.Stop()
++				timeout = timer.C
++				continue
++			}
++			over, timeout = true, nil
++			if held != nil {
++				record.learn(held.took, true)
++				return held.dialedSocket, nil
++			}
++		}
++	}
 +}
 diff --git a/transport/internet/splithttp/g2ray_resume.go b/transport/internet/splithttp/g2ray_resume.go
 new file mode 100644
@@ -2050,14 +2236,15 @@ index 0000000..4eb08ee
 +}
 diff --git a/transport/internet/splithttp/g2ray_socket_linux.go b/transport/internet/splithttp/g2ray_socket_linux.go
 new file mode 100644
-index 0000000..ca27ff3
+index 0000000..58cff30
 --- /dev/null
 +++ b/transport/internet/splithttp/g2ray_socket_linux.go
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,46 @@
 +package splithttp
 +
 +import (
 +	"syscall"
++	"time"
 +
 +	"github.com/xtls/xray-core/common/net"
 +	"golang.org/x/sys/unix"
@@ -2081,6 +2268,16 @@ index 0000000..ca27ff3
 +	})
 +}
 +
++// socketMinRTT is the shortest round trip that the kernel saw, 0 if unknown.
++func socketMinRTT(conn net.Conn) (rtt time.Duration) {
++	controlSocket(conn, func(fd int) {
++		if info, err := unix.GetsockoptTCPInfo(fd, unix.IPPROTO_TCP, unix.TCP_INFO); err == nil && info.Min_rtt != ^uint32(0) {
++			rtt = time.Duration(info.Min_rtt) * time.Microsecond
++		}
++	})
++	return rtt
++}
++
 +func socketAcked(conn net.Conn) (acked uint64) {
 +	controlSocket(conn, func(fd int) {
 +		if info, err := unix.GetsockoptTCPInfo(fd, unix.IPPROTO_TCP, unix.TCP_INFO); err == nil {
@@ -2091,25 +2288,31 @@ index 0000000..ca27ff3
 +}
 diff --git a/transport/internet/splithttp/g2ray_socket_other.go b/transport/internet/splithttp/g2ray_socket_other.go
 new file mode 100644
-index 0000000..18f0544
+index 0000000..7d1f7d0
 --- /dev/null
 +++ b/transport/internet/splithttp/g2ray_socket_other.go
-@@ -0,0 +1,9 @@
+@@ -0,0 +1,15 @@
 +//go:build !linux
 +
 +package splithttp
 +
-+import "github.com/xtls/xray-core/common/net"
++import (
++	"time"
++
++	"github.com/xtls/xray-core/common/net"
++)
 +
 +func limitUnsent(net.Conn) {}
 +
 +func socketAcked(net.Conn) uint64 { return 0 }
++
++func socketMinRTT(net.Conn) time.Duration { return 0 }
 diff --git a/transport/internet/splithttp/g2ray_warm.go b/transport/internet/splithttp/g2ray_warm.go
 new file mode 100644
-index 0000000..b80496f
+index 0000000..15c2114
 --- /dev/null
 +++ b/transport/internet/splithttp/g2ray_warm.go
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,180 @@
 +package splithttp
 +
 +import (
@@ -2183,11 +2386,19 @@ index 0000000..b80496f
 +	return !ok || conn.IsReady()
 +}
 +
++// OnSlowPath reports whether the connection got the carrier's slow path.
++func (c *DefaultDialerClient) OnSlowPath() bool { return c.path.onSlowPath() }
++
++func (c *XmuxClient) onSlowPath() bool {
++	conn, ok := c.XmuxConn.(interface{ OnSlowPath() bool })
++	return ok && conn.OnSlowPath()
++}
++
 +// isExpiring leaves enough requests and time to replace a connection before
 +// some page load has to wait for the replacement's TCP and TLS handshakes.
 +func (c *XmuxClient) isExpiring(now time.Time) bool {
 +	return c.LeftRequests.Load() <= c.renewBelow ||
-+		(!c.UnreusableAt.IsZero() && now.After(c.UnreusableAt.Add(-renewLeadTime)))
++		(!c.UnreusableAt.IsZero() && now.After(c.UnreusableAt.Add(-renewLeadTime))) || c.onSlowPath()
 +}
 +
 +// getWarmClient keeps the configured number of connections, but fills missing

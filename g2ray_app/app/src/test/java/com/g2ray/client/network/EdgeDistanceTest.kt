@@ -34,6 +34,6 @@ class EdgeDistanceTest {
         }
         assertEquals(mapOf("20.85.77.1:443" to 102L, "20.85.77.2:443" to 202L), measured)
         assertEquals(setOf("20.85.77.1", "20.85.77.2", "20.85.77.3"), tries.keys.toSet())
-        assertEquals(3, tries.getValue("20.85.77.1").get())
+        assertEquals(6, tries.getValue("20.85.77.1").get())
     }
 }
