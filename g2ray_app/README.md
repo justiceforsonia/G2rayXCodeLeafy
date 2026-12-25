@@ -83,21 +83,40 @@ Times are from the client's perspective; FakeDNS and proxy negotiation can
 move real upstream work into TLS or the header wait. A partial HTTP 200 is not
 a completed download. A direct routing rule may suppress the download test.
 
-### Optional paired config refresh
+### Automatic setup
 
-The regular all-config QR and manual import still work offline. Config sync is
-off by default and does not use a GitHub API key. Use this only on a trusted
-development workspace with a current schema-2 export. The public TLS port
-remains 443. WebSocket uses the workspace's 8443 forwarded hostname unless
+Add the Codespace name (or its URL) and a GitHub token for that account. Nothing
+else is needed. The app then does the following by itself:
+
+1. It starts the Codespace if it is stopped, and waits until it answers.
+2. It pairs and downloads every config of the Codespace. The Codespace accepts
+   either the owner's GitHub token, which it verifies with GitHub, or a key that
+   is derived from one of its own config links. So one manually imported config
+   is enough as well.
+3. The scanner looks up GitHub's regional gateways and the saved addresses,
+   measures them from the phone's own network, adds the good ones as new configs
+   and selects the best. It runs again when the physical network changes.
+
+Configs are listed from best to worst, Codespaces from newest to oldest. A
+running VPN is never interrupted: changes to existing configs wait until it
+stops. The token is sent only to GitHub and to the Codespace's own HTTPS port.
+
+**Unpair** in Configs switches automatic pairing off for that Codespace, and
+**Get configs now** switches it on again. On the server,
+`bash g2ray.sh --config-sync disable` or `--config-sync forget-public` turns the
+offer off permanently, and `G2RAY_AUTO_SETUP=0` stops the first start from
+creating a config.
+
+### Manual pairing with a QR
+
+The regular all-config QR and manual import still work offline. The public TLS
+port remains 443. WebSocket uses the workspace's 8443 forwarded hostname unless
 the export declares a different `ws_port` (1024-65535, distinct from sync).
 When using a custom WS port, set `G2RAY_WS_PORT` consistently, regenerate the
 export and update both ends. Custom fronts remain manual.
 
-For first setup, use **22 > Pair Android config sync** in a private Codespace
-terminal. Confirm publication only if you want this workspace's authenticated
-HTTPS export accessible on port 8088. Scan the private QR as in step 3.
-The GitHub wake token alone cannot authorize sync. No existing VLESS profile is
-required. For manual setup or custom ports:
+A QR is only needed for a custom sync port or without a token. Use
+**22 > Android pairing QR** in a private Codespace terminal, or:
 
 1. In the workspace run `bash g2ray.sh --config-sync enable`. This creates a
    private key under data and verifies a loopback listener on port 8088.
@@ -110,7 +129,7 @@ required. For manual setup or custom ports:
 3. In a private terminal run `bash g2ray.sh --config-sync pair`. The QR and URI
    grant read access to configs. Never post them, share a screenshot or put
    them in a repository. In the matching account's **Configs** (or **Pair or import
-   configs**) choose **Pair & sync configs** and scan the QR. Alternatively paste
+   configs**) choose **Pair with a QR instead** and scan the QR. Alternatively paste
    the code via Import and tap **Parse Configs**. Check the workspace,
    ports and counts. Disconnect before applying changes and tap **Apply sync**.
 4. **Auto-sync new configs on app open** starts checked for a new pairing. You
@@ -118,9 +137,8 @@ required. For manual setup or custom ports:
    selected paired account on app open or selection, normally at most once every 15 minutes
    within the process. On a Quick Settings launch it waits for the verified
    primary tunnel while the app is visible. An unavailable host can be checked again after one
-   minute. There is no periodic job and no workspace wake. It can add new profiles when settings
-   are writable. During an active tunnel or for replacements/removals it stages
-   a review instead. Use **Sync account** in Configs or **Sync all paired accounts**
+   minute. There is no periodic job. New profiles are added at once; replacements
+   and removals wait until the VPN stops. A scanned QR is always shown for review first. Use **Sync account** in Configs or **Sync all paired accounts**
    in Settings for a manual refresh. Apply or cancel an existing preview first.
    Staged results stay in memory only.
 5. **Unpair** forgets the phone's pairing and leaves its routes intact.

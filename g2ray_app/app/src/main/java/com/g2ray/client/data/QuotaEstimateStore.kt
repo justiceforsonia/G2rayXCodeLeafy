@@ -84,12 +84,6 @@ internal class QuotaEstimateStore(private val store: SecureKeyValueStore) {
 
     fun snapshot(accountId: String) = QuotaSnapshot(read(accountId), store.getString("${key(accountId)}_blocked", null))
 
-    fun orderAccounts(accounts: List<G2RayAccount>, nowMs: Long): List<G2RayAccount> {
-        val cycle = quotaCycle(nowMs)
-        val blocked = accounts.filter { store.getString("${key(it.id)}_blocked", null) == cycle }.mapTo(hashSetOf()) { it.id }
-        return accounts.sortedWith(compareBy<G2RayAccount> { it.id in blocked }.thenBy { it.priority })
-    }
-
     private fun key(id: String): String { require(id.isNotBlank() && id.length <= 200); return "quota_estimate_$id" }
 
     companion object {

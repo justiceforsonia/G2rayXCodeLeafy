@@ -34,6 +34,30 @@ class RouteOptimizationCandidatesTest {
             generated.map(VlessUriParser::transportTemplateKey))
     }
 
+    @Test
+    fun theScannerStartsWithTheNearestReachableEdges() {
+        val found = listOf(candidate("20.85.77.2"), candidate("20.85.77.3"), candidate("20.85.77.4"))
+        val edges = G2RayViewModel.edgesOf(listOf(profile("xhttp")), found + candidate("20.85.77.9", "wrong.example"))
+        assertEquals(listOf("20.85.77.2", "20.85.77.3", "20.85.77.4"), edges.map { it.address })
+        assertEquals(listOf("20.85.77.4", "20.85.77.2"), G2RayViewModel.nearestCandidates(found,
+            mapOf("20.85.77.2:443" to 300L, "20.85.77.4:443" to 120L)).map { it.address })
+        assertEquals(found, G2RayViewModel.nearestCandidates(found, emptyMap()))
+    }
+
+    @Test
+    fun theScannerKeepsRoutesCloseToTheBestOneInOrder() {
+        fun quick(ms: Long) = XrayDelaySummary(true, ms, ms, 0, 1, 1, null)
+        fun checked(ms: Long) = XrayDelaySummary(true, ms, ms, 0, 3, 3, null)
+        val failed = XrayDelaySummary(false, null, null, null, 0, 1, "timeout")
+        fun route(last: Int) = profile("xhttp", "20.85.77.$last")
+        val kept = G2RayViewModel.generatedRoutesToKeep(listOf(
+            Triple(route(1), checked(300), false), Triple(route(2), quick(520), true), Triple(route(3), quick(700), true),
+            Triple(route(4), quick(280), true), Triple(route(5), failed, true), Triple(route(6), checked(900), true)))
+        assertEquals(listOf("20.85.77.4", "20.85.77.2", "20.85.77.6"), kept.map { it.address })
+        assertEquals(10, G2RayViewModel.generatedRoutesToKeep((1..20).map { Triple(route(it), quick(300), true) }).size)
+        assertTrue(G2RayViewModel.generatedRoutesToKeep(listOf(Triple(route(1), failed, true))).isEmpty())
+    }
+
     private fun profile(type: String, address: String = "20.85.77.1") = VlessUriParser.parse(
         "vless://11111111-1111-4111-8111-111111111111@$address:443?encryption=none&security=tls" +
             "&sni=demo-443.app.github.dev&host=demo-443.app.github.dev&type=$type&path=%2F&mode=packet-up" +
@@ -160,9 +184,9 @@ class RouteOptimizationCandidatesTest {
     fun largeDiscoverySharesBudgetBetweenWsAndXhttp() {
         val existing = listOf(profile("xhttp"), profile("ws"))
         val generated = G2RayViewModel.generateRouteCandidates(existing, (2..25).map { candidate("20.85.77.$it") })
-        assertEquals(12, generated.size)
-        assertEquals(6, generated.count { it.transport == Transport.XHTTP })
-        assertEquals(6, generated.count { it.transport == Transport.WS })
+        assertEquals(18, generated.size)
+        assertEquals(9, generated.count { it.transport == Transport.XHTTP })
+        assertEquals(9, generated.count { it.transport == Transport.WS })
         assertTrue(generated.none { it.address == "20.85.77.1" })
         generated.forEach {
             assertEquals(existing.first().uuid, it.uuid)
@@ -187,7 +211,7 @@ class RouteOptimizationCandidatesTest {
         val automatic = G2RayViewModel.routeOptimizationProbes(existing, discoveries, manual = false)
         assertEquals(existing.map { it.first.id }, manual.mapNotNull { it.stored?.id })
         assertEquals(discoveries, manual.filter { it.generated }.map { it.profile })
-        assertEquals(30, automatic.size)
+        assertEquals(36, automatic.size)
         assertEquals(existing.first().first, automatic.first().stored)
     }
 

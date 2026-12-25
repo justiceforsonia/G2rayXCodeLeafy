@@ -258,7 +258,13 @@ class AccountRepository(private val store: SecureKeyValueStore) {
     }
 
     @Synchronized internal fun unpair(id: String) {
-        commitState(sync = bindings - id)
+        commitState(accounts = _accounts.value.map { if (it.id == id) it.copy(automaticPairing = false) else it },
+            sync = bindings - id)
+    }
+
+    @Synchronized internal fun allowAutomaticPairing(id: String) {
+        if (_accounts.value.none { it.id == id && !it.automaticPairing }) return
+        commitState(accounts = _accounts.value.map { if (it.id == id) it.copy(automaticPairing = true) else it })
     }
 
     // Called only under the repository lock. Reject results based on a stale pairing or selection.
@@ -294,20 +300,40 @@ class AccountRepository(private val store: SecureKeyValueStore) {
         val id = plan.accountId
         val previous = connectedBinding(plan, expected) ?: return false
         val current = _profiles.value
-        val selected = current.singleOrNull { it.accountId == id && it.id == expected.profileId } ?: return false
-        val origin = VlessUriParser.parse(selected.rawUri).getOrNull() ?: return false
-        if (!CodespaceProfileIdentity.matches(origin, previous.space)) return false
-        val ids = current.mapTo(mutableSetOf()) { it.id }
-        for (row in plan.added) {
-            if (row.accountId != id || row.isDefault || !ids.add(row.id)) return false
-            val route = VlessUriParser.parse(row.rawUri).getOrNull() ?: return false
-            if (route.uuid != origin.uuid || !CodespaceProfileIdentity.matches(route, previous.space)) return false
-        }
+        if (!addsOnlySiblings(plan, expected, previous.space)) return false
         val managed = previous.managedIds + plan.added.map { it.id }
         if (managed.toSet() != plan.managed.toSet()) return false
         val next = SyncBinding(previous.space, previous.port, previous.secret, plan.etag, managed, true)
         commitState(profiles = current + plan.added, sync = bindings + (id to next))
         return true
+    }
+
+    /** The first automatic pairing during a verified session. It adds routes and changes nothing in use. */
+    @Synchronized internal fun pairConnected(plan: SyncPlan, expected: ActiveSelection): Boolean {
+        val id = plan.accountId
+        val space = plan.pair.space
+        if (writesBlockedByLoadError || !plan.additive || plan.previous != null || bindings[id] != null ||
+            expected.accountId != id || _activeSelection.value != expected ||
+            _accounts.value.none { it.id == id && it.enabled && it.automaticPairing && it.codespaceName == space } ||
+            plan.base != _profiles.value.filter { it.accountId == id }.associate { it.id to it.rawUri } ||
+            !addsOnlySiblings(plan, expected, space) || plan.managed.toSet() != plan.added.map { it.id }.toSet()
+        ) return false
+        commitState(profiles = _profiles.value + plan.added, sync = bindings + (id to
+            SyncBinding(space, plan.pair.port, plan.pair.secret, plan.etag, plan.managed, true)))
+        return true
+    }
+
+    private fun addsOnlySiblings(plan: SyncPlan, expected: ActiveSelection, space: String): Boolean {
+        val current = _profiles.value
+        val selected = current.singleOrNull { it.accountId == plan.accountId && it.id == expected.profileId } ?: return false
+        val origin = VlessUriParser.parse(selected.rawUri).getOrNull() ?: return false
+        if (!CodespaceProfileIdentity.matches(origin, space)) return false
+        val ids = current.mapTo(mutableSetOf()) { it.id }
+        return plan.added.all { row ->
+            val route = VlessUriParser.parse(row.rawUri).getOrNull()
+            row.accountId == plan.accountId && !row.isDefault && ids.add(row.id) && route != null &&
+                route.uuid == origin.uuid && CodespaceProfileIdentity.matches(route, space)
+        }
     }
 
     @Synchronized internal fun applySync(plan: SyncPlan, automatic: Boolean) {
@@ -546,7 +572,8 @@ class AccountRepository(private val store: SecureKeyValueStore) {
         } else {
             _accounts.value.map { if (it.id == account.id) account else it }
         }
-        val nextSelection = if (isFirst) {
+        // Whoever adds a Codespace wants to use it, so the new one is selected.
+        val nextSelection = if (existing == null) {
             ActiveSelection(accountId = account.id, profileId = null, apiKeyId = null)
         } else {
             _activeSelection.value

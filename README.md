@@ -28,8 +28,8 @@ the existing proxy-tunnel workflow.
   VLESS links, XHTTP/WebSocket transports, native fixes and Android profiles are
   preserved.
 - Starting an existing Codespace runs the saved tunnel's headless resume path.
-  A new workspace with no config still needs initial config generation; no
-  credentials are invented or silently replaced.
+  A new workspace creates its first config at the first start and offers it to
+  the Android app without the panel. Existing credentials are never replaced.
 - The devcontainer registers ports 443 and 8443 with their original public
   visibility. Startup/recovery can reassert those VPN ports using the existing
   authenticated GitHub CLI path. Ordinary clients need that reachable entrance;
@@ -45,10 +45,15 @@ the existing proxy-tunnel workflow.
   Normal transport keepalive, health checks and recovery are different and
   remain available.
 
-These are local source changes, not proof of today's live server or phone
-behavior. Nothing has been pushed, pulled, deployed or installed during this
-review. Existing installations are unchanged until an explicitly approved
-rollout.
+## Quick Start
+
+1. Fork this repository and create a Codespace from the fork. For a US exit pick
+   a US region.
+2. Install the Android app, choose **Add Codespace**, and enter the Codespace
+   name and a GitHub token of that account.
+
+The rest is automatic: the Codespace creates its configs, and the app pairs,
+downloads them, scans for faster routes and selects the best one.
 
 ## Exit Country And Entry Point
 

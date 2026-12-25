@@ -50,10 +50,10 @@ class EdgeHintsTest {
         val valid = (1..35).map { "20.85.77.$it" }
         assertTrue(prefs.rememberEdgeHints(endpoint, invalid + valid.first() + valid, now))
         assertFalse(prefs.rememberEdgeHints(endpoint, invalid, now + 1))
-        assertEquals(valid.take(24), prefs.edgeHints(targets, now + 2)[endpoint])
+        assertEquals(valid.take(32), prefs.edgeHints(targets, now + 2)[endpoint])
         val serialized = requireNotNull(raw)
         raw = serialized.replace("20.85.77.1\"", "127.0.0.1\"")
-        assertEquals(valid.take(24).drop(1), prefs.edgeHints(targets, now + 3)[endpoint])
+        assertEquals(valid.take(32).drop(1), prefs.edgeHints(targets, now + 3)[endpoint])
     }
 
     @Test

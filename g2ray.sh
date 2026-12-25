@@ -196,7 +196,7 @@ PORT_FORWARDING_DOMAIN="${PORT_FORWARDING_DOMAIN#http://}"
 PORT_FORWARDING_DOMAIN="${PORT_FORWARDING_DOMAIN%%/*}"
 PORT_FORWARDING_DOMAIN="${PORT_FORWARDING_DOMAIN#.}"
 [[ "$PORT_FORWARDING_DOMAIN" =~ ^[A-Za-z0-9.-]+$ && "$PORT_FORWARDING_DOMAIN" == *.* ]] || PORT_FORWARDING_DOMAIN="app.github.dev"
-DEFAULT_FALLBACK_IPS="${G2RAY_DEFAULT_FALLBACK_IPS:-40.84.90.94 48.211.5.156 57.153.247.10 85.210.196.8 48.209.130.140 172.179.214.14 57.154.62.84 4.213.106.172 20.85.77.48 20.120.56.11 20.90.66.7 20.103.221.187 20.69.79.91 20.207.70.99}"
+DEFAULT_FALLBACK_IPS="${G2RAY_DEFAULT_FALLBACK_IPS:-40.84.90.94 48.211.5.156 57.153.247.10 85.210.196.8 48.209.130.140 172.179.214.14 57.154.62.84 4.213.106.172 20.85.77.48 20.120.56.11 20.90.66.7 20.103.221.187 20.69.79.91 20.207.70.99 20.125.70.28}"
 # GitHub runs one gateway per region, each under a fixed name, and every one of them
 # reaches every Codespace. Asking for the names finds all current addresses, where
 # asking for the Codespace itself only returns the gateway nearest to the question.
@@ -7168,13 +7168,19 @@ _prepare_headless_runtime_impl() {
     fi
 
     log_event WARN "headless_start reason=${reason} listener_unavailable action=start"
+    # GitHub returns a restarted Codespace with private ports. Opening them takes as long as
+    # starting the engine and does not need it, so a waiting phone gets both at the same time.
+    local publish_pid
+    force_public_runtime_ports "headless_start" >/dev/null 2>&1 &
+    publish_pid=$!
     if start_xray >/dev/null 2>&1 && wait_for_port >/dev/null 2>&1 && xray_listener_ready; then
-        publish_runtime_ports_if_needed "headless_start" >/dev/null 2>&1 \
+        wait "$publish_pid" || publish_runtime_ports_if_needed "headless_start" >/dev/null 2>&1 \
             || log_event WARN "headless_start reason=${reason} port_public_failed port=${XRAY_PORT}"
         log_event INFO "headless_start reason=${reason} engine_started action=continue_async"
         return 0
     fi
 
+    wait "$publish_pid" || true
     log_event ERROR "headless_start reason=${reason} start_failed port=${XRAY_PORT}"
     return 1
 }

@@ -400,7 +400,8 @@ class ConfigSyncTest {
                 val controller = ConfigSyncController(repo, this, ConfigSync(client),
                     waitForForwarding = { fail("Unexpected retry for $code") }) { false }
                 controller.refreshOnForeground(true, state)
-                assertEquals(1, calls)
+                // A rejected pairing key is followed by the key of the links, and nothing else.
+                assertEquals(if (code == 401 || code == 403) 2 else 1, calls)
                 assertTrue(controller.results.value.getValue(id).error)
             } finally {
                 client.connectionPool.evictAll()
@@ -496,7 +497,7 @@ class ConfigSyncTest {
             assertSame(pending, controller.results.value.getValue(id).plan)
             assertTrue(controller.results.value.getValue(id).message.contains("Apply sync or Cancel"))
             controller.clear(id)
-            now += 899_999
+            now += 59_999
             refresh()
             assertEquals(2, calls)
             now++
@@ -727,7 +728,7 @@ class ConfigSyncTest {
         }
     }
 
-    @Test fun optInAutoAddsNewRoutesButDoesNotRotateWithoutApproval() {
+    @Test fun automaticRefreshAddsRoutesAndFollowsARotation() {
         var requests = 0
         var body = json(uri("/first"))
         val client = OkHttpClient.Builder().addInterceptor { chain ->
@@ -750,7 +751,9 @@ class ConfigSyncTest {
         assertEquals(2, repo.profiles.value.size)
         body = json(uri("/third"))
         refresh()
-        assertEquals(listOf("/first", "/second"), repo.profiles.value.map { it.path })
+        // The Codespace accepts only its current path, so both older links are dead.
+        assertEquals(listOf("/third"), repo.profiles.value.map { it.path })
+        assertEquals(repo.profiles.value.single().id, repo.activeSelection.value.profileId)
         repo.setAutomaticSync(id, false)
         refresh()
         assertEquals(3, requests)

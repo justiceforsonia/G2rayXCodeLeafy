@@ -84,8 +84,13 @@ object ProfileHealth {
 
     fun rank(profile: StoredG2RayProfile, now: Long = System.currentTimeMillis(), networkKey: String? = null): Int {
         return when {
-            profile.lastDelayTestedAt == null -> 2
-            !isDelayFresh(profile, now, networkKey) -> 3
+            profile.lastDelayTestedAt == null -> 3
+            // An older result of this network still tells more than none.
+            !isDelayFresh(profile, now, networkKey) -> when {
+                !RouteMeasurementContext.matches(profile.lastDelayNetworkKey, networkKey) -> 3
+                profile.lastDelayMs?.let { it in 1L..9_999L } == true -> 2
+                else -> 4
+            }
             profile.lastDelayMs?.let { it in 1L..9_999L } != true -> 4
             profile.lastDelaySampleCount < 3 ||
                 profile.lastDelaySuccessfulSamples !in
@@ -151,13 +156,29 @@ object ProfileHealth {
         }
     }
 
+    private fun lastDelayCost(profile: StoredG2RayProfile): Long {
+        val median = profile.lastDelayMs?.takeIf { it in 1..9_999 } ?: return Long.MAX_VALUE
+        return responseCost(median, profile.lastDelayP95Ms, profile.lastDelayJitterMs,
+            profile.lastDelaySuccessfulSamples, profile.lastDelaySampleCount)
+    }
+
+    private fun lastPerformance(profile: StoredG2RayProfile): RoutePerformanceSummary? =
+        profile.lastDownloadBps?.takeIf { it > 0L }?.let {
+            RoutePerformanceSummary(true, it, profile.lastUploadBps, profile.lastThroughputError)
+        }
+
     internal fun sortForBrowsing(
         profiles: List<StoredG2RayProfile>, now: Long = System.currentTimeMillis(), networkKey: String?
     ): List<StoredG2RayProfile> {
-        val delays = profiles.associate { it.id to delaySortValue(it, now, networkKey) }
+        // The rank already separates fresh results from older ones, so within a rank
+        // the last known values decide and the list never loses its best-to-worst order.
+        val delays = profiles.associate { it.id to lastDelayCost(it) }
         val performance = profiles.filter { delays[it.id] != Long.MAX_VALUE }
-            .mapNotNull { profile -> freshPerformance(profile, now, networkKey)?.let { profile.id to it } }
-            .toMap()
+            .mapNotNull { profile ->
+                (freshPerformance(profile, now, networkKey) ?: lastPerformance(profile).takeUnless {
+                    isDelayFresh(profile, now, networkKey)
+                })?.let { profile.id to it }
+            }.toMap()
         return profiles.sortedWith(compareBy<StoredG2RayProfile> { rank(it, now, networkKey) }
             .thenBy { hasFreshTransferFailure(it, now, networkKey) }
             .thenBy { profile ->

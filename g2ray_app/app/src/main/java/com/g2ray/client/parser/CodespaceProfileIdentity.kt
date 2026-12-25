@@ -6,6 +6,20 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 internal object CodespaceProfileIdentity {
     private val originHost = Regex("^([a-z0-9][a-z0-9-]*)-([0-9]{1,5})\\.app\\.github\\.dev$")
 
+    /** Accepts what people copy: the plain name, the editor address or any forwarded address. */
+    fun nameFromInput(value: String): String {
+        val host = value.trim().substringAfter("://").substringBefore('/').substringBefore('?').lowercase()
+        nameFromAuthority(host)?.let { return it }
+        return host.removeSuffix(".github.dev").trim()
+    }
+
+    /** "fluffy-space-robot-abc123" is shown as "Fluffy space robot". */
+    fun displayName(codespaceName: String): String {
+        val words = codespaceName.split('-').filter { it.isNotEmpty() }
+        val readable = if (words.size > 1 && words.last().any(Char::isDigit)) words.dropLast(1) else words
+        return readable.joinToString(" ").replaceFirstChar(Char::uppercaseChar).ifBlank { "Codespace" }
+    }
+
     fun matches(profile: G2RayProfile, codespaceName: String): Boolean {
         val names = knownNames(profile)
         return names.isNotEmpty() && names.all { it.equals(codespaceName.trim(), ignoreCase = true) }

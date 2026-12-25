@@ -22,7 +22,7 @@ import kotlinx.coroutines.withContext
  */
 internal object EdgeDistance {
     private const val ROUNDS = 3
-    private const val PARALLEL = 6
+    private const val PARALLEL = 12
     private const val TIMEOUT_MS = 1_500
 
     fun key(profile: G2RayProfile): String = "${profile.address}:${profile.port}"

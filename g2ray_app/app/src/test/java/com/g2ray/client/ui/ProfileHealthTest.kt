@@ -176,6 +176,20 @@ class ProfileHealthTest {
     }
 
     @Test
+    fun olderResultsKeepTheListFromBestToWorst() {
+        val now = 30_000_000L
+        val old = now - ProfileHealth.DELAY_FRESHNESS_MS - 1
+        fun row(id: String, delay: Long?, tested: Long? = old, key: String = networkKey) = profile(now, 3, 3).copy(
+            id = id, lastDelayMs = delay, lastDelayTestedAt = tested, lastDelayNetworkKey = key,
+            lastDelayError = if (delay == null && tested != null) "timeout" else null)
+        val rows = listOf(row("failed-old", null), row("untested", null, tested = null), row("slow-old", 900),
+            row("other-network", 50, now, "other-network"), row("fast-old", 200), row("fresh", 800, now),
+            row("failed-new", null, now), row("middle-old", 400))
+        assertEquals(listOf("fresh", "fast-old", "middle-old", "slow-old", "other-network", "untested",
+            "failed-new", "failed-old"), ProfileHealth.sortForBrowsing(rows, now, networkKey).map { it.id })
+    }
+
+    @Test
     fun recentTransferFailureRanksBelowAnUntestedTransferOnTheSameNetwork() {
         val now = 30_000_000L
         val failed = profile(now, 3, 3).copy(id = "failed", lastDelayMs = 80,

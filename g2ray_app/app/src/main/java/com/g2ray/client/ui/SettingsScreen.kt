@@ -243,7 +243,7 @@ fun AccountsScreen(
     onManageVersions: (String) -> Unit,
     onManageProfiles: (String) -> Unit
 ) {
-    val accounts by viewModel.quotaOrderedAccounts.collectAsStateWithLifecycle()
+    val accounts by viewModel.newestAccounts.collectAsStateWithLifecycle()
     val activeSelection by viewModel.activeSelection.collectAsStateWithLifecycle()
     val keys by viewModel.apiKeys.collectAsStateWithLifecycle()
     val profiles by viewModel.profiles.collectAsStateWithLifecycle()
@@ -301,12 +301,12 @@ fun AccountsScreen(
             ) {
                 Text(
                     text = if (controlPlane == null) {
-                        "Shared Worker is not configured. Codespaces with a direct GitHub token can still be woken."
+                        "Each Codespace with a GitHub token wakes, pairs and updates by itself. A shared Worker is optional."
                     } else {
                         "Shared Worker: ${controlPlane?.workerBaseUrl}"
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (controlPlane == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 standbyError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
                 PhoneTransferButton(viewModel, exporting = true)
@@ -498,7 +498,7 @@ fun AccountEditorScreen(
             OutlinedTextField(
                 value = displayName,
                 onValueChange = { displayName = it },
-                label = { Text("Display Name") },
+                label = { Text("Display Name (optional)") },
                 modifier = Modifier.fillMaxWidth()
             )
 
@@ -506,7 +506,7 @@ fun AccountEditorScreen(
                 value = codespaceName,
                 onValueChange = { codespaceName = it },
                 label = { Text("GitHub Codespace Name") },
-                supportingText = { Text("The exact Codespace name shown by GitHub.") },
+                supportingText = { Text("The name or web address of the Codespace. Its configs, routes and pairing follow by themselves.") },
                 modifier = Modifier.fillMaxWidth()
             )
 
@@ -1195,7 +1195,7 @@ fun ProfileImportScreen(
                     onDismissRequest = { showTargetPicker = false },
                     modifier = Modifier.heightIn(max = 320.dp).widthIn(max = 320.dp)
                 ) {
-                    accounts.sortedBy { it.priority }.forEach { account ->
+                    G2RayAccount.newestFirst(accounts).forEach { account ->
                         DropdownMenuItem(
                             text = {
                                 Column {

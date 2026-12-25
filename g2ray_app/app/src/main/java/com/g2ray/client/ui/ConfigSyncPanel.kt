@@ -33,6 +33,10 @@ internal fun ConfigSyncPanel(vm: G2RayViewModel, id: String, label: String? = nu
             var auto by remember(plan) { mutableStateOf(plan.previous?.automatic ?: true) }
             Text("${plan.pair.space} : ${plan.pair.port}  /  ${plan.ports}")
             var keepRetired by remember(plan) { mutableStateOf(true) }
+            if (result.deferredAddition) {
+                Text("These changes are applied by themselves after the VPN stops.")
+                return@Column
+            }
             if (!plan.additive) Text("Only previously synced configs will be updated or retired.")
             if (plan.retire.isNotEmpty()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -52,14 +56,17 @@ internal fun ConfigSyncPanel(vm: G2RayViewModel, id: String, label: String? = nu
             val scanner = rememberLauncherForActivityResult(ScanContract()) { scan ->
                 scan.contents?.let { sync.fetch(id, it) }
             }
-            OutlinedButton(onClick = {
+            Button(onClick = { sync.pairNow(id) }) { Text("Get configs now") }
+            Text("This normally happens by itself with the GitHub token or one config link.",
+                style = MaterialTheme.typography.bodySmall)
+            TextButton(onClick = {
                 scanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
                     .setPrompt("Scan the private Codespace pairing QR").setBeepEnabled(false)
                     .setOrientationLocked(false))
             }) {
                 Icon(Icons.Default.QrCodeScanner, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
-                Text("Pair & sync configs")
+                Text("Pair with a QR instead")
             }
         } else if (binding != null && label == null) {
             val enabled = result?.busy != true

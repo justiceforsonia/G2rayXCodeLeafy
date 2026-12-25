@@ -38,7 +38,7 @@ class RouteCandidateDiscoveryTest {
     @Test
     fun unavailableResolversUseOnlyMatchingCachedHintsAndKeepSavedProvenance() = runTest {
         val client = OkHttpClient.Builder().addInterceptor { throw IOException("offline") }.build()
-        val discovery = RouteCandidateDiscovery(client) { emptyList() }
+        val discovery = RouteCandidateDiscovery(client, gatewayRegions = emptyList()) { emptyList() }
         val endpoint = RouteEndpoint("space-443.app.github.dev", 443)
         val other = endpoint.copy(port = 8443)
         val results = discovery.discover(
@@ -50,6 +50,38 @@ class RouteCandidateDiscoveryTest {
         assertTrue(results.all { it.endpoint == endpoint })
         assertEquals(setOf("saved", "tunnel_hint"), results.first().sources)
         assertEquals(setOf("tunnel_hint"), results.last().sources)
+    }
+
+    @Test
+    fun everyRegionalGatewayIsACandidateEvenWithABlockedResolver() = runTest {
+        val gateways = mapOf("use2" to "40.84.90.94", "euw" to "57.153.247.10", "uks1" to "85.210.196.8")
+        val asked = CopyOnWriteArrayList<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val url = chain.request().url
+            val name = url.queryParameter("name")!!
+            val region = name.substringAfter("v3-").substringBefore('.')
+            if (region in gateways) asked += "${url.host} $region"
+            // Cloudflare is unreachable, and Google knows only one of the three names.
+            if (url.host == "cloudflare-dns.com") throw IOException("blocked")
+            val address = gateways[region]?.takeIf { region == "use2" }
+            val body = if (address == null) """{"Status":3,"Question":[{"name":"$name","type":1}]}"""
+                else """{"Status":0,"Question":[{"name":"$name","type":1}],"Answer":[
+                    {"name":"$name","type":5,"TTL":60,"data":"edge.eastus2.cloudapp.azure.com."},
+                    {"name":"edge.eastus2.cloudapp.azure.com","type":1,"TTL":60,"data":"$address"}]}"""
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body(body.toResponseBody("application/dns-json".toMediaType())).build()
+        }.build()
+        val discovery = RouteCandidateDiscovery(client, gatewayRegions = gateways.keys.toList()) { name ->
+            if ("v3-euw." in name) listOf(InetAddress.getByName(gateways.getValue("euw"))) else emptyList()
+        }
+        val found = discovery.discover(listOf("space-443.app.github.dev"), listOf("40.84.90.94"))
+        assertEquals(mapOf("40.84.90.94" to setOf("gateway_use2", "saved"), "57.153.247.10" to setOf("gateway_euw")),
+            found.associate { it.address to it.sources })
+        assertEquals(6, asked.size)
+        asked.clear()
+        assertTrue(discovery.discover(listOf("vpn.example.org")).isEmpty())
+        assertTrue("A custom front must not get GitHub's gateways", asked.isEmpty())
+        assertEquals(14, RouteCandidateDiscovery.GATEWAY_REGIONS.distinct().size)
     }
 
     private suspend fun RouteCandidateDiscovery.discover(
@@ -73,7 +105,7 @@ class RouteCandidateDiscoveryTest {
                 .message("OK").body(body.toResponseBody()).build()
         }.build()
         try {
-            val found = RouteCandidateDiscovery(client) { emptyList() }.discover(listOf(host))
+            val found = RouteCandidateDiscovery(client, gatewayRegions = emptyList()) { emptyList() }.discover(listOf(host))
             assertEquals(listOf("20.85.77.43"), found.map { it.address })
             assertEquals(setOf("google_doh"), found.single().sources)
         } finally {
@@ -94,7 +126,7 @@ class RouteCandidateDiscoveryTest {
                     .build()
             }
             .build()
-        val discovery = RouteCandidateDiscovery(client) {
+        val discovery = RouteCandidateDiscovery(client, gatewayRegions = emptyList()) {
             started.complete(Unit)
             release.await()
             emptyList()
@@ -132,7 +164,7 @@ class RouteCandidateDiscoveryTest {
                 throw IOException("Request ended")
             }
             .build()
-        val discovery = RouteCandidateDiscovery(client) { emptyList() }
+        val discovery = RouteCandidateDiscovery(client, gatewayRegions = emptyList()) { emptyList() }
         val job = async { discovery.discover(listOf("space-443.app.github.dev"), listOf("20.85.77.48")) }
         try {
             val result = withTimeout(7_000) { job.await() }
@@ -163,7 +195,7 @@ class RouteCandidateDiscoveryTest {
             }
             .build()
         try {
-            val discovery = RouteCandidateDiscovery(client) { listOf(InetAddress.getByName("20.125.70.28")) }
+            val discovery = RouteCandidateDiscovery(client, gatewayRegions = emptyList()) { listOf(InetAddress.getByName("20.125.70.28")) }
             val result = discovery.discover(listOf("space-443.app.github.dev"), listOf("20.85.77.48"))
             assertEquals(listOf("20.125.70.28", "20.85.77.48", "20.120.56.11"), result.map { it.address })
             assertEquals(setOf("system_dns"), result[0].sources)
@@ -192,7 +224,7 @@ class RouteCandidateDiscoveryTest {
                 throw IOException("Request ended")
             }
             .build()
-        val discovery = RouteCandidateDiscovery(client) { emptyList() }
+        val discovery = RouteCandidateDiscovery(client, gatewayRegions = emptyList()) { emptyList() }
         val job = launch { discovery.discover(listOf("space-443.app.github.dev")) }
         try {
             withTimeout(5_000) { started.await() }
@@ -229,7 +261,7 @@ class RouteCandidateDiscoveryTest {
                 }
                 .build()
             try {
-                val discovery = RouteCandidateDiscovery(client) { listOf(InetAddress.getByName("20.120.56.11")) }
+                val discovery = RouteCandidateDiscovery(client, gatewayRegions = emptyList()) { listOf(InetAddress.getByName("20.120.56.11")) }
                 val result = discovery.discover(listOf("space-443.app.github.dev"), listOf("20.69.79.91"))
                 assertEquals("unknownLength=$unknownLength", listOf("20.120.56.11", "20.69.79.91"), result.map { it.address })
                 assertEquals(setOf("system_dns"), result[0].sources)
@@ -247,7 +279,7 @@ class RouteCandidateDiscoveryTest {
         val client = OkHttpClient.Builder()
             .addInterceptor { throw IOException("Resolver unavailable") }
             .build()
-        val discovery = RouteCandidateDiscovery(client) { throw IOException("Resolver unavailable") }
+        val discovery = RouteCandidateDiscovery(client, gatewayRegions = emptyList()) { throw IOException("Resolver unavailable") }
 
         val result = discovery.discover(listOf("space-443.app.github.dev"), listOf("20.85.77.48"))
 
@@ -268,7 +300,7 @@ class RouteCandidateDiscoveryTest {
                     .build()
             }
             .build()
-        val discovery = RouteCandidateDiscovery(client) { throw CancellationException("Scan canceled") }
+        val discovery = RouteCandidateDiscovery(client, gatewayRegions = emptyList()) { throw CancellationException("Scan canceled") }
 
         discovery.discover(listOf("space-443.app.github.dev"), listOf("20.85.77.48"))
     }
@@ -279,7 +311,7 @@ class RouteCandidateDiscoveryTest {
             // Async OkHttp reports interceptor failures through IOException.
             .addInterceptor { throw IOException("Scan canceled", CancellationException("Scan canceled")) }
             .build()
-        val discovery = RouteCandidateDiscovery(client) { emptyList() }
+        val discovery = RouteCandidateDiscovery(client, gatewayRegions = emptyList()) { emptyList() }
 
         discovery.discover(listOf("space-443.app.github.dev"), listOf("20.85.77.48"))
     }
@@ -338,7 +370,7 @@ class RouteCandidateDiscoveryTest {
                 .header("Age", "2").message("OK").body(json.toResponseBody()).build()
         }.build()
         try {
-            val discovery = RouteCandidateDiscovery(client, nowMs = { now }) { emptyList() }
+            val discovery = RouteCandidateDiscovery(client, nowMs = { now }, gatewayRegions = emptyList()) { emptyList() }
             val network = RouteMeasurementContext.Snapshot("cell", 1L, 1L)
             val targets = mapOf(RouteEndpoint("space.example", 443) to emptyList<String>(),
                 RouteEndpoint("space.example", 8443) to listOf("20.85.77.49"))
@@ -366,7 +398,7 @@ class RouteCandidateDiscoveryTest {
         val client = OkHttpClient.Builder().addInterceptor { throw IOException("offline") }.build()
         val release = CountDownLatch(1)
         try {
-            val discovery = RouteCandidateDiscovery(client) { release.await(); emptyList() }
+            val discovery = RouteCandidateDiscovery(client, gatewayRegions = emptyList()) { release.await(); emptyList() }
             val a = RouteEndpoint("a.example", 443)
             val b = RouteEndpoint("b.example", 443)
             val result = withTimeout(7_000) {
@@ -382,7 +414,7 @@ class RouteCandidateDiscoveryTest {
 
     @Test
     fun discover_withoutHostnames_keepsBoundedValidSavedCandidates() = runTest {
-        val discovery = RouteCandidateDiscovery(OkHttpClient()) { emptyList() }
+        val discovery = RouteCandidateDiscovery(OkHttpClient(), gatewayRegions = emptyList()) { emptyList() }
 
         val candidates = discovery.discover(
             hostnames = emptyList(),
@@ -409,7 +441,7 @@ class RouteCandidateDiscoveryTest {
                     .build()
             }
             .build()
-        val discovery = RouteCandidateDiscovery(client) { emptyList() }
+        val discovery = RouteCandidateDiscovery(client, gatewayRegions = emptyList()) { emptyList() }
 
         discovery.discover(listOf("space-443.app.github.dev", "space-8443.app.github.dev"))
 

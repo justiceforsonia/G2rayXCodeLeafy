@@ -262,6 +262,9 @@ object VlessUriParser {
         }
     }
 
+    /** Routes the scanner created carry the address in their name. */
+    fun isScannedRoute(name: String): Boolean = routeCandidateSuffix.containsMatchIn(name)
+
     /**
      * Replaces only the dial address and display fragment. TLS SNI, Host,
      * transport, path, ALPN, fingerprint, and advanced query parameters stay

@@ -46,6 +46,7 @@ import com.g2ray.client.network.CodespaceWakeRequest
 import com.g2ray.client.network.GitHubCodespaceCoordinator
 import com.g2ray.client.network.GitHubCodespaceOutcome
 import com.g2ray.client.network.GitHubNetwork
+import com.g2ray.client.model.CodespaceWakeMode
 import com.g2ray.client.network.GitHubStartProvenance
 import com.g2ray.client.network.confirmsRunningSession
 import com.g2ray.client.network.confirmsStoppedCodespace
@@ -65,6 +66,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
@@ -159,6 +161,7 @@ class G2RayVpnService : VpnService() {
     private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycleOperationMutex = Mutex()
     private var startJob: Job? = null
+    @Volatile private var startupWake: Deferred<Boolean>? = null
     private var cleanupJob: Job? = null
     private var pendingStartAfterCleanup = false
     private var pendingStartIntent: Intent? = null
@@ -1495,6 +1498,8 @@ class G2RayVpnService : VpnService() {
                     }
 
                     val startupNetworkGeneration = underlyingNetworkGeneration.get()
+                    startupWake?.cancel()
+                    startupWake = startStoppedCodespaceEarly(profile, lifecycleToken)
                     var route = startBestEngineAndVerify(profile, tun, lifecycleToken)
                     if (!isTunnelCurrent(lifecycleToken, tun)) {
                         return@withLock
@@ -1718,6 +1723,8 @@ class G2RayVpnService : VpnService() {
         }
         startJob?.cancel()
         startJob = null
+        startupWake?.cancel()
+        startupWake = null
         trafficJob?.cancel()
         trafficJob = null
         healthJob?.cancel()
@@ -3457,6 +3464,40 @@ class G2RayVpnService : VpnService() {
         return lastFailure
     }
 
+    private suspend fun startupWakeWasSent(): Boolean = try {
+        startupWake?.await() == true
+    } catch (_: CancellationException) {
+        currentCoroutineContext().ensureActive()
+        false
+    }
+
+    /**
+     * A stopped Codespace needs about ten seconds to start. Asking GitHub beside the first route
+     * test, not after it failed, saves the time of that test. A running one is only looked up once.
+     */
+    private fun startStoppedCodespaceEarly(profile: G2RayProfile, lifecycleToken: Long): Deferred<Boolean>? {
+        if (diagnosticLifecycleToken == lifecycleToken ||
+            runCatching { vpnPreferences.getStandbyAccountId() }.getOrNull() != null) return null
+        val wake = activeWakeRecoveryConfig() ?: return null
+        val name = wake.request.githubCodespaceName.trim()
+        val token = wake.request.githubToken?.takeIf { it.isNotBlank() } ?: return null
+        if (!wake.accountEnabled || wake.accountId != activeAccountId || wake.request.mode == CodespaceWakeMode.WORKER ||
+            !CodespaceProfileIdentity.matches(profile, name)) return null
+        return scope.async(Dispatchers.IO) {
+            var sent = false
+            try {
+                // One status read and, only for a stopped Codespace, one start request.
+                githubCoordinator.ensureAvailable(name, token, maxAttempts = 1, requireExactIdentity = true,
+                    onStartProvenance = { sent = it != GitHubStartProvenance.NO_START_SENT })
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // The regular recovery reports what is wrong.
+            }
+            sent
+        }
+    }
+
     private suspend fun waitForDirectRouteAfterStart(
         profile: G2RayProfile,
         tun: ParcelFileDescriptor,
@@ -3652,13 +3693,15 @@ class G2RayVpnService : VpnService() {
             tryStandbyAfterShutdown(profile, tun, lifecycleToken, deadlineMs)?.let { return it }
         }
         val nearIdle = codespaceIdleWakeTimer.isNear(SystemClock.elapsedRealtime())
+        var startedEarly = false
         val earlyWake = if (initialFailureScope == RouteFailureScope.XrayRoute &&
             (nearIdle || checkStartupOrigin) && !waitingForUnderlyingNetwork &&
             isTunnelCurrent(lifecycleToken, tun)
         ) {
             val wake = activeWakeRecoveryConfig()
             val target = wake?.let { idleWakeTarget(profile, lifecycleToken, it) }
-            val shouldWake = if (wake == null || target == null) false else if (nearIdle) {
+            startedEarly = checkStartupOrigin && wake != null && startupWakeWasSent()
+            val shouldWake = if (startedEarly) true else if (wake == null || target == null) false else if (nearIdle) {
                 codespaceIdleWakeTimer.claimIfNear(target, SystemClock.elapsedRealtime())
             } else {
                 // No GitHub dependency on a healthy startup. An exact, stopped
@@ -3678,7 +3721,7 @@ class G2RayVpnService : VpnService() {
                 requestRecoveryWake(wake, profile, tun, lifecycleToken, wakeBudgetMs, retryCooldown, prioritizeIdleWake = true)
             } else null
         } else null
-        if (earlyWake is CodespaceWakeOutcome.Ready && !earlyWake.githubAlreadyAvailable &&
+        if (earlyWake is CodespaceWakeOutcome.Ready && (startedEarly || !earlyWake.githubAlreadyAvailable) &&
             !waitingForUnderlyingNetwork && isTunnelCurrent(lifecycleToken, tun)
         ) {
             // A newly available host may be usable through the existing core.

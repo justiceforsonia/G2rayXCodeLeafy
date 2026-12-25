@@ -168,7 +168,17 @@ class AppControlsTest {
         assertFalse(store.isConfirmedBlocked("one", now))
     }
 
-    @Test fun quotaUpdatesAreObservableAndPickerOrderReturnsAtUtcMonthRollover() {
+    @Test fun everyCodespaceListStartsWithTheOneAddedLast() {
+        val old = com.g2ray.client.model.G2RayAccount(id = "old", displayName = "A", workerBaseUrl = "",
+            codespaceName = "fixture-old", priority = 1, isDefault = true, createdAt = 10L, updatedAt = 99L)
+        val middle = old.copy(id = "middle", priority = 0, createdAt = 20L, isDefault = false)
+        val twin = middle.copy(id = "twin")
+        val new = old.copy(id = "new", priority = 9, createdAt = 30L, isDefault = false)
+        assertEquals(listOf("new", "twin", "middle", "old"),
+            com.g2ray.client.model.G2RayAccount.newestFirst(listOf(old, new, middle, twin)).map { it.id })
+    }
+
+    @Test fun quotaUpdatesAreObservableAndABlockEndsAtUtcMonthRollover() {
         val nextMonth = java.time.Instant.parse("2027-01-01T00:00:00Z").toEpochMilli()
         val now = nextMonth - 5_000L
         val store = QuotaEstimateStore(MemoryStore())
@@ -176,23 +186,18 @@ class AppControlsTest {
             id = "one", displayName = "One", workerBaseUrl = "", codespaceName = "fixture-one",
             priority = 1, isDefault = true, createdAt = 1L, updatedAt = 1L
         )
-        val second = first.copy(id = "two", displayName = "Two", priority = 2)
-        val accounts = listOf(first, second)
 
         val revision = store.changes.value
         store.recordConfirmedBlock(first.id, now)
         assertEquals(revision + 1, store.changes.value)
         val snapshot = store.snapshot(first.id)
         assertTrue(snapshot.isBlockedAt(now))
-        assertEquals(listOf(second, first), store.orderAccounts(accounts, now))
         assertEquals(5_000L, com.g2ray.client.data.quotaMonthRefreshDelayMs(now))
         assertEquals(1L, com.g2ray.client.data.quotaMonthRefreshDelayMs(nextMonth - 1))
         assertFalse(snapshot.isBlockedAt(nextMonth))
-        assertEquals(accounts, store.orderAccounts(accounts, nextMonth))
 
         store.clearConfirmedBlock(first.id)
         assertEquals(revision + 2, store.changes.value)
-        assertEquals(accounts, store.orderAccounts(accounts, now))
         store.save(first.id, QuotaEstimate(60, 3_600, now, quotaCycle(now), false))
         assertEquals(revision + 3, store.changes.value)
         assertEquals(60L, store.snapshot(first.id).estimate?.usedSeconds)

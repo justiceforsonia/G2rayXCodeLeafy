@@ -74,7 +74,11 @@ class MainActivity : ComponentActivity() {
                     // A finished VPN session proves that the Codespace runs.
                     VpnStateRepository.state.map { it.tunnelState }.distinctUntilChanged()
                         .filter { it == TunnelState.Disconnected }
-                        .collect { viewModel.autoOptimizeRoutesIfNeeded() }
+                        .collect {
+                            // New routes that only waited for the end of the session come first.
+                            viewModel.configSync.refreshActiveIfDue()
+                            viewModel.autoOptimizeRoutesIfNeeded()
+                        }
                 }
                 viewModel.measurementNetworkKey.filterNotNull().collect {
                     viewModel.autoOptimizeRoutesIfNeeded()

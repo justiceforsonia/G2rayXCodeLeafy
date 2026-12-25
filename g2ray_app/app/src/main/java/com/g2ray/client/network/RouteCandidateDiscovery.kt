@@ -54,6 +54,7 @@ internal data class DiscoveredRouteCandidate(
 internal class RouteCandidateDiscovery(
     httpClient: OkHttpClient,
     private val nowMs: () -> Long = { android.os.SystemClock.elapsedRealtime() },
+    private val gatewayRegions: List<String> = GATEWAY_REGIONS,
     private val systemLookup: (String) -> List<InetAddress>
 ) {
     private val httpClient = httpClient.newBuilder().followRedirects(false).build()
@@ -100,7 +101,15 @@ internal class RouteCandidateDiscovery(
                 }
             }
         }
+        // GitHub runs one gateway per region under a fixed name, and each of them reaches every
+        // Codespace. The Codespace's own name only gives the gateway nearest to the resolver.
+        val gateways = hosts.any { it.endsWith(CODESPACES_SUFFIX) }.let { github ->
+            if (!github) emptyList() else gatewayRegions.map { region ->
+                async(Dispatchers.IO) { queryGateway(region, network) }
+            }
+        }
         val answers = lookups.mapValues { (_, jobs) -> jobs.awaitAll().flatten() }
+        val regional = gateways.awaitAll().flatten()
         val groups = targets.map { (endpoint, saved) ->
             val sources = linkedMapOf<String, MutableSet<String>>()
             fun observe(address: String, source: String) {
@@ -109,6 +118,9 @@ internal class RouteCandidateDiscovery(
             }
             answers[normalizeHostname(endpoint.hostname)].orEmpty().forEach { (ip, source) -> observe(ip, source) }
             hints[endpoint.normalized()].orEmpty().forEach { observe(it, SOURCE_HINT) }
+            if (normalizeHostname(endpoint.hostname)?.endsWith(CODESPACES_SUFFIX) == true) {
+                regional.forEach { (ip, source) -> observe(ip, source) }
+            }
             saved.forEach { observe(it, SOURCE_EXISTING) }
             sources.entries.take(limit).map { (ip, labels) -> DiscoveredRouteCandidate(endpoint, ip, labels) }
         }
@@ -123,10 +135,28 @@ internal class RouteCandidateDiscovery(
         }
     }
 
-    private suspend fun queryOrEmpty(query: suspend () -> List<Pair<String, String>>): List<Pair<String, String>> {
+    private suspend fun queryGateway(
+        region: String, network: RouteMeasurementContext.Snapshot?
+    ): List<Pair<String, String>> {
+        val name = "v3-$region.cluster.rel.tunnels.api.visualstudio.com"
+        val source = SOURCE_GATEWAY + region
+        // Some networks block one of the resolvers, so the next one is asked only without an answer.
+        return queryOrEmpty(GATEWAY_QUERY_TIMEOUT_MS) { queryDoh(CLOUDFLARE_DOH, name, network).map { it to source } }
+            .ifEmpty { queryOrEmpty(GATEWAY_QUERY_TIMEOUT_MS) { queryDoh(GOOGLE_DOH, name, network).map { it to source } } }
+            .ifEmpty {
+                queryOrEmpty(GATEWAY_QUERY_TIMEOUT_MS) {
+                    interruptibleDnsLookup { systemLookup(name) }.filterIsInstance<Inet4Address>()
+                        .mapNotNull(InetAddress::getHostAddress).map { it to source }
+                }
+            }
+    }
+
+    private suspend fun queryOrEmpty(
+        timeoutMs: Long = QUERY_TIMEOUT_MS, query: suspend () -> List<Pair<String, String>>
+    ): List<Pair<String, String>> {
         currentCoroutineContext().ensureActive()
         return try {
-            withTimeoutOrNull(QUERY_TIMEOUT_MS) { query() }.orEmpty()
+            withTimeoutOrNull(timeoutMs) { query() }.orEmpty()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -204,8 +234,14 @@ internal class RouteCandidateDiscovery(
 
     companion object {
         private const val MAX_HOSTNAMES = 4
-        const val MAX_CANDIDATES = 24
+        const val MAX_CANDIDATES = 32
         private const val QUERY_TIMEOUT_MS = 5_000L
+        private const val GATEWAY_QUERY_TIMEOUT_MS = 2_500L
+        private const val CODESPACES_SUFFIX = ".app.github.dev"
+        const val SOURCE_GATEWAY = "gateway_"
+        val GATEWAY_REGIONS = listOf(
+            "use", "use2", "usw2", "usw3", "euw", "eun1", "uks1", "inc1", "asse", "jpe1", "aue", "aue01", "auc1", "brs"
+        )
         private const val MAX_CACHE_ENTRIES = 48
         private const val MAX_TTL_SECONDS = 300L
         private const val MAX_CNAME_DEPTH = 8

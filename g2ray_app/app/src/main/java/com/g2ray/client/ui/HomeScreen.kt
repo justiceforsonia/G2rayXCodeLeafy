@@ -84,7 +84,7 @@ fun HomeScreen(
     val activeProfile by viewModel.activeProfile.collectAsStateWithLifecycle()
     val activeApiKey by viewModel.activeApiKey.collectAsStateWithLifecycle()
     val activeGitHubToken by viewModel.activeGitHubToken.collectAsStateWithLifecycle()
-    val accounts by viewModel.quotaOrderedAccounts.collectAsStateWithLifecycle()
+    val accounts by viewModel.newestAccounts.collectAsStateWithLifecycle()
     val codespaceProfiles by viewModel.activeCodespaceProfiles.collectAsStateWithLifecycle()
     val delayStates by viewModel.profileDelayStates.collectAsStateWithLifecycle()
     val measurementNetworkKey by viewModel.measurementNetworkKey.collectAsStateWithLifecycle()

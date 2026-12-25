@@ -4333,6 +4333,45 @@ test_recover_now_json_treats_followup_ready_probe_as_success() {
     pass "recover now json treats follow-up ready probe as success"
 }
 
+test_cold_start_opens_the_port_while_the_engine_starts() {
+    reset_runtime_paths
+    (
+        CODESPACE_NAME="behavior-space"
+        PORT_DOMAIN="behavior-space-443.app.github.dev"
+        XRAY_PORT=443
+        printf '{}' > "$CONFIG_FILE"
+        local order="$TMP_ROOT/cold-start-order" publish_status=0 started=0 deadline
+        : > "$order"
+        record_resume_gap() { return 0; }
+        _detect_codespace_name() { printf '%s\n' "behavior-space"; }
+        refresh_port_domains() { return 0; }
+        xray_listener_ready() { (( started == 1 )); }
+        wait_for_port() { return 0; }
+        force_public_runtime_ports() { printf 'publish\n' >> "$order"; return "$publish_status"; }
+        publish_runtime_ports_if_needed() { printf 'publish-again\n' >> "$order"; return 0; }
+        start_xray() {
+            # The engine start only returns after it saw the publication: a sequential start hangs here.
+            deadline=$((SECONDS + 10))
+            until grep -Fxq publish "$order"; do
+                (( SECONDS < deadline )) || return 1
+                sleep 0.05
+            done
+            started=1
+        }
+        prepare_headless_runtime "silent_start" >/dev/null || fail "the port is opened only after the engine start"
+        [[ "$(cat "$order")" == publish ]] || fail "a published port was published again"
+
+        started=0; publish_status=1; : > "$order"
+        prepare_headless_runtime "silent_start" >/dev/null || fail "a failed publication stopped a healthy engine"
+        [[ "$(tr '\n' ' ' < "$order")" == "publish publish-again " ]] || fail "a failed publication was not repeated"
+
+        start_xray() { return 1; }
+        started=0; publish_status=0; : > "$order"
+        ! prepare_headless_runtime "silent_start" >/dev/null || fail "a failed engine start was reported as ready"
+    )
+    pass "a cold start opens the port while the engine starts"
+}
+
 test_headless_start_prepares_listener_without_waiting_for_edge() {
     (
         reset_runtime_paths
@@ -4370,8 +4409,8 @@ test_regional_gateways_are_candidates_for_codespaces_only() {
     (
         reset_runtime_paths
         curl_remote_ip() { return 0; }
-        getent() { return 1; }
-        dig() { return 1; }
+        # Covers dig and getent, which would otherwise ask the real DNS.
+        timeout() { return 1; }
         G2RAY_WIDE_DNS_DISCOVERY=0
         TUNNEL_GATEWAY_REGIONS='use2 euw bad;name'
         json_dns_ips() {
@@ -6197,6 +6236,7 @@ test_recover_now_stops_after_engine_start_failure
 test_recover_now_json_reports_ready_contract
 test_recover_now_json_reports_settling_contract
 test_recover_now_json_treats_followup_ready_probe_as_success
+test_cold_start_opens_the_port_while_the_engine_starts
 test_headless_start_prepares_listener_without_waiting_for_edge
 test_headless_start_command_preserves_failures
 test_generate_config_feedback_preserves_failure_status

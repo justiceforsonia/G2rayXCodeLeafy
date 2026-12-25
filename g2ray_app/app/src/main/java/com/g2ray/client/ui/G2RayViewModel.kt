@@ -199,18 +199,8 @@ class G2RayViewModel internal constructor(
     private val _diagnosticsEnabled = MutableStateFlow(initialSettings.diagnosticsEnabled)
     val diagnosticsEnabled = _diagnosticsEnabled.asStateFlow()
     internal val quotaEstimates = (application as G2RayApplication).quotaEstimates
-    val quotaOrderedAccounts = combine(accounts, quotaEstimates.changes, flow {
-        while (true) {
-            emit(Unit)
-            delay(com.g2ray.client.data.quotaMonthRefreshDelayMs(System.currentTimeMillis()))
-        }
-    }) { candidates, _, _ ->
-        try {
-            quotaEstimates.orderAccounts(candidates, System.currentTimeMillis())
-        } catch (_: IllegalStateException) {
-            candidates.sortedBy { it.priority }
-        }
-    }.flowOn(Dispatchers.IO).stateIn(viewModelScope, SharingStarted.WhileSubscribed(), accounts.value)
+    val newestAccounts = accounts.map(G2RayAccount::newestFirst)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(), G2RayAccount.newestFirst(accounts.value))
     private var accountSwitchJob: Job? = null
     internal fun saveQuotaFromBundle(accountId: String, input: String) =
         viewModelScope.launch(Dispatchers.IO) {
@@ -398,6 +388,40 @@ class G2RayViewModel internal constructor(
                 }
             }
             return listOfNotNull(xhttp, ws).ifEmpty { unique.take(1) }
+        }
+
+        /** Nearest edge first. Without any distance (all connects blocked) nothing is dropped. */
+        internal fun nearestCandidates(
+            candidates: List<DiscoveredRouteCandidate>, distances: Map<String, Long>
+        ): List<DiscoveredRouteCandidate> {
+            if (distances.isEmpty()) return candidates
+            fun key(candidate: DiscoveredRouteCandidate) = "${candidate.address}:${candidate.endpoint.port}"
+            return candidates.filter { key(it) in distances }.sortedBy { distances.getValue(key(it)) }
+        }
+
+        internal fun edgesOf(
+            profiles: List<G2RayProfile>, candidates: List<DiscoveredRouteCandidate>
+        ): List<G2RayProfile> {
+            val templates = profiles.groupBy(::discoveryEndpoint)
+            return candidates.mapNotNull { candidate ->
+                templates[candidate.endpoint]?.firstOrNull()
+                    ?.let { VlessUriParser.withEndpointAddress(it, candidate.address).getOrNull() }
+            }
+        }
+
+        /**
+         * The scanner keeps a new route that passed the repeated check, or whose single check is
+         * close to the best route of this scan. The list then offers real alternatives, not every edge.
+         */
+        internal fun generatedRoutesToKeep(
+            measured: List<Triple<G2RayProfile, XrayDelaySummary, Boolean>>
+        ): List<G2RayProfile> {
+            val scored = measured.map { it to routeOptimizationScore(it.second, it.first.transport) }
+                .filter { it.second != Long.MAX_VALUE }.sortedBy { it.second }
+            val best = scored.firstOrNull()?.second ?: return emptyList()
+            return scored.filter { (route, score) ->
+                route.third && (routeIsConfirmed(route.second) || score <= best + best / 2 + KEEP_ROUTE_MARGIN_MS)
+            }.take(MAX_KEPT_ROUTES_PER_SCAN).map { it.first.first }
         }
 
         internal fun optimizationGuardCandidates(
@@ -701,8 +725,10 @@ class G2RayViewModel internal constructor(
         private const val AUTO_ROUTE_OPTIMIZATION_INTERVAL_MS = 30 * 60 * 1000L
         private const val AUTO_ROUTE_OPTIMIZATION_START_DELAY_MS = 1_500L
         private const val OPTIMIZATION_WAKE_FRESHNESS_MS = 5 * 60 * 1000L
-        private const val MAX_ROUTE_OPTIMIZATION_PROBES = 30
-        private const val MAX_GENERATED_ROUTE_PROBES = 12
+        private const val MAX_ROUTE_OPTIMIZATION_PROBES = 36
+        private const val MAX_GENERATED_ROUTE_PROBES = 18
+        private const val MAX_KEPT_ROUTES_PER_SCAN = 10
+        private const val KEEP_ROUTE_MARGIN_MS = 100L
         private const val MAX_MANUAL_THROUGHPUT_PROBES = 3
         private const val MAX_AUTO_THROUGHPUT_PROBES = 3
 
@@ -777,7 +803,12 @@ class G2RayViewModel internal constructor(
         !startupBusy() && configurationMutationJob?.isActive != true &&
             savedDataUnavailableNow() == null && !isReloadingSavedData.value &&
             SocketProtector.vpnService?.hasVerifiedPrimary(id) == true
-    }) {
+    }, hasOwnerToken = { githubTokenFor(it) != null }, ownerToken = ::confirmedOwnerToken,
+        onRoutesChanged = { id ->
+            // The Codespace just answered, which is the evidence that a route test makes sense now.
+            availableWakeAt[id] = System.currentTimeMillis()
+            if (repository.activeSelection.value.accountId == id) autoOptimizeRoutesIfNeeded()
+        }) {
         configurationMutationAllowedNow() && configurationMutationJob?.isActive != true && savedDataReady.value
     }
     private val _isSavingSettings = MutableStateFlow(false)
@@ -952,6 +983,48 @@ class G2RayViewModel internal constructor(
             it.id == selection.apiKeyId && it.accountId == accountId && it.enabled &&
                 it.kind == ApiKeyKind.WORKER_WAKE_SECRET
         } ?: repository.enabledApiKey(accountId, ApiKeyKind.WORKER_WAKE_SECRET)
+    }
+
+    /**
+     * The sync request goes to an address made from the saved Codespace name. A mistyped name could
+     * belong to someone else, so GitHub must first confirm that this token owns that Codespace.
+     */
+    private suspend fun confirmedOwnerToken(accountId: String): ConfigSyncController.OwnerToken {
+        val name = accounts.value.firstOrNull { it.id == accountId }?.codespaceName?.trim().orEmpty()
+        val token = githubTokenFor(accountId)?.encryptedValue?.trim().orEmpty()
+        if (name.isEmpty() || token.isEmpty()) return ConfigSyncController.OwnerToken.None
+        val reply = githubCoordinator.readIdleStatus(name, token)
+        return when {
+            reply?.name != name -> ConfigSyncController.OwnerToken.None
+            reply.state?.lowercase() in setOf("available", "running") -> ConfigSyncController.OwnerToken.Confirmed(token)
+            else -> ConfigSyncController.OwnerToken.Asleep
+        }
+    }
+
+    /**
+     * Everything after "Codespace name and token": start it, fetch its configs, find and add the
+     * best routes, select one. A Codespace that already has configs is only refreshed.
+     */
+    private fun setUpAutomatically(accountId: String) {
+        val account = accounts.value.firstOrNull { it.id == accountId } ?: return
+        if (repository.activeSelection.value.accountId != accountId) return
+        when {
+            profiles.value.any { it.accountId == accountId } -> configSync.refreshActiveIfDue()
+            wakeControlConfigured(account) -> wakeUpCodespace()
+            else -> _statusMessage.value = "Add a GitHub token or import one config link to finish this Codespace."
+        }
+    }
+
+    private suspend fun finishAfterWake(accountId: String) {
+        if (repository.activeSelection.value.accountId != accountId) return
+        val waiting = profiles.value.none { it.accountId == accountId }
+        if (waiting) _statusMessage.value = "Codespace is running. Getting its configs..."
+        val paired = configSync.pairWhenReady(accountId, patienceMs = if (waiting) 180_000L else 0L)
+        if (waiting) _statusMessage.value = when {
+            paired && profiles.value.any { it.accountId == accountId } -> "Configs received. Finding the best route..."
+            else -> configSync.results.value[accountId]?.message ?: "The Codespace has not offered its configs yet."
+        }
+        if (repository.activeSelection.value.accountId == accountId) autoOptimizeRoutesIfNeeded()
     }
 
     private fun githubTokenFor(accountId: String): G2RayApiKey? {
@@ -1195,9 +1268,7 @@ class G2RayViewModel internal constructor(
         }
         currentWakeJob?.invokeOnCompletion { cause ->
             val id = readyAccountId ?: return@invokeOnCompletion
-            if (cause == null) viewModelScope.launch {
-                if (repository.activeSelection.value.accountId == id) autoOptimizeRoutesIfNeeded()
-            }
+            if (cause == null) viewModelScope.launch { finishAfterWake(id) }
         }
     }
 
@@ -1245,6 +1316,7 @@ class G2RayViewModel internal constructor(
         val profile = selected.profile
         if (profile == null) {
             _statusMessage.value = "No active VLESS config selected."
+            selected.account?.takeIf(::wakeControlConfigured)?.let { setUpAutomatically(it.id) }
             VpnStateRepository.state.update { previous ->
                 previous.copy(
                     tunnelState = if (previous.tunnelState == TunnelState.Blocked) TunnelState.Blocked else TunnelState.Error,
@@ -1468,16 +1540,13 @@ class G2RayViewModel internal constructor(
             onResult(Result.failure(IllegalStateException("Stop VPN before changing Codespace accounts.")))
             return
         }
-        val trimmedName = displayName.trim()
-        val trimmedCodespace = codespaceName?.trim()?.takeIf { it.isNotEmpty() }
-        val trimmedWorkerCodespaceId = workerCodespaceId?.trim()?.takeIf { it.isNotEmpty() } ?: trimmedCodespace
+        val trimmedCodespace = codespaceName?.let(CodespaceProfileIdentity::nameFromInput)?.takeIf { it.isNotEmpty() }
+        val trimmedName = displayName.trim().ifEmpty { trimmedCodespace?.let(CodespaceProfileIdentity::displayName).orEmpty() }
+        val trimmedWorkerCodespaceId = workerCodespaceId?.trim()?.takeIf { it.isNotEmpty() && it != codespaceName?.trim() }
+            ?: trimmedCodespace
         val trimmedUrl = workerUrl.trim().ifBlank { workerControlPlane.value?.workerBaseUrl.orEmpty() }
         val trimmedFallbackUrl = fallbackWorkerUrl?.trim()?.takeIf { it.isNotEmpty() }
 
-        if (trimmedName.isEmpty()) {
-            onResult(Result.failure(IllegalArgumentException("Account name is empty")))
-            return
-        }
         if (trimmedCodespace == null) {
             onResult(Result.failure(IllegalArgumentException("GitHub Codespace name is empty")))
             return
@@ -1528,10 +1597,12 @@ class G2RayViewModel internal constructor(
                     workerCodespaceId = trimmedWorkerCodespaceId,
                     wakeMode = wakeMode,
                     githubToken = githubToken
-                )
-                Unit
+                ).id
             },
-            onResult = onResult
+            onResult = { result ->
+                onResult(result.map { })
+                result.onSuccess(::setUpAutomatically)
+            }
         )
     }
 
@@ -1750,7 +1821,11 @@ class G2RayViewModel internal constructor(
                 repository.importProfiles(accountId, successes)
                 successes.size
             },
-            onResult = onResult
+            onResult = { result ->
+                onResult(result)
+                // One link is enough: the Codespace hands out its other routes for it.
+                if (result.isSuccess) configSync.fetch(accountId, automatic = true)
+            }
         )
     }
 
@@ -1972,15 +2047,20 @@ class G2RayViewModel internal constructor(
             vpnEnginePreferences.setLastRouteOptimizationAttemptAt(accountId, System.currentTimeMillis(), networkKey)
         }
         _statusMessage.value = "Discovering Codespaces routes from the phone network..."
-        val generatedProfiles = withContext(Dispatchers.IO) {
+        val (generatedProfiles, edgeDistances) = withContext(Dispatchers.IO) {
             val profiles = parsedProfiles.map { it.second }
             val targets = discoveryTargets(profiles)
             val discovered = routeCandidateDiscovery.discover(
                 targets, measurement, hints = vpnEnginePreferences.edgeHints(targets.keys)
             )
             checkMeasurementNetwork(measurement)
-            generateRouteCandidates(profiles, discovered,
-                limit = if (manual) discovered.size * 2 else MAX_GENERATED_ROUTE_PROBES)
+            // A plain connect is nearly free and takes away the edges this network cannot reach,
+            // so the real tests below go to the nearest ones first.
+            val distances = measureEdgeDistances(profiles + edgesOf(profiles, discovered))
+            checkMeasurementNetwork(measurement)
+            val reachable = nearestCandidates(discovered, distances)
+            generateRouteCandidates(profiles, reachable,
+                limit = if (manual) reachable.size * 2 else MAX_GENERATED_ROUTE_PROBES) to distances
         }
 
         val now = System.currentTimeMillis()
@@ -2002,8 +2082,6 @@ class G2RayViewModel internal constructor(
             testedIds.associateWith { ProfileDelayState(testing = true) }
         _statusMessage.value = "Verifying ${probes.size} routes through libXray from this phone..."
         val profilesToMeasure = probes.map { it.profile }
-        val edgeDistances = measureEdgeDistances(profilesToMeasure)
-        checkMeasurementNetwork(measurement)
         val summaries = if (manual) {
             measureRepeatedProfiles(profilesToMeasure, measurement)
         } else {
@@ -2042,9 +2120,9 @@ class G2RayViewModel internal constructor(
             return
         }
 
-        val generatedSuccesses = successful.mapNotNull { (probe, summary) ->
-            probe.profile.takeIf { probe.generated && routeIsConfirmed(summary) }
-        }
+        val generatedSuccesses = generatedRoutesToKeep(measured.map { (probe, summary) ->
+            Triple(probe.profile, summary, probe.generated)
+        })
         val idsBeforeImport = repository.profiles.value.mapTo(hashSetOf()) { it.id }
         val importedGenerated = withContext(Dispatchers.IO) {
             checkMeasurementNetwork(measurement)

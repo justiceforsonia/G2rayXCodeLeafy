@@ -2,6 +2,8 @@ package com.g2ray.client.network
 
 import com.g2ray.client.model.G2RayProfile
 import com.g2ray.client.model.StoredG2RayProfile
+import com.g2ray.client.parser.CodespaceProfileIdentity
+import com.g2ray.client.parser.VlessUriParser
 import java.util.UUID
 
 // Kept inside the encrypted account transaction. Profiles not listed here are manual.
@@ -20,6 +22,7 @@ internal class SyncPlan(
     val unchanged: Int, val ports: String, val managed: List<String>, val etag: String?
 ) {
     val additive get() = retire.isEmpty() && replacements.isEmpty()
+    val changesRoutes get() = added.isNotEmpty() || !additive
     val summary get() = "Added ${added.size} / Updated ${replacements.size} / Retired ${retire.size} / Unchanged $unchanged"
 
     // The next binding already excludes retirements. Keeping the rows without
@@ -31,6 +34,36 @@ internal class SyncPlan(
     }
 
     companion object {
+        /**
+         * Plan of a sync without the user. A Codespace accepts exactly one UUID, so its links with
+         * another one are dead and go. The same holds for an old path, but there only links that came
+         * from the Codespace or the scanner go. A route that merely left the export still works and stays.
+         */
+        fun stageAutomatically(
+            accountId: String, previous: SyncBinding?, pair: SyncPair,
+            current: List<StoredG2RayProfile>, bundle: SyncResult.Bundle
+        ): SyncPlan {
+            val uuid = bundle.profiles.first().uuid
+            val paths = bundle.profiles.groupBy({ it.transport }, { it.path })
+            val plan = stage(accountId, previous, pair, current, bundle)
+            val owned = previous?.managedIds.orEmpty().toSet()
+            val dead = current.filter { row ->
+                val profile = VlessUriParser.parse(row.rawUri).getOrNull() ?: return@filter false
+                CodespaceProfileIdentity.matches(profile, pair.space) &&
+                    (!profile.uuid.equals(uuid, ignoreCase = true) ||
+                        ((row.id in owned || VlessUriParser.isScannedRoute(row.displayName)) &&
+                            paths[profile.transport]?.contains(profile.path) == false))
+            }.mapTo(mutableSetOf()) { it.id }
+            // A dead link is replaced as a whole: its measurements describe another credential.
+            val replaced = plan.replacements.filterKeys { it in dead }.values.map { it.copy(id = UUID.randomUUID().toString()) }
+            val kept = plan.replacements.filterKeys { it !in dead }
+            // The Codespace lists its best routes first.
+            val order = bundle.profiles.withIndex().associate { (index, profile) -> profile.rawUri.trim() to index }
+            val added = (plan.added + replaced).sortedBy { order[it.rawUri] }
+            return SyncPlan(accountId, previous, pair, plan.base, added, kept, dead, plan.unchanged,
+                plan.ports, (plan.managed - dead + replaced.map { it.id }), plan.etag)
+        }
+
         fun stage(
             accountId: String, previous: SyncBinding?, pair: SyncPair,
             current: List<StoredG2RayProfile>, bundle: SyncResult.Bundle

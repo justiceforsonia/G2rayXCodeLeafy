@@ -62,7 +62,7 @@ internal fun ProjectVersionsScreen(vm: G2RayViewModel, accountId: String, onBack
         .minWithOrNull(compareBy({ it.priority }, { it.createdAt }))
     val key = accountKey(accountId)
     val codespace = account?.codespaceName
-    val sourceChoices = accounts.filter { it.id != accountId && accountKey(it.id) != null }
+    val sourceChoices = com.g2ray.client.model.G2RayAccount.newestFirst(accounts).filter { it.id != accountId && accountKey(it.id) != null }
     var publisherAccountId by rememberSaveable(accountId) { mutableStateOf<String?>(null) }
     val selectedPublisher = sourceChoices.firstOrNull { it.id == publisherAccountId }
     val publisherKey = accountKey(selectedPublisher?.id)
