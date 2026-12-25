@@ -199,7 +199,7 @@ object ProfileHealth {
         // assumed to be like the others, not better than all routes that were really tried.
         val measured = performance.values.map(::transferCost).sorted()
         val unknown = if (measured.isEmpty()) 0L
-            else maxOf(UNKNOWN_TRANSFER_PENALTY_MS, measured[measured.size / 2])
+            else maxOf(UNKNOWN_TRANSFER_PENALTY_MS, measured[(measured.size - 1) / 2])
         return profiles.sortedWith(compareBy<StoredG2RayProfile> { rank(it, now, networkKey) }
             .thenBy { hasFreshTransferFailure(it, now, networkKey) }
             .thenBy { profile ->

@@ -17,6 +17,8 @@ import com.g2ray.client.parser.VlessUriParser
 import com.g2ray.client.ui.G2RayViewModel
 import com.g2ray.client.vpn.XrayBridge
 import com.g2ray.client.vpn.XrayCallResult
+import com.g2ray.client.vpn.RunningRouteResult
+import com.g2ray.client.vpn.RoutePerformanceSummary
 import com.g2ray.client.vpn.XrayCoreManager
 import com.g2ray.client.vpn.XrayPingBatchConfig
 import com.g2ray.client.vpn.XrayPingBatchResult
@@ -33,6 +35,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
@@ -279,13 +282,25 @@ class RouteMeasurementContextTest {
         exerciseOptimization(listOf(70L, 80L, 90L), expectSecondary = false, changeNetwork = true)
     }
 
+    @Test
+    fun pressingOptimizeAlsoSelectsTheBestRoute() = runBlocking {
+        exerciseOptimization(listOf(70L, 80L, 90L), expectSecondary = true, manual = true)
+    }
+
+    @Test
+    fun pressingOptimizeKeepsTheSelectionWhenAutomaticOptimizationIsOff() = runBlocking {
+        exerciseOptimization(listOf(70L, 80L, 90L), expectSecondary = false, manual = true, automatic = false)
+    }
+
     private suspend fun exerciseOptimization(
         secondarySamples: List<Long?>,
         expectSecondary: Boolean,
         currentSamples: List<Long?> = listOf(160L, 160L, 160L),
         addDiscovery: Boolean = false,
         changeNetwork: Boolean = false,
-        distances: Map<String, Long> = emptyMap()
+        distances: Map<String, Long> = emptyMap(),
+        manual: Boolean = false,
+        automatic: Boolean = true
     ) {
         defaultNetwork = physical(100)
         val repository = AccountRepository(InMemorySecureStore())
@@ -325,9 +340,11 @@ class RouteMeasurementContextTest {
                 discoveryBatches.add(batch)
                 return@DelayBridge 400L
             }
-            if (batch <= 2) { if (primary) 160L else 40L }
-            else (if (primary) currentSamples else secondarySamples)[batch - 3]
-        }) {}
+            val samples = if (primary) currentSamples else secondarySamples
+            if (manual) samples[batch - 1]
+            else if (batch <= 2) { if (primary) 160L else 40L }
+            else samples[batch - 3]
+        }, runs = manual) {}
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
                 .body("{\"Answer\":[]}".toResponseBody()).build()
@@ -336,8 +353,14 @@ class RouteMeasurementContextTest {
         Dispatchers.setMain(dispatcher)
         val store = ViewModelStore()
         try {
-            val manager = XrayCoreManager(bridge)
-            val viewModel = G2RayViewModel(application, { manager }, VpnEnginePreferences(InMemorySecureStore())) {
+            // Pressing Optimize repeats the downloads, so the fixture must answer them.
+            val manager = if (!manual) XrayCoreManager(bridge) else XrayCoreManager(
+                bridge, { RunningRouteResult(true) }, localSocksListenerProbe = { true },
+                routePerformanceProbe = { RoutePerformanceSummary(true, 4_000_000L, 1_000_000L) }
+            )
+            val preferences = VpnEnginePreferences(InMemorySecureStore())
+            preferences.setAutoRouteOptimizationEnabled(automatic)
+            val viewModel = G2RayViewModel(application, { manager }, preferences) {
                 assertTrue(it.map { profile -> profile.address }.containsAll(imported.map { route -> route.address }))
                 distances
             }
@@ -349,12 +372,18 @@ class RouteMeasurementContextTest {
                 }))
             withTimeout(10_000L) { viewModel.measurementNetworkKey.first { it != null } }
 
-            viewModel.autoOptimizeRoutesIfNeeded()
+            if (manual) {
+                @Suppress("UNCHECKED_CAST")
+                (G2RayViewModel::class.java.getDeclaredField("_isVpnCoreAvailable")
+                    .apply { isAccessible = true }.get(viewModel) as MutableStateFlow<Boolean>).value = true
+                viewModel.optimizeRoutes()
+            } else viewModel.autoOptimizeRoutesIfNeeded()
+            // Already null when the manual run finished before this line.
             val job = G2RayViewModel::class.java.getDeclaredField("routeOptimizationJob")
-                .apply { isAccessible = true }.get(viewModel) as Job
+                .apply { isAccessible = true }.get(viewModel) as Job?
             dispatcher.scheduler.advanceTimeBy(1_500L)
             dispatcher.scheduler.runCurrent()
-            withTimeout(10_000L) { job.join() }
+            withTimeout(10_000L) { job?.join() }
 
             assertEquals(if (expectSecondary) imported[1].id else imported[0].id,
                 repository.activeSelection.value.profileId)
@@ -372,8 +401,9 @@ class RouteMeasurementContextTest {
                 assertEquals(before, repository.profiles.value)
                 assertTrue(viewModel.statusMessage.value.contains("Physical network changed"))
             } else {
-                assertEquals(5, bridge.batchCalls)
-                assertTrue(viewModel.statusMessage.value.startsWith("Route optimization verified"))
+                assertEquals(if (manual) 3 else 5, bridge.batchCalls)
+                assertTrue(viewModel.statusMessage.value, viewModel.statusMessage.value.startsWith(
+                    if (manual) "Checked 2/2 saved configs" else "Route optimization verified"))
                 assertTrue(repository.profiles.value.all { it.lastDelaySampleCount == 3 })
                 assertEquals(secondarySamples.filterNotNull().sorted().let { it[(it.size - 1) / 2] },
                     repository.profiles.value.single { it.id == imported[1].id }.lastDelayMs)
@@ -559,6 +589,7 @@ class RouteMeasurementContextTest {
 
     private class DelayBridge(
         private val delayFor: (XrayPingBatchConfig, Int) -> Long? = { _, _ -> 100L },
+        private val runs: Boolean = false,
         private val duringBatch: () -> Unit
     ) : XrayBridge {
         var batchCalls = 0
@@ -575,12 +606,14 @@ class RouteMeasurementContextTest {
             }, null)
         }
         override fun ping(base64Request: String): XrayPingResult = error("Unexpected sequential native fallback")
-        override fun registerDialerController(protectFd: (Int) -> Boolean) = error("Unexpected VPN startup")
-        override fun registerListenerController(protectFd: (Int) -> Boolean) = error("Unexpected VPN startup")
-        override fun setTunFd(fd: Int) = error("Unexpected VPN startup")
-        override fun newRunFromJsonRequest(datDir: String, configJson: String): String = error("Unexpected VPN startup")
-        override fun runFromJson(base64Request: String): XrayCallResult = error("Unexpected VPN startup")
-        override fun stop(): XrayCallResult = error("Unexpected VPN stop")
+        override fun registerDialerController(protectFd: (Int) -> Boolean) = check(runs) { "Unexpected VPN startup" }
+        override fun registerListenerController(protectFd: (Int) -> Boolean) = check(runs) { "Unexpected VPN startup" }
+        override fun setTunFd(fd: Int) = check(runs) { "Unexpected VPN startup" }
+        override fun newRunFromJsonRequest(datDir: String, configJson: String): String =
+            if (runs) configJson else error("Unexpected VPN startup")
+        override fun runFromJson(base64Request: String): XrayCallResult =
+            if (runs) XrayCallResult(true, null) else error("Unexpected VPN startup")
+        override fun stop(): XrayCallResult = if (runs) XrayCallResult(true, null) else error("Unexpected VPN stop")
         override fun getState() = false
     }
 

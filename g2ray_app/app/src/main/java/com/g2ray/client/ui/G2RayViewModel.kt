@@ -2236,12 +2236,13 @@ class G2RayViewModel internal constructor(
         }
 
         val addedCount = importedGenerated.count { it.id !in idsBeforeImport }
-        if (manual) {
-            _statusMessage.value = "Checked ${parsedProfiles.size}/${storedProfiles.size} saved configs and " +
-                "${generatedProfiles.size} new routes. ${summaries.count(::routeIsConfirmed)} passed repeated checks" +
-                (if (addedCount > 0) "; added $addedCount" else "") +
-                (if (invalidProfiles.isNotEmpty()) "; ${invalidProfiles.size} invalid kept" else "") +
-                ". Ranked for browsing. Selection unchanged."
+        val manualResult = "Checked ${parsedProfiles.size}/${storedProfiles.size} saved configs and " +
+            "${generatedProfiles.size} new routes. ${summaries.count(::routeIsConfirmed)} passed repeated checks" +
+            (if (addedCount > 0) "; added $addedCount" else "") +
+            (if (invalidProfiles.isNotEmpty()) "; ${invalidProfiles.size} invalid kept" else "") +
+            ". Sorted from best to worst. "
+        if (manual && !autoRouteOptimizationEnabled.value) {
+            _statusMessage.value = manualResult + "Selection unchanged."
             return
         }
 
@@ -2260,6 +2261,14 @@ class G2RayViewModel internal constructor(
             }
         }
         val selectedDelay = statuses[chosen?.id]?.delayMs
+        if (manual) {
+            _statusMessage.value = manualResult + when (chosen?.id) {
+                null -> "Selection unchanged: no route passed all checks."
+                selection.profileId -> "Kept ${chosen.displayName}."
+                else -> "Selected ${chosen.displayName}."
+            }
+            return
+        }
         _statusMessage.value = buildString {
             append("Route optimization verified ${successful.size}/${probes.size} configs")
             append(", consistency-confirmed ${summaries.count(::routeIsConfirmed)}/${probes.size}")
