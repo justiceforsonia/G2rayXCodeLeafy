@@ -549,6 +549,7 @@ class G2RayVpnServiceStartupTest {
                     workerWake = { _, _ -> error("Successful local repair does not require a wake") },
                     githubWake = { _, _ -> error("Local repair must go first for this failure") }
                 )))
+                setField(service, "githubCoordinator\$delegate", lazyOf(statusOnlyGitHub("Available")))
 
                 val result = invokeRoute(
                     service, "recoverRouteWithWorkerAttempt", profile, tun, 0L,
@@ -654,6 +655,61 @@ class G2RayVpnServiceStartupTest {
                 assertEquals(1, reads)
                 assertEquals(if (case.wake) 1 else 0, wakes)
                 assertEquals(1, bridge.starts)
+            }
+        }
+    }
+
+    private fun statusOnlyGitHub(state: String) = GitHubCodespaceCoordinator(object : GitHubCodespacesApiService {
+        override suspend fun getCodespace(codespaceName: String, authorization: String) =
+            Response.success(GitHubCodespaceResponse(name = codespaceName, state = state, pending_operation = false))
+
+        override suspend fun startCodespace(codespaceName: String, authorization: String):
+            Response<GitHubCodespaceResponse> = error("A status read must not start a host")
+    })
+
+    @Test
+    fun aServerThatStopsDuringUseIsWokenFirstAndTheSelectedRouteIsKept() = runTest {
+        for ((state, budgetMs) in listOf("Shutdown" to 45_000L, "ShuttingDown" to 180_000L)) {
+            withRejectedConfigService(RunningRouteProbe { RunningRouteResult(true) }) { service, tun, bridge ->
+                val profile = timedCodespaceProfile(service, minutesSinceLastUse = 1)
+                val repository = AccountRepository::class.java.cast(
+                    (G2RayVpnService::class.java.getDeclaredField("accountRepository\$delegate")
+                        .apply { isAccessible = true }.get(service) as Lazy<*>).value
+                )!!
+                val accountId = repository.accounts.value.single().id
+                val backup = profile("203.0.113.3")
+                val selected = repository.importProfile(accountId, "Selected", profile.rawUri, profile)
+                repository.importProfile(accountId, "Backup", backup.rawUri, backup)
+                repository.selectProfile(selected.id)
+                // Without a server the selected route fails; only the fixture's backup would connect.
+                bridge.rejectedAddresses = setOf(profile.address)
+                bridge.rejectionError = "Temporary tunnel failure"
+                setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                    override suspend fun probe() = if (bridge.running) RunningRouteResult(true)
+                    else RunningRouteResult(false, "No running core", failureScope = RouteFailureScope.XrayRoute)
+                })
+                setField(service, "githubCoordinator\$delegate", lazyOf(statusOnlyGitHub(state)))
+                var wakes = 0
+                setField(service, "codespaceWakeCoordinator\$delegate", lazyOf(CodespaceWakeCoordinator(
+                    workerWake = { _, _ -> error("Direct GitHub mode does not contact the Worker") },
+                    githubWake = { request, _ ->
+                        assertEquals("no local repair can help before the wake", 0, bridge.starts)
+                        assertEquals(state == "Shutdown", request.prioritizeIdleWake)
+                        assertTrue("$state: ${request.maxWaitMs}", request.maxWaitMs in budgetMs - 5_000L..budgetMs)
+                        wakes++
+                        bridge.rejectedAddresses = emptySet()
+                        GitHubCodespaceOutcome.Ready(GitHubCodespaceResponse(name = "fixture-space", state = "Available"))
+                    }
+                )))
+                val result = invokeRoute(
+                    service, "recoverRouteWithWorkerAttempt", profile, tun, 0L,
+                    "Full route failed", RouteFailureScope.XrayRoute,
+                    WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L, false
+                )
+                assertTrue("$state: ${result.error}", result.success)
+                assertEquals(1, wakes)
+                assertFalse("$state: ${bridge.addresses}", "203.0.113.3" in bridge.addresses)
+                assertEquals(selected.id, repository.activeSelection.value.profileId)
             }
         }
     }
@@ -1184,9 +1240,21 @@ class G2RayVpnServiceStartupTest {
             setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
                 override suspend fun probe(): RunningRouteResult {
                     if (++probes == 1) kotlinx.coroutines.delay(13_000L)
-                    return RunningRouteResult(true)
+                    return if (bridge.running) RunningRouteResult(true)
+                    else RunningRouteResult(false, "No running core", failureScope = RouteFailureScope.XrayRoute)
                 }
             })
+            // GitHub confirms the primary as stopped, so it is woken before its route is tried.
+            var wakes = 0
+            setField(service, "codespaceWakeCoordinator\$delegate", lazyOf(CodespaceWakeCoordinator(
+                workerWake = { _, _ -> error("Unexpected Worker wake") },
+                githubWake = { request, _ ->
+                    assertEquals("fixture-primary", request.codespaceName)
+                    assertEquals(listOf(backup.address), bridge.addresses)
+                    wakes++
+                    GitHubCodespaceOutcome.Ready(GitHubCodespaceResponse(name = "fixture-primary", state = "Available"))
+                }
+            )))
             val selection = repository.activeSelection.value
 
             // The real startup resolver dispatches IO, so its deadline must
@@ -1199,6 +1267,7 @@ class G2RayVpnServiceStartupTest {
                 )
             }
             assertTrue(result.success)
+            assertEquals(1, wakes)
             assertEquals(listOf(backup.address, primary.address), bridge.addresses)
             assertEquals(selection, repository.activeSelection.value)
             val activeAccount = G2RayVpnService::class.java.getDeclaredField("activeAccountId").apply { isAccessible = true }
@@ -1428,7 +1497,7 @@ class G2RayVpnServiceStartupTest {
             }
         )))
         block(service, tun, bridge, repository, selected, fallback)
-        assertEquals("The standby case must exercise the primary confirmation", 1, statusReads)
+        assertTrue("The standby case must exercise the primary confirmation: $statusReads", statusReads in 1..2)
         assertEquals(if (backupStartError == null) 0 else 1, peerStarts)
         preferences.setStandbyAccountId(null)
         assertNull(preferences.readSettings().standbyAccountId)

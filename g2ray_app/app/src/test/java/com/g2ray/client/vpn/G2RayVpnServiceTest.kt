@@ -952,7 +952,7 @@ class G2RayVpnServiceTest {
     }
 
     @Test
-    fun onlyReceivedHevTrafficProvesTheRouteStillCarriesResponses() {
+    fun onlyRealAnswersProveTheRouteStillCarriesResponses() {
         val previous = TrafficBytes(rxBytes = 100L, txBytes = 200L, rxTcpPayloadBytes = 50L)
 
         assertTrue(
@@ -969,11 +969,18 @@ class G2RayVpnServiceTest {
                 TrafficBytes(rxBytes = 100L, txBytes = 201L, rxTcpPayloadBytes = 50L)
             )
         )
-        assertFalse(
+        assertTrue(
             G2RayVpnService.measuredResponseTrafficAdvanced(
                 ActiveVpnEngine.XrayNative,
                 previous,
                 TrafficBytes(rxBytes = 101L, txBytes = 200L, rxTcpPayloadBytes = 51L)
+            )
+        )
+        assertFalse(
+            G2RayVpnService.measuredResponseTrafficAdvanced(
+                ActiveVpnEngine.XrayNative,
+                previous,
+                TrafficBytes(rxBytes = 900_000L, txBytes = 200L, rxTcpPayloadBytes = 50L)
             )
         )
         assertTrue(
@@ -1266,6 +1273,37 @@ class G2RayVpnServiceTest {
             assertEquals(null, reset.firstUnansweredTxAtMs)
             assertFalse(G2RayVpnService.shouldProbeTrafficWindow(engine, reset, reply, 95_000L, 60_000L))
         }
+    }
+
+    @Test
+    fun errorRepliesOfADeadServerAreNoAnswersInTheNativeEngine() {
+        // Measured: a stopped server went unnoticed for three minutes, because its gateway kept
+        // answering with errors and each answer counted as received data.
+        val engine = ActiveVpnEngine.XrayNative
+        val failed = RunningRouteResult(false, "public probe failed", failureScope = RouteFailureScope.XrayRoute)
+        val before = TrafficBytes(1_000L, 1_000L, rxTcpPayloadBytes = 700L)
+        val errors = TrafficBytes(400_000L, 60_000L, rxTcpPayloadBytes = 700L)
+        val answered = errors.copy(rxTcpPayloadBytes = 701L)
+        assertFalse(G2RayVpnService.shouldAllowRouteActivityGrace(failed, engine, before, errors))
+        assertFalse(G2RayVpnService.shouldSuppressRouteRecoveryAfterFailedReverification(failed, engine, before, errors))
+        assertTrue(G2RayVpnService.shouldAllowRouteActivityGrace(failed, engine, before, answered))
+        assertTrue(G2RayVpnService.shouldSuppressRouteRecoveryAfterFailedReverification(failed, engine, before, answered))
+
+        val idle = TrafficSpeed(rxTcpPayloadBytes = 700L)
+        val start = G2RayVpnService.trafficWindow(engine, null, idle, 0L)
+        val page = idle.copy(totalTxBytes = 3_000L, totalRxBytes = 9_000L, txBps = 3_000L, rxBps = 9_000L)
+        val window = requireNotNull(G2RayVpnService.trafficWindow(engine, start, page, 1_000L))
+        assertFalse(G2RayVpnService.shouldProbeTrafficWindow(engine, window, page, 10_900L, 60_000L))
+        assertTrue(G2RayVpnService.shouldProbeTrafficWindow(engine, window, page, 11_000L, 60_000L))
+        // An upload that the server takes is alive although no payload returns.
+        val accepted = page.copy(totalTxBytes = 900_000L, rxTcpPayloadBytes = 701L)
+        val upload = requireNotNull(G2RayVpnService.trafficWindow(engine, window, accepted, 9_000L))
+        assertFalse(G2RayVpnService.shouldProbeTrafficWindow(engine, upload, accepted, 60_000L, 60_000L))
+        // An older core cannot tell, so only a large silent request is suspicious there.
+        val old = page.copy(rxTcpPayloadBytes = null, totalRxBytes = 0L)
+        val oldWindow = requireNotNull(G2RayVpnService.trafficWindow(engine,
+            G2RayVpnService.trafficWindow(engine, null, TrafficSpeed(), 0L), old, 1_000L))
+        assertFalse(G2RayVpnService.shouldProbeTrafficWindow(engine, oldWindow, old, 60_000L, 60_000L))
     }
 
     @Test

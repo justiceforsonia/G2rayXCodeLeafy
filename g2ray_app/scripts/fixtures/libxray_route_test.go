@@ -49,6 +49,9 @@ func TestG2RayRouteOverrideRetainsOpenConnections(t *testing.T) {
 	if SelectG2RayStandby(true) == nil {
 		t.Fatal("stopped core accepted an override")
 	}
+	if _, err := G2RaySignsOfLife(); err == nil {
+		t.Fatal("stopped core reported signs of life")
+	}
 	config := fmt.Sprintf(`{
 		"stats":{},
 		"policy":{"system":{"statsOutboundDownlink":true,"statsOutboundUplink":true}},
@@ -88,8 +91,22 @@ func TestG2RayRouteOverrideRetainsOpenConnections(t *testing.T) {
 			t.Fatalf("got %q, want %c: %v", got, want, err)
 		}
 	}
+	alive := func() int64 {
+		n, err := G2RaySignsOfLife()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	quiet := alive()
 	primary := dial()
+	if alive() != quiet {
+		t.Fatal("an unanswered connection is no sign of life")
+	}
 	check(primary, 'P')
+	if alive() != quiet+1 {
+		t.Fatal("one byte of payload was not counted once")
+	}
 	preflight, err := dialG2RayRoute(ctx, g2rayStandby, dest)
 	if err != nil {
 		t.Fatal(err)

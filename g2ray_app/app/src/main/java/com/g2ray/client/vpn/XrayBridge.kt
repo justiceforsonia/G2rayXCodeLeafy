@@ -199,6 +199,8 @@ interface XrayBridge {
     fun warmPairedRoute(standby: Boolean): Boolean = false
     fun pickStandbyEdge(): Int? = null
     fun retiringRouteBytes(): Long? = null
+    /** Grows with every payload byte from a server and every upload it accepted; null if unknown. */
+    fun signsOfLife(): Long? = null
     fun selectPairedRoute(standby: Boolean, edge: Int = 0): Boolean = false
     fun stop(): XrayCallResult
     fun getState(): Boolean
@@ -421,6 +423,8 @@ class ReflectionXrayBridge internal constructor(
     }
 
     override fun retiringRouteBytes(): Long? = optionalRouteValue("g2rayRetiringBytes")
+
+    override fun signsOfLife(): Long? = optionalRouteValue("g2raySignsOfLife")
 
     override fun pickStandbyEdge(): Int? =
         optionalRouteValue("g2rayPickStandby")?.takeIf { it in 0L..2L }?.toInt()

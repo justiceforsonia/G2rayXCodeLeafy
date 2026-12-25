@@ -138,6 +138,17 @@ minutes, and apps had to reconnect.
    as a cost. With item 21 the long way to an American gateway no longer loses
    downloads, so the ranking now subtracts those two round trips. The selection, the
    list and the backups all use the same value.
+26. **A dead server went unnoticed for three minutes.** Found on 25 December by stopping
+   the Codespace while the phone used it. The default engine judged by the app's total
+   received bytes, and the gateway's error replies counted as life. The phone core now
+   counts real answers: payload from the server and uploads that it accepted. Without
+   such an answer for ten seconds the route is checked at once.
+27. **A stopped server is woken first.** After a route failure the app asks GitHub before
+   it restarts the tunnel or tries backups, which all lead to the same server. While
+   GitHub is still stopping the server it refuses a start (409, three of three), so the
+   app checks every 1.5 seconds and starts it right after. It then waits for the
+   selected route instead of settling on whichever backup answers first. That was
+   probably how the phone once ended up on the distant gateway of item 24.
 
 ## Results
 

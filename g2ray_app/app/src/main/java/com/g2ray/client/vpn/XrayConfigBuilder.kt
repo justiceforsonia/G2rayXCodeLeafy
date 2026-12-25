@@ -136,10 +136,11 @@ object XrayConfigBuilder {
             })
         }
         root.put("policy", buildClientPolicy().apply {
-            if (standbyProfile != null) {
-                root.put("stats", JSONObject())
-                put("system", JSONObject().put("statsOutboundUplink", true).put("statsOutboundDownlink", true))
-            }
+            // The payload that really arrives shows whether the route still works.
+            root.put("stats", JSONObject())
+            put("system", JSONObject().put("statsOutboundDownlink", true).apply {
+                if (standbyProfile != null) put("statsOutboundUplink", true)
+            })
         })
 
         val localInboundTag = if (engine == ActiveVpnEngine.Hev) "tun-socks" else "health-socks"

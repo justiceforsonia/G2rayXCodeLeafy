@@ -306,7 +306,7 @@ class G2RayVpnService : VpnService() {
     private var activeEngine: ActiveVpnEngine? = null
     private var hevTunnelRunning = false
     private val sessionProfileHealth = mutableMapOf<String, SessionProfileHealth>()
-    private val nativeTrafficSource = AndroidUidTrafficByteSource()
+    private val nativeTrafficSource = AndroidUidTrafficByteSource(readSignsOfLife = { core.signsOfLife() })
 
     companion object {
         const val NOTIFICATION_ID = 101
@@ -909,8 +909,12 @@ class G2RayVpnService : VpnService() {
                     currentTraffic.rxTcpPayloadBytes != null &&
                     currentTraffic.rxTcpPayloadBytes > previousTraffic.rxTcpPayloadBytes
                 ActiveVpnEngine.XrayNative -> {
-                    val receivedDelta = currentTraffic.rxBytes - previousTraffic.rxBytes
-                    receivedDelta >= NATIVE_TRAFFIC_PROGRESS_GRACE_BYTES
+                    val before = previousTraffic.rxTcpPayloadBytes
+                    val now = currentTraffic.rxTcpPayloadBytes
+                    // The app's total bytes include handshakes and the gateway's error replies,
+                    // which a dead server causes in plenty. Use them only without a better counter.
+                    if (before != null && now != null) now > before
+                    else currentTraffic.rxBytes - previousTraffic.rxBytes >= NATIVE_TRAFFIC_PROGRESS_GRACE_BYTES
                 }
                 null -> false
             }
@@ -922,9 +926,9 @@ class G2RayVpnService : VpnService() {
             previousTraffic: TrafficBytes?,
             currentTraffic: TrafficBytes?
         ): Boolean {
-            // Only HEV's upstream TCP payload counter can corroborate a path.
-            // Native UID bytes also include protected Worker/GitHub traffic.
-            return engine == ActiveVpnEngine.Hev &&
+            // Only a counter of real answers can corroborate a path. The app's
+            // total bytes also include protected Worker/GitHub traffic.
+            return previousTraffic?.rxTcpPayloadBytes != null && currentTraffic?.rxTcpPayloadBytes != null &&
                 shouldAllowRouteActivityGrace(route, engine, previousTraffic, currentTraffic)
         }
 
@@ -959,7 +963,8 @@ class G2RayVpnService : VpnService() {
             txBytesSinceLastRx: Long,
             txPacketsSinceLastRx: Long,
             timeSinceLastRxMs: Long,
-            timeSinceLastReverifyMs: Long
+            timeSinceLastReverifyMs: Long,
+            exactResponses: Boolean = false
         ): Boolean {
             val bulkRequestStalled = txBytesSinceLastRx >= ACTIVE_STALL_MIN_TX_BYTES
             val interactiveRequestStalled =
@@ -967,7 +972,8 @@ class G2RayVpnService : VpnService() {
                     txPacketsSinceLastRx >= ACTIVE_STALL_INTERACTIVE_MIN_TX_PACKETS
             val nativeRequestStalled =
                 engine == ActiveVpnEngine.XrayNative &&
-                    txBytesSinceLastRx >= NATIVE_STALL_MIN_TX_BYTES
+                    txBytesSinceLastRx >= if (exactResponses) ACTIVE_STALL_INTERACTIVE_MIN_TX_BYTES
+                    else NATIVE_STALL_MIN_TX_BYTES
             return (engine == ActiveVpnEngine.Hev && (bulkRequestStalled || interactiveRequestStalled) ||
                 nativeRequestStalled) &&
                 timeSinceLastRxMs >= ACTIVE_STALL_NO_RX_THRESHOLD_MS &&
@@ -983,10 +989,10 @@ class G2RayVpnService : VpnService() {
             if (!speed.sampleValid) return null
             val rx = when (engine) {
                 ActiveVpnEngine.Hev -> speed.rxTcpPayloadBytes ?: return null
-                ActiveVpnEngine.XrayNative -> speed.totalRxBytes
+                ActiveVpnEngine.XrayNative -> speed.rxTcpPayloadBytes ?: speed.totalRxBytes
             }
-            // ACKs are not application responses. Only HEV TCP payload or native
-            // RX progress resets the unanswered window.
+            // ACKs and error replies are not application responses. Only real
+            // answers of the server reset the unanswered window.
             return if (previous == null) {
                 ActiveStallWindow(rx, speed.totalTxBytes, 0L, speed.txPackets,
                     speed.totalTxBytes, speed.txPackets, nowMs)
@@ -1014,7 +1020,8 @@ class G2RayVpnService : VpnService() {
                 window.lastTxBytes - window.txBytesAtLastRxProgress,
                 window.lastTxPackets - window.txPacketsAtLastRxProgress,
                 unansweredMs,
-                timeSinceLastReverifyMs
+                timeSinceLastReverifyMs,
+                exactResponses = speed.rxTcpPayloadBytes != null
             )
         }
 
@@ -3702,36 +3709,47 @@ class G2RayVpnService : VpnService() {
         }
         val nearIdle = codespaceIdleWakeTimer.isNear(SystemClock.elapsedRealtime())
         var startedEarly = false
+        var stopping = false
         val earlyWake = if (initialFailureScope == RouteFailureScope.XrayRoute &&
-            (nearIdle || checkStartupOrigin) && !waitingForUnderlyingNetwork &&
-            isTunnelCurrent(lifecycleToken, tun)
+            !waitingForUnderlyingNetwork && isTunnelCurrent(lifecycleToken, tun)
         ) {
-            val wake = activeWakeRecoveryConfig()
+            // Unreadable account data must not keep the local repair below from running.
+            val wake = runCatching { activeWakeRecoveryConfig() }.getOrNull()
             val target = wake?.let { idleWakeTarget(profile, lifecycleToken, it) }
             startedEarly = checkStartupOrigin && wake != null && startupWakeWasSent()
             val shouldWake = if (startedEarly) true else if (wake == null || target == null) false else if (nearIdle) {
                 codespaceIdleWakeTimer.claimIfNear(target, SystemClock.elapsedRealtime())
             } else {
-                // No GitHub dependency on a healthy startup. An exact, stopped
-                // origin gets priority over repeating a failed local tunnel.
+                // No GitHub dependency on a healthy route. All saved routes lead to
+                // the same server, so none of them can help while it is stopped.
                 val generation = underlyingNetworkGeneration.get()
                 val status = wake.request.githubToken?.let { githubCoordinator.readIdleStatus(target.codespaceName, it) }
                 currentCoroutineContext().ensureActive()
-                isTunnelCurrent(lifecycleToken, tun) && routeNetworkIsCurrent(generation) &&
-                    activeWakeRecoveryConfig() == wake && status.confirmsStoppedCodespace(target.codespaceName)
+                val stopped = status.confirmsStoppedCodespace(target.codespaceName)
+                val current = isTunnelCurrent(lifecycleToken, tun) && routeNetworkIsCurrent(generation) &&
+                    activeWakeRecoveryConfig() == wake
+                stopping = current && !stopped && status.allowsRunningStandby(target.codespaceName)
+                current && stopped || stopping
             }
-            val wakeBudgetMs = minOf(IDLE_PRIORITY_WAKE_TIMEOUT_MS, deadlineMs - SystemClock.elapsedRealtime())
+            // GitHub needs most of a minute to finish stopping and accepts a start only then.
+            val wakeBudgetMs = (deadlineMs - SystemClock.elapsedRealtime())
+                .let { if (stopping) it else minOf(IDLE_PRIORITY_WAKE_TIMEOUT_MS, it) }
             if (wake != null && shouldWake && wakeBudgetMs > 0) {
                 markTunnelUnverified(
                     if (nearIdle) "The route failed near the estimated Codespace idle timeout. Checking GitHub first..."
+                    else if (stopping) "GitHub is stopping this Codespace. It starts again as soon as that is done..."
                     else "GitHub reports that this Codespace is stopped. Waking it now..."
                 )
-                requestRecoveryWake(wake, profile, tun, lifecycleToken, wakeBudgetMs, retryCooldown, prioritizeIdleWake = true)
+                requestRecoveryWake(
+                    wake, profile, tun, lifecycleToken, wakeBudgetMs, retryCooldown, prioritizeIdleWake = !stopping
+                )
             } else null
         } else null
-        if (earlyWake is CodespaceWakeOutcome.Ready && (startedEarly || !earlyWake.githubAlreadyAvailable) &&
-            !waitingForUnderlyingNetwork && isTunnelCurrent(lifecycleToken, tun)
-        ) {
+        // Its port opens a moment after GitHub reports a new server as available. Wait for the
+        // selected route then, instead of trying backups and staying on one of them.
+        val freshlyStarted = earlyWake is CodespaceWakeOutcome.Ready &&
+            (startedEarly || !earlyWake.githubAlreadyAvailable)
+        if (freshlyStarted && !waitingForUnderlyingNetwork && isTunnelCurrent(lifecycleToken, tun)) {
             // A newly available host may be usable through the existing core.
             val route = withTimeoutOrNull(IDLE_PRIORITY_ROUTE_CHECK_MS) { verifyRouteAfterTransition() }
             if (route?.success == true) return route
@@ -3742,7 +3760,7 @@ class G2RayVpnService : VpnService() {
             if (hevRepair.success) return hevRepair
             lastError = hevRepair.error ?: lastError
         }
-        repeat(MAX_LOCAL_ROUTE_RECOVERY_ATTEMPTS) { attempt ->
+        if (!freshlyStarted) repeat(MAX_LOCAL_ROUTE_RECOVERY_ATTEMPTS) { attempt ->
             if (!awaitUnderlyingNetwork(lifecycleToken, tun)) {
                 return RunningRouteResult(false, "VPN lifecycle changed while waiting for an underlying network")
             }
@@ -3758,7 +3776,7 @@ class G2RayVpnService : VpnService() {
         // If only the selected phone-to-edge path failed, a measured backup
         // can recover immediately. Keep one actual route attempt before wake;
         // unresolved or invalid candidates are skipped within a bounded scan.
-        val fastAlternative = tryAlternativeStoredProfiles(
+        val fastAlternative = if (freshlyStarted) null else tryAlternativeStoredProfiles(
             currentProfile = profile,
             tun = tun,
             lifecycleToken = lifecycleToken,

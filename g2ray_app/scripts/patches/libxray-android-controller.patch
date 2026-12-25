@@ -69,7 +69,7 @@ index b7f3d39..4ce62a6 100644
 diff --git a/invoke.go b/invoke.go
 --- a/invoke.go
 +++ b/invoke.go
-@@ -56,4 +56,20 @@ func Invoke(requestJSON string) string {
+@@ -56,4 +56,22 @@ func Invoke(requestJSON string) string {
  	case LibXrayMethodStopXray:
  		return encodeInvokeNoDataResponse(xray.StopXray())
 +	case "g2rayWarmStandby":
@@ -78,6 +78,8 @@ diff --git a/invoke.go b/invoke.go
 +		return encodeInvokeNoDataResponse(xray.WarmG2RayRoute(false))
 +	case "g2rayUseStandby":
 +		return encodeInvokeNoDataResponse(xray.SelectG2RayStandby(true))
++	case "g2raySignsOfLife":
++		return encodeInvokeResponse(xray.G2RaySignsOfLife())
 +	case "g2rayRetiringBytes":
 +		return encodeInvokeResponse(xray.G2RayRetiringBytes())
 +	case "g2rayPickStandby":
@@ -94,7 +96,7 @@ diff --git a/xray/g2ray_route.go b/xray/g2ray_route.go
 new file mode 100644
 --- /dev/null
 +++ b/xray/g2ray_route.go
-@@ -0,0 +1,221 @@
+@@ -0,0 +1,248 @@
 +package xray
 +
 +import (
@@ -113,6 +115,7 @@ new file mode 100644
 +	"github.com/xtls/xray-core/features/outbound"
 +	"github.com/xtls/xray-core/features/routing"
 +	"github.com/xtls/xray-core/features/stats"
++	"github.com/xtls/xray-core/transport/internet/splithttp"
 +)
 +
 +const (
@@ -175,6 +178,32 @@ new file mode 100644
 +				return 0, errors.New("missing paired counter")
 +			}
 +		}
++	}
++	return total, nil
++}
++
++// G2RaySignsOfLife grows whenever a server really delivers payload or takes an
++// upload. Handshakes and error pages of the gateway do not count, so a value
++// that stands still while the phone sends requests means a dead route.
++func G2RaySignsOfLife() (int64, error) {
++	coreServerMu.Lock()
++	defer coreServerMu.Unlock()
++	if coreServer == nil || !coreServer.IsRunning() {
++		return 0, errors.New("core is not running")
++	}
++	manager, ok := coreServer.GetFeature(stats.ManagerType()).(stats.Manager)
++	if !ok {
++		return 0, errors.New("no counters")
++	}
++	total, found := splithttp.G2RayAcceptedUploads(), false
++	for _, tag := range append([]string{"proxy", g2rayPrimary, "proxy-1", "proxy-2"}, standbyTags[:]...) {
++		if counter := manager.GetCounter("outbound>>>" + tag + ">>>traffic>>>downlink"); counter != nil {
++			total += counter.Value()
++			found = true
++		}
++	}
++	if !found {
++		return 0, errors.New("no route counters")
 +	}
 +	return total, nil
 +}

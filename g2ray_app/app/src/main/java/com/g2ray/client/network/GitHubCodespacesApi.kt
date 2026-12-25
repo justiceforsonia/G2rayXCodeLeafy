@@ -283,7 +283,7 @@ class GitHubCodespaceCoordinator(
         codespaceName: String,
         token: String,
         maxWaitMs: Long = 3 * 60 * 1000L,
-        maxAttempts: Int = 60,
+        maxAttempts: Int = 90,
         reconcileUncertainWorkerWake: Boolean = false,
         prioritizeIdleWake: Boolean = false,
         requireExactIdentity: Boolean = false,
@@ -554,7 +554,8 @@ class GitHubCodespaceCoordinator(
                 }
             }
 
-            val pollDelay = firstRegularPollAtMs?.let { (it - nowMs()).coerceAtLeast(0L) } ?: POLL_INTERVAL_MS
+            val pollDelay = firstRegularPollAtMs?.let { (it - nowMs()).coerceAtLeast(0L) }
+                ?: if (state == "shuttingdown") STOPPING_POLL_INTERVAL_MS else POLL_INTERVAL_MS
             firstRegularPollAtMs = null
             sleepBeforePoll(pollDelay)
         }
@@ -627,5 +628,6 @@ class GitHubCodespaceCoordinator(
         const val IDLE_STATUS_TIMEOUT_MS = 3_000L
         const val FIRST_CONFIRMED_START_POLL_MS = 1_000L
         const val POLL_INTERVAL_MS = 3_000L
+        const val STOPPING_POLL_INTERVAL_MS = 1_500L // nothing can start before it has stopped
     }
 }

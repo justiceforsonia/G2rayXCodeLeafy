@@ -4,11 +4,13 @@ import (
 	"context"
 	"io"
 	stdnet "net"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
@@ -295,5 +297,40 @@ func TestG2RayXHTTPClosedSocketsAreNoSignOfLife(t *testing.T) {
 	}
 	if took := time.Since(start); took > time.Second {
 		t.Fatalf("a dead path was given up only after %v", took)
+	}
+}
+
+type answeringTransport func(*http.Request) *http.Response
+
+func (f answeringTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r), nil }
+
+func TestG2RayXHTTPOnlyAcceptedUploadsProveALivingServer(t *testing.T) {
+	answer := func(status int, header http.Header, r *http.Request) *http.Response {
+		if header == nil {
+			header = http.Header{}
+		}
+		return &http.Response{StatusCode: status, Header: header, Body: http.NoBody, Request: r}
+	}
+	for _, c := range []struct {
+		name  string
+		reply func(*http.Request) *http.Response
+		want  int64
+	}{
+		{"accepted", func(r *http.Request) *http.Response { return answer(200, nil, r) }, 1},
+		{"gateway error", func(r *http.Request) *http.Response { return answer(404, nil, r) }, 0},
+		{"login page", func(r *http.Request) *http.Response {
+			if r.Method == http.MethodPost {
+				return answer(302, http.Header{"Location": {"http://example.invalid/login"}}, r)
+			}
+			return answer(200, nil, r)
+		}, 0},
+	} {
+		client := &DefaultDialerClient{transportConfig: &Config{}, httpVersion: "2",
+			client: &http.Client{Transport: answeringTransport(c.reply)}}
+		before := G2RayAcceptedUploads()
+		_ = client.PostPacket(context.Background(), "http://example.invalid/", "s", "0", buf.MergeBytes(nil, []byte("x")))
+		if got := G2RayAcceptedUploads() - before; got != c.want {
+			t.Errorf("%s: counted %d, want %d", c.name, got, c.want)
+		}
 	}
 }

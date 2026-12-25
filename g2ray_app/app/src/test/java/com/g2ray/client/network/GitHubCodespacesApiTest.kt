@@ -396,6 +396,23 @@ class GitHubCodespacesApiTest {
     }
 
     @Test
+    fun aStoppingCodespaceIsStartedSoonAfterItHasStopped() = runTest {
+        val pauses = mutableListOf<Long>()
+        val api = FakeGitHubApi(
+            getResponses = ArrayDeque(listOf("ShuttingDown", "ShuttingDown", "Shutdown", "Available").map {
+                Response.success(GitHubCodespaceResponse(name = "demo", state = it, pending_operation = false))
+            }),
+            startResponses = ArrayDeque(listOf(Response.success(202, GitHubCodespaceResponse(state = "Queued"))))
+        )
+        val outcome = GitHubCodespaceCoordinator(api, nowMs = { 0L }, sleep = { pauses += it })
+            .ensureAvailable("demo", "token")
+        assertTrue(outcome is GitHubCodespaceOutcome.Ready)
+        assertEquals(1, api.startCalls)
+        assertEquals(3, api.getCallsAtFirstStart)
+        assertEquals(listOf(1_500L, 1_500L), pauses.take(2))
+    }
+
+    @Test
     fun stoppedCodespaceStartsAfterItsPendingOperationClears() = runTest {
         val api = FakeGitHubApi(
             getResponses = ArrayDeque(listOf(

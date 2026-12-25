@@ -21,9 +21,11 @@ class XrayBridgeTest {
         for (data in listOf("2.9", "-0.5", "1e100", "\"2\"", "-1", "null")) {
             ProbeBridge.reply = """{"success":true,"data":$data}"""
             assertEquals(null, bridge.retiringRouteBytes())
+            assertEquals(null, bridge.signsOfLife())
             assertEquals(null, bridge.pickStandbyEdge())
         }
         ProbeBridge.reply = """{"success":true,"data":4294967298}"""
+        assertEquals(4294967298L, bridge.signsOfLife())
         assertEquals(4294967298L, bridge.retiringRouteBytes())
         assertEquals(null, bridge.pickStandbyEdge())
         for (reply in listOf("broken", null)) {

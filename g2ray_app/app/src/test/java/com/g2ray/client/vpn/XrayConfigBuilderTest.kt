@@ -28,7 +28,10 @@ class XrayConfigBuilderTest {
             val system = config.getJSONObject("policy").getJSONObject("system")
             assertTrue(config.has("stats") && system.getBoolean("statsOutboundUplink"))
             assertTrue(system.getBoolean("statsOutboundDownlink"))
-            assertFalse(JSONObject(XrayConfigBuilder.buildVpnConfig(primary, engine = engine)).has("stats"))
+            val single = JSONObject(XrayConfigBuilder.buildVpnConfig(primary, engine = engine))
+            assertTrue("answers are counted without a standby too", single.has("stats") &&
+                single.getJSONObject("policy").getJSONObject("system").getBoolean("statsOutboundDownlink"))
+            assertFalse(single.getJSONObject("policy").getJSONObject("system").has("statsOutboundUplink"))
             val peer = outbounds.getJSONObject(if (balanced) 2 else 1)
             assertEquals("g2ray-standby", peer.getString("tag"))
             assertFalse(peer.getJSONObject("mux").getBoolean("enabled"))
