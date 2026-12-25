@@ -316,7 +316,7 @@ func TestG2RayXHTTPOnlyAcceptedUploadsProveALivingServer(t *testing.T) {
 		reply func(*http.Request) *http.Response
 		want  int64
 	}{
-		{"accepted", func(r *http.Request) *http.Response { return answer(200, nil, r) }, 1},
+		{"accepted", func(r *http.Request) *http.Response { return answer(200, nil, r) }, 5},
 		{"gateway error", func(r *http.Request) *http.Response { return answer(404, nil, r) }, 0},
 		{"login page", func(r *http.Request) *http.Response {
 			if r.Method == http.MethodPost {
@@ -328,7 +328,7 @@ func TestG2RayXHTTPOnlyAcceptedUploadsProveALivingServer(t *testing.T) {
 		client := &DefaultDialerClient{transportConfig: &Config{}, httpVersion: "2",
 			client: &http.Client{Transport: answeringTransport(c.reply)}}
 		before := G2RayAcceptedUploads()
-		_ = client.PostPacket(context.Background(), "http://example.invalid/", "s", "0", buf.MergeBytes(nil, []byte("x")))
+		_ = client.PostPacket(context.Background(), "http://example.invalid/", "s", "0", buf.MergeBytes(nil, []byte("bytes")))
 		if got := G2RayAcceptedUploads() - before; got != c.want {
 			t.Errorf("%s: counted %d, want %d", c.name, got, c.want)
 		}

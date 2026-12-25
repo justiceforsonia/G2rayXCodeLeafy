@@ -182,7 +182,7 @@ new file mode 100644
 +	return total, nil
 +}
 +
-+// G2RaySignsOfLife grows whenever a server really delivers payload or takes an
++// G2RaySignsOfLife counts the bytes that a server really delivered or took as an
 +// upload. Handshakes and error pages of the gateway do not count, so a value
 +// that stands still while the phone sends requests means a dead route.
 +func G2RaySignsOfLife() (int64, error) {

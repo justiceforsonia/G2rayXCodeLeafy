@@ -142,7 +142,9 @@ minutes, and apps had to reconnect.
    the Codespace while the phone used it. The default engine judged by the app's total
    received bytes, and the gateway's error replies counted as life. The phone core now
    counts real answers: payload from the server and uploads that it accepted. Without
-   such an answer for ten seconds the route is checked at once.
+   such an answer for ten seconds the route is checked at once. A server that is being
+   stopped still answers about one request in six, so only a transfer of 32 KB or more
+   overrules a failed check.
 27. **A stopped server is woken first.** After a route failure the app asks GitHub before
    it restarts the tunnel or tries backups, which all lead to the same server. While
    GitHub is still stopping the server it refuses a start (409, three of three), so the

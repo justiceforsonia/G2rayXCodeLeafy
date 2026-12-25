@@ -143,7 +143,7 @@ index 8584616..b2a9856 100644
  		// if len(data) == 0 {
  		// 	return false
 diff --git a/transport/internet/splithttp/client.go b/transport/internet/splithttp/client.go
-index ec3128c..819f57d 100644
+index ec3128c..adbe38d 100644
 --- a/transport/internet/splithttp/client.go
 +++ b/transport/internet/splithttp/client.go
 @@ -38,6 +38,11 @@ type DefaultDialerClient struct {
@@ -270,7 +270,7 @@ index ec3128c..819f57d 100644
 +			return statusError(resp.StatusCode)
 +		}
 +		if resp.Request == nil || resp.Request.Method == method {
-+			acceptedUploads.Add(1) // not a login page that a redirect led to
++			acceptedUploads.Add(size) // not a login page that a redirect led to
  		}
  	} else {
  		// stringify the entire HTTP/1.1 request so it can be
@@ -1135,7 +1135,7 @@ index 0000000..725bb17
 +}
 diff --git a/transport/internet/splithttp/g2ray_path.go b/transport/internet/splithttp/g2ray_path.go
 new file mode 100644
-index 0000000..9e88416
+index 0000000..8b02b1d
 --- /dev/null
 +++ b/transport/internet/splithttp/g2ray_path.go
 @@ -0,0 +1,339 @@
@@ -1472,9 +1472,9 @@ index 0000000..9e88416
 +	return c.Conn.Close()
 +}
 +
-+// acceptedUploads counts the upload packets that the server took. During a
-+// long upload hardly any payload comes back, so this is the only proof that the
-+// server still works. The gateway of a stopped server never sends such a reply.
++// acceptedUploads counts the uploaded bytes that the server took. During a long
++// upload hardly any payload comes back, so this is the only proof that the server
++// still works. Bytes, because a stopping server still takes a few small packets.
 +var acceptedUploads atomic.Int64
 +
 +func G2RayAcceptedUploads() int64 { return acceptedUploads.Load() }

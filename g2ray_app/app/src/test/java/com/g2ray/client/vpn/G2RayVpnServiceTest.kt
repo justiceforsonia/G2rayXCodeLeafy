@@ -973,7 +973,7 @@ class G2RayVpnServiceTest {
             G2RayVpnService.measuredResponseTrafficAdvanced(
                 ActiveVpnEngine.XrayNative,
                 previous,
-                TrafficBytes(rxBytes = 101L, txBytes = 200L, rxTcpPayloadBytes = 51L)
+                TrafficBytes(rxBytes = 40_000L, txBytes = 200L, rxTcpPayloadBytes = 50L + 32_768L)
             )
         )
         assertFalse(
@@ -1283,7 +1283,10 @@ class G2RayVpnServiceTest {
         val failed = RunningRouteResult(false, "public probe failed", failureScope = RouteFailureScope.XrayRoute)
         val before = TrafficBytes(1_000L, 1_000L, rxTcpPayloadBytes = 700L)
         val errors = TrafficBytes(400_000L, 60_000L, rxTcpPayloadBytes = 700L)
-        val answered = errors.copy(rxTcpPayloadBytes = 701L)
+        // A stopping server still answers a few small requests; that is no working route.
+        val sporadic = errors.copy(rxTcpPayloadBytes = 700L + 20_000L)
+        assertFalse(G2RayVpnService.shouldSuppressRouteRecoveryAfterFailedReverification(failed, engine, before, sporadic))
+        val answered = errors.copy(rxTcpPayloadBytes = 700L + 32_768L)
         assertFalse(G2RayVpnService.shouldAllowRouteActivityGrace(failed, engine, before, errors))
         assertFalse(G2RayVpnService.shouldSuppressRouteRecoveryAfterFailedReverification(failed, engine, before, errors))
         assertTrue(G2RayVpnService.shouldAllowRouteActivityGrace(failed, engine, before, answered))

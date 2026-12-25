@@ -338,6 +338,9 @@ class G2RayVpnService : VpnService() {
         private const val ACTIVE_STALL_INTERACTIVE_MIN_TX_PACKETS = 4L
         private const val NATIVE_TRAFFIC_PROGRESS_GRACE_BYTES = 8L * 1024L
         private const val NATIVE_STALL_MIN_TX_BYTES = 64L * 1024L
+        // A server that is being stopped still answers about one request in six. Only a
+        // transfer that really moves may overrule failed route checks.
+        private const val LIVE_TRANSFER_MIN_BYTES = 32L * 1024L
         private const val MAX_LIVE_ROUTE_PROFILES = 3
         private const val OPTIONAL_ENDPOINT_DNS_GRACE_MS = 500L
         private const val READY_PRIMARY_OPTIONAL_DNS_GRACE_MS = 50L
@@ -368,6 +371,7 @@ class G2RayVpnService : VpnService() {
         private const val STANDBY_STATUS_TIMEOUT_MS = 2_500L
         private const val STANDBY_ATTACH_TIMEOUT_MS = 12_000L
         private const val IDLE_PRIORITY_ROUTE_CHECK_MS = 5_000L
+        private const val STARTED_ENDPOINT_WAIT_MS = 15_000L
         private const val DIRECT_ROUTE_SETTLE_TIMEOUT_MS = 2 * 60 * 1000L
         private const val DIRECT_ROUTE_PROBE_INTERVAL_MS = 3_000L
         private const val DIRECT_ROUTE_MIN_RETRY_MS = 750L
@@ -913,7 +917,7 @@ class G2RayVpnService : VpnService() {
                     val now = currentTraffic.rxTcpPayloadBytes
                     // The app's total bytes include handshakes and the gateway's error replies,
                     // which a dead server causes in plenty. Use them only without a better counter.
-                    if (before != null && now != null) now > before
+                    if (before != null && now != null) now - before >= LIVE_TRANSFER_MIN_BYTES
                     else currentTraffic.rxBytes - previousTraffic.rxBytes >= NATIVE_TRAFFIC_PROGRESS_GRACE_BYTES
                 }
                 null -> false
@@ -3750,9 +3754,12 @@ class G2RayVpnService : VpnService() {
         val freshlyStarted = earlyWake is CodespaceWakeOutcome.Ready &&
             (startedEarly || !earlyWake.githubAlreadyAvailable)
         if (freshlyStarted && !waitingForUnderlyingNetwork && isTunnelCurrent(lifecycleToken, tun)) {
+            waitUntilCodespaceEndpointReady(profile, maxWaitMs = STARTED_ENDPOINT_WAIT_MS, pollIntervalMs = 300L)
             // A newly available host may be usable through the existing core.
-            val route = withTimeoutOrNull(IDLE_PRIORITY_ROUTE_CHECK_MS) { verifyRouteAfterTransition() }
-            if (route?.success == true) return route
+            if (core.state.value == TunnelCoreState.Connected) {
+                val route = withTimeoutOrNull(IDLE_PRIORITY_ROUTE_CHECK_MS) { verifyRouteAfterTransition() }
+                if (route?.success == true) return route
+            }
         }
         if (initialFailureScope == RouteFailureScope.PacketEngine && activeEngine == ActiveVpnEngine.Hev) {
             markTunnelUnverified("The Android packet path stalled; restarting HEV without waking Codespaces...")
