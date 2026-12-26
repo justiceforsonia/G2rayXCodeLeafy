@@ -178,6 +178,28 @@ class RouteMeasurementContextTest {
     }
 
     @Test
+    fun theDefaultNetworkCountsAgainAsSoonAsTheVpnServiceIsGone() = runTest {
+        defaultNetwork = physical(100)
+        val context = RouteMeasurementContext(application)
+        val observed = mutableListOf<String?>()
+        val job = backgroundScope.launch { context.changes().toList(observed) }
+        for (release in listOf<(G2RayVpnService) -> Unit>(SocketProtector::releaseService, { SocketProtector.vpnService = null })) {
+            val service = G2RayVpnService()
+            SocketProtector.vpnService = service
+            SocketProtector.updateUnderlyingNetwork(physical(100))
+            // A stopping service gives up the network first and itself later, without any network event.
+            SocketProtector.updateUnderlyingNetwork(null)
+            runCurrent()
+            assertNull(observed.last())
+            release(service)
+            runCurrent()
+            assertNotNull(observed.last())
+            assertEquals(context.currentKey(), observed.last())
+        }
+        job.cancelAndJoin()
+    }
+
+    @Test
     fun failedObservationRegistrationIsFailClosedAndDoesNotCrashTheUi() = runTest {
         defaultNetwork = physical(100)
         failRegistration = true
@@ -292,6 +314,14 @@ class RouteMeasurementContextTest {
         exerciseOptimization(listOf(70L, 80L, 90L), expectSecondary = false, manual = true, automatic = false)
     }
 
+    @Test
+    fun aFailedDownloadDoesNotUseUpTheTestOfAnotherRoute() = runBlocking {
+        exerciseOptimization(listOf(70L, 80L, 90L), expectSecondary = true, manual = true, addDiscovery = true,
+            expectedTransfers = 3)
+        exerciseOptimization(listOf(70L, 80L, 90L), expectSecondary = true, manual = true, addDiscovery = true,
+            failedTransfers = 1, expectedTransfers = 4)
+    }
+
     private suspend fun exerciseOptimization(
         secondarySamples: List<Long?>,
         expectSecondary: Boolean,
@@ -300,7 +330,9 @@ class RouteMeasurementContextTest {
         changeNetwork: Boolean = false,
         distances: Map<String, Long> = emptyMap(),
         manual: Boolean = false,
-        automatic: Boolean = true
+        automatic: Boolean = true,
+        failedTransfers: Int = 0,
+        expectedTransfers: Int? = null
     ) {
         defaultNetwork = physical(100)
         val repository = AccountRepository(InMemorySecureStore())
@@ -354,9 +386,13 @@ class RouteMeasurementContextTest {
         val store = ViewModelStore()
         try {
             // Pressing Optimize repeats the downloads, so the fixture must answer them.
+            var transfers = 0
             val manager = if (!manual) XrayCoreManager(bridge) else XrayCoreManager(
                 bridge, { RunningRouteResult(true) }, localSocksListenerProbe = { true },
-                routePerformanceProbe = { RoutePerformanceSummary(true, 4_000_000L, 1_000_000L) }
+                routePerformanceProbe = {
+                    if (++transfers <= failedTransfers) RoutePerformanceSummary(false, error = "Timed out")
+                    else RoutePerformanceSummary(true, 4_000_000L, 1_000_000L)
+                }
             )
             val preferences = VpnEnginePreferences(InMemorySecureStore())
             preferences.setAutoRouteOptimizationEnabled(automatic)
@@ -392,15 +428,19 @@ class RouteMeasurementContextTest {
             assertEquals(before.map { it.id }, after.take(before.size).map { it.id })
             if (addDiscovery) {
                 val near = distances.isNotEmpty()
-                assertEquals(if (near) listOf(2, 3, 4, 5) else listOf(2), discoveryBatches)
-                assertEquals(if (near) setOf("20.85.77.48", "20.85.77.49") else setOf("20.85.77.48"),
+                assertEquals(if (manual) listOf(1, 2, 3) else if (near) listOf(2, 3, 4, 5) else listOf(2), discoveryBatches)
+                assertEquals(if (near || manual) setOf("20.85.77.48", "20.85.77.49") else setOf("20.85.77.48"),
                     after.drop(before.size).map { it.address }.toSet())
             } else assertEquals(before.size, after.size)
+            if (expectedTransfers != null) assertEquals(expectedTransfers, transfers)
             if (changeNetwork) {
                 assertEquals(3, bridge.batchCalls)
                 assertEquals(before, repository.profiles.value)
                 assertTrue(viewModel.statusMessage.value.contains("Physical network changed"))
+                assertEquals("an aborted scan must not hold back the next one", 0L,
+                    preferences.getLastRouteOptimizationAttemptAt(account.id))
             } else {
+                assertTrue(preferences.getLastRouteOptimizationAttemptAt(account.id) > 0L)
                 assertEquals(if (manual) 3 else 5, bridge.batchCalls)
                 assertTrue(viewModel.statusMessage.value, viewModel.statusMessage.value.startsWith(
                     if (manual) "Checked 2/2 saved configs" else "Route optimization verified"))

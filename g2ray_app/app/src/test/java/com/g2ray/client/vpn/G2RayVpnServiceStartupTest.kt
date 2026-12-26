@@ -1315,6 +1315,66 @@ class G2RayVpnServiceStartupTest {
         }
     }
 
+    /** Runs both halves of a start with a stopped primary: the early request and the recovery after the first route test. */
+    private suspend fun TestScope.startWithStandby(standbyState: String, token: Boolean = true): Triple<List<String>, List<String>, RunningRouteResult> {
+        val started = mutableListOf<String>()
+        var used = emptyList<String>()
+        lateinit var result: RunningRouteResult
+        withStandbyFixture(github = { bridge ->
+            object : GitHubCodespacesApiService {
+                override suspend fun getCodespace(codespaceName: String, authorization: String) =
+                    Response.success(GitHubCodespaceResponse(name = codespaceName, pending_operation = false, state = when {
+                        codespaceName == "fixture-backup" -> standbyState
+                        started.isEmpty() -> "Shutdown"
+                        else -> "Available".also { bridge.rejectedAddresses = emptySet() }
+                    }))
+
+                override suspend fun startCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
+                    started += codespaceName
+                    // GitHub really still calls it stopped here.
+                    return Response.success(200, GitHubCodespaceResponse(name = codespaceName, state = "Shutdown", pending_operation = false))
+                }
+            }
+        }) { service, tun, bridge, repository, primary, backup ->
+            if (token) repository.addApiKey(repository.accounts.value.single { it.codespaceName == "fixture-backup" }.id,
+                "Peer", "peer-token", kind = ApiKeyKind.GITHUB_TOKEN)
+            bridge.rejectedAddresses = if (standbyState == "Available") setOf(primary.address) else setOf(primary.address, backup.address)
+            bridge.rejectionError = "Temporary route failure"
+            val early = G2RayVpnService::class.java.getDeclaredMethod(
+                "startStoppedCodespaceEarly", G2RayProfile::class.java, Long::class.javaPrimitiveType
+            ).apply { isAccessible = true }.invoke(service, primary, 0L) as kotlinx.coroutines.Deferred<*>
+            setField(service, "startupWake", early)
+            result = withContext(Dispatchers.Default) {
+                invokeRoute(
+                    service, "recoverRouteWithWorkerAttempt", primary, tun, 0L,
+                    "Full route failed", RouteFailureScope.XrayRoute, WakeRetryCooldown(SystemClock::elapsedRealtime),
+                    SystemClock.elapsedRealtime() + 60_000L, true
+                )
+            }
+            used = bridge.addresses.toList()
+            setField(service, "startupWake", null)
+        }
+        return Triple(started, used, result)
+    }
+
+    @Test
+    fun aConfiguredStandbyThatIsStoppedDoesNotDelayTheStart() = runTest {
+        for ((state, token) in listOf("Shutdown" to true, "Shutdown" to false)) {
+            val (started, used, result) = startWithStandby(state, token)
+            assertTrue(result.error, result.success)
+            assertEquals("one request, and only for the primary", listOf("fixture-primary"), started)
+            assertFalse("the stopped standby must not be tried: $used", "203.0.113.3" in used)
+        }
+    }
+
+    @Test
+    fun aRunningStandbyIsUsedWithoutStartingThePrimary() = runTest {
+        val (started, used, result) = startWithStandby("Available")
+        assertTrue(result.error, result.success)
+        assertEquals(emptyList<String>(), started)
+        assertEquals(listOf("203.0.113.3"), used)
+    }
+
     @Test
     fun recoveryOfActivatedStandbyDoesNotReuseObsoletePrimaryProfile() = runTest {
         withStandbyFixture { service, tun, bridge, _, primary, backup ->
@@ -1448,6 +1508,7 @@ class G2RayVpnServiceStartupTest {
             name = "fixture-primary", state = "Shutdown", pending_operation = false
         ),
         backupStartError: Int? = null,
+        github: ((RejectingBridge) -> GitHubCodespacesApiService)? = null,
         block: suspend (G2RayVpnService, ParcelFileDescriptor, RejectingBridge, AccountRepository,
             G2RayProfile, G2RayProfile) -> Unit
     ) = withRejectedConfigService(runningRouteProbe = RunningRouteProbe { RunningRouteResult(true) }) { service, tun, bridge ->
@@ -1496,8 +1557,10 @@ class G2RayVpnServiceStartupTest {
                 }
             }
         )))
+        github?.let { setField(service, "githubCoordinator\$delegate", lazyOf(GitHubCodespaceCoordinator(it(bridge), sleep = {}))) }
         block(service, tun, bridge, repository, selected, fallback)
-        assertTrue("The standby case must exercise the primary confirmation: $statusReads", statusReads in 1..2)
+        if (github == null)
+            assertTrue("The standby case must exercise the primary confirmation: $statusReads", statusReads in 1..2)
         assertEquals(if (backupStartError == null) 0 else 1, peerStarts)
         preferences.setStandbyAccountId(null)
         assertNull(preferences.readSettings().standbyAccountId)

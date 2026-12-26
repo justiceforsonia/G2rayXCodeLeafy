@@ -30,7 +30,8 @@ data class ProfileDelayUpdate(
     val throughputError: String? = null,
     val delayTestedAt: Long? = null,
     val networkKey: String? = null,
-    val edgeMs: Long? = null
+    val edgeMs: Long? = null,
+    val warmMs: Long? = null
 )
 
 private data class ProfileImportRequest(
@@ -1035,6 +1036,7 @@ class AccountRepository(private val store: SecureKeyValueStore) {
                     (profile.lastDownloadBps != null || profile.lastThroughputError.isNullOrBlank())
                 val previousFailures = if (sameNetwork) profile.delayFailureCount else 0
                 val edgeMs = update.edgeMs?.takeIf { it > 0L } ?: profile.lastEdgeMs.takeIf { sameNetwork }
+                val warmMs = update.warmMs?.takeIf { it > 0L } ?: profile.lastWarmMs.takeIf { sameNetwork }
                 val delayUpdated = if (update.success && update.delayMs != null) {
                     profile.copy(
                         lastDelayMs = update.delayMs,
@@ -1050,6 +1052,7 @@ class AccountRepository(private val store: SecureKeyValueStore) {
                                 ?: "Only ${update.successfulSamples}/${update.sampleCount} delay samples succeeded"
                         } else null,
                         lastEdgeMs = edgeMs,
+                        lastWarmMs = warmMs,
                         updatedAt = now
                     )
                 } else {
@@ -1068,6 +1071,7 @@ class AccountRepository(private val store: SecureKeyValueStore) {
                         },
                         lastDelayError = update.error?.takeIf { it.isNotBlank() } ?: "Delay test failed",
                         lastEdgeMs = edgeMs,
+                        lastWarmMs = warmMs,
                         lastDownloadBps = if (invalidateSuccessfulTransfer) null else profile.lastDownloadBps,
                         lastUploadBps = if (invalidateSuccessfulTransfer) null else profile.lastUploadBps,
                         lastThroughputTestedAt = if (invalidateSuccessfulTransfer) null else profile.lastThroughputTestedAt,

@@ -240,6 +240,12 @@ class ProfileHealthTest {
         assertEquals(584L, ProfileHealth.warmDelay(960L, 188L))
         assertEquals("an impossible connect time must not win", 100L, ProfileHealth.warmDelay(400L, 300L))
         assertEquals(400L, ProfileHealth.warmDelay(400L, null))
+        // A measured time counts more than what a delay test lets one guess.
+        assertEquals(listOf("european", "american"), ProfileHealth.sortForBrowsing(
+            listOf(american.copy(lastWarmMs = 480L), european.copy(lastWarmMs = 250L)), now, networkKey).map { it.id })
+        // One lost test connection does not outweigh much quicker requests, two of three do.
+        assertEquals(390L, ProfileHealth.responseCost(1_400L, 1_900L, 500L, 2, 3, 200L, warmMs = 290L))
+        assertEquals(490L, ProfileHealth.responseCost(1_400L, 1_900L, 500L, 1, 3, 200L, warmMs = 290L))
     }
 
     @Test

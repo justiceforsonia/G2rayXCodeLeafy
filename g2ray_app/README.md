@@ -288,7 +288,7 @@ bounded wake/reverification, and Native also has a coarse physical-byte stall
 hint; neither is a guarantee of stall-free idle resume. See the
 [verification record](DEVICE_VERIFICATION_2026-10-12.md).
 
-The bundled core carries eight changes for browsing and app responsiveness:
+The bundled core carries nine changes for browsing and app responsiveness:
 
 - It connects its three shared edge connections in the background and replaces
   them before they run out, so page loads rarely wait for a new TLS handshake.
@@ -296,6 +296,12 @@ The bundled core carries eight changes for browsing and app responsiveness:
   one. While downloads or uploads occupy the three, it opens more, six at most,
   so a page does not wait behind a video. A socket holds at most 64 KB of unsent
   data, so pages stay usable while a photo is being sent.
+- Mobile carriers spread connections over several paths, chosen by the phone's
+  port numbers, and downloads on some of them crawl for as long as the connection
+  lives. Six sockets on different paths start at once and the first one wins. The
+  core then tests each new connection with 16 small answers (about 27 KB). When
+  the packets arrive in the wrong order, it replaces the connection, moves running
+  downloads, and prefers ports next to those of a good connection from then on.
 - With a server built from the same source, XHTTP connections survive the edge.
   GitHub ends every response after 300 seconds, and a silent one after 100. The
   app moves each download before that, or continues at the exact byte after a
@@ -330,11 +336,13 @@ them on the same phone, network, and VLESS profile before choosing one.
 Three compatibility switches are available beside the engine selector and apply
 to the next connection:
 
-- **Fast DNS (experimental)** is off by default. When enabled, Xray answers DNS
-  locally from a bounded FakeDNS pool and recovers the original hostname at
-  both the Native and HEV ingress. This can remove one proxied DNS exchange
-  from a new hostname, but some apps may retain fake addresses after the VPN is
-  stopped; turn it off if post-disconnect networking behaves incorrectly.
+- **Fast DNS** is on by default. Xray answers DNS locally from a bounded FakeDNS
+  pool and recovers the original hostname at both the Native and HEV ingress. The
+  Codespace then resolves the name. This removes one proxied DNS exchange from
+  each new hostname: 9 of 9 sites opened 0.34 s sooner on the measured mobile
+  line. The addresses stay valid when the app restarts its core. Some apps may
+  retain fake addresses after the VPN is stopped; turn it off if post-disconnect
+  networking behaves incorrectly.
 - **IPv4-only compatibility** is off by default. It removes IPv6 consistently
   from Android's VPN interface, Xray's native TUN, and HEV. Android then blocks
   IPv6 instead of letting it bypass the VPN. Use it only when a network or app

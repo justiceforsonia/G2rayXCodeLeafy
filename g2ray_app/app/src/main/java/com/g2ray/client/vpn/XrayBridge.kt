@@ -174,7 +174,9 @@ data class XrayDelaySummary(
     val jitterMs: Long?,
     val successfulSamples: Int,
     val totalSamples: Int,
-    val error: String?
+    val error: String?,
+    /** Time of a request over an open connection to the same edge, see WarmDelay. */
+    val warmMs: Long? = null
 )
 
 interface XrayBridge {

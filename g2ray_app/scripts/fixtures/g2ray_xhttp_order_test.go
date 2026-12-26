@@ -1,0 +1,230 @@
+package splithttp
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/xtls/xray-core/common/net"
+)
+
+// carrierPaths plays a carrier that spoils the order on some of its paths.
+type carrierPaths struct {
+	mu   sync.Mutex
+	seen map[string]*[2]uint32
+	bad  func(port int) bool
+}
+
+func (p *carrierPaths) order(c net.Conn) (packets, early uint32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	local := c.LocalAddr().(*net.TCPAddr)
+	count := p.seen[local.String()]
+	if count == nil {
+		count = new([2]uint32)
+		p.seen[local.String()] = count
+	}
+	count[0] += 30
+	if p.bad(local.Port) {
+		count[1] += 10
+	}
+	return count[0], count[1]
+}
+
+func useG2RayPaths(t *testing.T, bad func(port int) bool) *carrierPaths {
+	p := &carrierPaths{seen: make(map[string]*[2]uint32), bad: bad}
+	previous := socketOrder.Swap(packetOrder(p.order))
+	raceLoopback.Store(true)
+	t.Cleanup(func() { socketOrder.Store(previous); raceLoopback.Store(false) })
+	return p
+}
+
+type portConn struct {
+	raceConn
+	addr net.TCPAddr
+}
+
+func (c *portConn) LocalAddr() net.Addr { return &c.addr }
+
+func orderConn(record *connectRecord, ip string, port int) *trackedConn {
+	raw := &portConn{addr: net.TCPAddr{IP: net.ParseIP(ip), Port: port}}
+	return &trackedConn{Conn: raw, raw: raw, live: new(atomic.Int32), path: new(pathWatch), dialed: dialedSocket{conn: raw, record: record}}
+}
+
+func TestG2RayXHTTPPacketsInTheWrongOrderAreNoticed(t *testing.T) {
+	type look struct{ packets, early uint32 } // so far, every three seconds
+	for name, c := range map[string]struct {
+		looks  []look
+		crawls bool
+	}{
+		"good path":                     {[]look{{30, 0}, {80, 1}, {130, 3}}, false},
+		"bad path":                      {[]look{{30, 5}}, true},
+		"too few packets":               {[]look{{20, 9}}, false},
+		"lost packets now and then":     {[]look{{30, 0}, {60, 14}, {90, 14}, {120, 30}, {150, 45}, {180, 45}}, false},
+		"the path became a bad one":     {[]look{{30, 0}, {60, 9}, {90, 18}, {120, 27}}, true},
+		"the system tells nothing":      {[]look{{0, 0}, {0, 0}}, false},
+		"small shares on a long stream": {[]look{{1000, 40}, {2000, 90}, {3000, 130}, {4000, 200}}, false},
+		"losses on a fast line":         {[]look{{30, 0}, {6000, 1500}, {12000, 3000}, {18000, 5000}, {24000, 7000}}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var now look
+			previous := socketOrder.Swap(packetOrder(func(net.Conn) (uint32, uint32) { return now.packets, now.early }))
+			defer socketOrder.Store(previous)
+			record := new(connectRecord)
+			conn := orderConn(record, "10.0.0.1", 41008)
+			for _, now = range c.looks {
+				conn.noteRead(orderBytes)
+				conn.order.since = conn.order.since.Add(-3 * time.Second)
+			}
+			if got := conn.order.crawls.Load(); got != c.crawls {
+				t.Fatalf("crawls = %v", got)
+			}
+			if good, known := record.ports.blocks[41008/portBlock]; known && good == c.crawls {
+				t.Fatalf("the ports were remembered as good = %v", good)
+			}
+		})
+	}
+}
+
+func TestG2RayXHTTPGoodPortsAreUsedAgain(t *testing.T) {
+	addr := func(ip string, port int) net.Addr { return &net.TCPAddr{IP: net.ParseIP(ip), Port: port} }
+	record := new(connectRecord)
+	blocks := func() map[int]int {
+		found := make(map[int]int)
+		for _, port := range record.choosePorts() {
+			if port < firstPort || port > lastPort {
+				t.Fatalf("port %d", port)
+			}
+			found[port/portBlock]++
+		}
+		return found
+	}
+	if got := blocks(); len(got) != 2*raceSockets {
+		t.Fatalf("unknown paths: only %d different ones were tried", len(got))
+	}
+	record.learnPort(addr("10.0.0.1", 41017), false)
+	record.learnPort(addr("10.0.0.1", 41010), true)
+	for range 50 {
+		got := blocks()
+		if got[41010/portBlock] != raceSockets || got[41017/portBlock] != 0 || len(got) != raceSockets+1 {
+			t.Fatalf("known paths: %v", got)
+		}
+	}
+	record.learnPort(addr("10.9.9.9", 50000), false) // Wi-Fi instead of mobile data
+	if got := blocks(); len(got) != 2*raceSockets || len(record.ports.blocks) != 1 {
+		t.Fatalf("another network kept the old paths: %v", got)
+	}
+	for i := range 10 * knownBadLimit {
+		record.learnPort(addr("10.9.9.9", firstPort+portBlock*(i%3000)), false)
+		record.learnPort(addr("10.9.9.9", 50000), true)
+	}
+	if len(record.ports.blocks) > knownBadLimit+1 || !record.ports.blocks[50000/portBlock] {
+		t.Fatalf("%d paths are remembered", len(record.ports.blocks))
+	}
+}
+
+func TestG2RayXHTTPABadLineIsNotChangedForever(t *testing.T) {
+	setG2RayDuration(t, badLinePause, 50*time.Millisecond)
+	useG2RayPaths(t, func(int) bool { return true })
+	record := new(connectRecord)
+	conn := orderConn(record, "10.0.0.1", 41008)
+	conn.path.add(conn)
+	conn.noteRead(orderBytes)
+	if !conn.path.onSlowPath() {
+		t.Fatal("a crawling connection would stay")
+	}
+	for i := 1; i < allBad; i++ {
+		orderConn(record, "10.0.0.1", 41008+portBlock*i).noteRead(orderBytes)
+	}
+	if conn.path.onSlowPath() {
+		t.Fatal("connections are replaced although none is better")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if !conn.path.onSlowPath() {
+		t.Fatal("a better connection is never looked for again")
+	}
+}
+
+// The whole way: the first connections are bad, the running download leaves them
+// without losing a byte, and in the end the pool has good ones only.
+func TestG2RayXHTTPDownloadLeavesACrawlingConnection(t *testing.T) {
+	var dialed atomic.Int32
+	verdicts := make(map[int]bool)
+	useG2RayPaths(t, func(port int) bool {
+		bad, known := verdicts[port/portBlock]
+		if !known {
+			bad = dialed.Add(1) <= 2
+			verdicts[port/portBlock] = bad
+		}
+		return bad
+	})
+	backend, conns := startG2RayXHTTPServer(t)
+	dest, settings, accepted := g2rayEdge(t, backend, time.Minute, false)
+	client, err := Dial(context.Background(), dest, settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := <-conns
+	for i := range 12 {
+		exchangeG2Ray(t, client, server, g2rayRandom(2<<20, int64(i)), g2rayRandom(1000, int64(i)), 0)
+		time.Sleep(50 * time.Millisecond)
+	}
+	_ = client.Close()
+
+	globalDialerAccess.Lock()
+	pool := globalDialerMap[dialerConf{dest, settings}]
+	good := 0
+	for _, c := range pool.xmuxClients {
+		if c.onSlowPath() {
+			t.Error("a crawling connection is still in the pool")
+		} else if c.isReady() && !c.isUnproven() {
+			good++
+		}
+	}
+	globalDialerAccess.Unlock()
+	if good < 3 {
+		t.Errorf("%d good connections, want 3", good)
+	}
+	t.Logf("%d connections were accepted, %d paths judged", accepted.Load(), dialed.Load())
+	record := connectRecordOf(dest)
+	record.Lock()
+	defer record.Unlock()
+	if record.ports.bad != 0 || len(record.ports.blocks) < 2 {
+		t.Errorf("what was learned: %+v", record.ports)
+	}
+}
+
+// A wanted port that is taken must not cost the connection.
+func TestG2RayXHTTPTakenPortsAreNoObstacle(t *testing.T) {
+	useG2RayPaths(t, func(int) bool { return false })
+	backend, conns := startG2RayXHTTPServer(t)
+	dest, settings, _ := g2rayEdge(t, backend, time.Minute, false)
+	record := connectRecordOf(dest)
+	record.ports.local, record.ports.blocks = "127.0.0.1", map[int]bool{}
+	var taken []net.Listener
+	block := 0
+	for try := 5000; len(taken) < portBlock; try++ { // eight neighbours that are free now
+		for _, l := range taken {
+			_ = l.Close()
+		}
+		taken = nil
+		for i := range portBlock {
+			if l, err := net.Listen("tcp4", (&net.TCPAddr{IP: net.ParseIP("0.0.0.0"), Port: try*portBlock + i}).String()); err == nil {
+				taken = append(taken, l)
+			}
+		}
+		block = try
+	}
+	record.ports.blocks[block] = true
+	for _, l := range taken {
+		defer l.Close()
+	}
+	client, err := Dial(context.Background(), dest, settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exchangeG2Ray(t, client, <-conns, []byte("down"), []byte("up"), 0)
+	_ = client.Close()
+}

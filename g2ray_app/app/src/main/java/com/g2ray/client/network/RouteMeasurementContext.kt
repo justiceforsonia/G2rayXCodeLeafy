@@ -89,7 +89,9 @@ class RouteMeasurementContext(context: Context) {
                 runCatching { connectivity?.unregisterNetworkCallback(callback) }
             }
         }
-        return combine(defaultNetworkChanges, SocketProtector.underlyingNetworks) { observing, _ ->
+        return combine(
+            defaultNetworkChanges, SocketProtector.underlyingNetworks, SocketProtector.serviceExists
+        ) { observing, _, _ ->
             if (observing) currentKey() else null
         }.distinctUntilChanged()
     }

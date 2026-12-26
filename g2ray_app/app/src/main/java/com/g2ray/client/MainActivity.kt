@@ -77,7 +77,7 @@ class MainActivity : ComponentActivity() {
                         .collect {
                             // New routes that only waited for the end of the session come first.
                             viewModel.configSync.refreshActiveIfDue()
-                            viewModel.autoOptimizeRoutesIfNeeded()
+                            viewModel.autoOptimizeRoutesAfterSession()
                         }
                 }
                 viewModel.measurementNetworkKey.filterNotNull().collect {

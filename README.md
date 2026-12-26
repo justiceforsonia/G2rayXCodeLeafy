@@ -65,12 +65,15 @@ Two places matter, and they are independent:
   `bash ./g2ray.sh --exit-location --strict` fails unless two services see a US
   address.
 - **The entry point** is the IP address inside a link. Every GitHub gateway reaches
-  every Codespace, so a nearby gateway works for a distant server and does not
-  change the exit. From Iran to a Codespace in the USA, 12 of 12 downloads
-  finished over European gateways and 2 of 8 over American ones (25 December
-  2026, one mobile line). The Android app compares them by itself. In other
-  clients, pick a link with a gateway near you, such as `20.103.221.187` (Western
-  Europe), `20.90.66.7` (UK) or `48.209.130.140` (Northern Europe).
+  every Codespace, so any of them works and none changes the exit. From Iran to a
+  Codespace in the USA, a request over an open connection took 0.25 to 0.28 s
+  through the best American gateways and 0.39 to 0.48 s through European ones
+  (26 December 2026, one mobile line). Some gateways could not be reached at all,
+  and that varies. The Android app measures them by itself.
+- **Other clients** open a single connection, and about half of those are slow on
+  the way to America: 2 of 8 downloads finished there, 12 of 12 over Europe. Try a link
+  with a European gateway in them first, such as `20.103.221.187` (Western Europe),
+  `20.90.66.7` (UK) or `48.209.130.140` (Northern Europe).
 
 ## Hosting Boundary
 

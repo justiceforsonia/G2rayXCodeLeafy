@@ -125,23 +125,28 @@ object ProfileHealth {
         if (!isDelayFresh(profile, now, networkKey)) return Long.MAX_VALUE
         val median = profile.lastDelayMs?.takeIf { it in 1..9_999 } ?: return Long.MAX_VALUE
         return responseCost(median, profile.lastDelayP95Ms, profile.lastDelayJitterMs,
-            profile.lastDelaySuccessfulSamples, profile.lastDelaySampleCount, profile.lastEdgeMs)
+            profile.lastDelaySuccessfulSamples, profile.lastDelaySampleCount, profile.lastEdgeMs, profile.lastWarmMs)
     }
 
     /**
      * A delay test opens a new connection to the gateway, which takes one round trip for TCP and
      * one for TLS. The running VPN keeps connections open, so its requests do not pay for that.
      * Without this correction a near gateway wins although every request over it is slower.
+     * It is only an estimate, because TLS takes longer at some gateways.
      */
     internal fun warmDelay(median: Long, edgeMs: Long?): Long =
         (median - 2L * (edgeMs?.coerceAtLeast(0L) ?: 0L)).coerceAtLeast(median / 4L)
 
     internal fun responseCost(
-        median: Long, tail: Long?, jitter: Long?, successes: Int, samples: Int, edgeMs: Long? = null
+        median: Long, tail: Long?, jitter: Long?, successes: Int, samples: Int, edgeMs: Long? = null,
+        warmMs: Long? = null
     ): Long {
         val p95 = tail?.takeIf { it in median..60_000L } ?: median
         val jitterPenalty = jitter?.takeIf { it in 0..60_000L } ?: 0L
         val retries = (samples.coerceAtLeast(0) - successes.coerceAtLeast(0)).coerceAtLeast(0)
+        // The core races for its connections and keeps them. How much the setup of single ones varies
+        // says little about a page once the time over an open connection is known.
+        if (warmMs != null && warmMs in 1L..60_000L) return warmMs + retries * 100L
         return warmDelay(median, edgeMs) + (p95 - median) / 2L + jitterPenalty + retries * 300L
     }
 
@@ -185,7 +190,7 @@ object ProfileHealth {
     private fun lastDelayCost(profile: StoredG2RayProfile): Long {
         val median = profile.lastDelayMs?.takeIf { it in 1..9_999 } ?: return Long.MAX_VALUE
         return responseCost(median, profile.lastDelayP95Ms, profile.lastDelayJitterMs,
-            profile.lastDelaySuccessfulSamples, profile.lastDelaySampleCount, profile.lastEdgeMs)
+            profile.lastDelaySuccessfulSamples, profile.lastDelaySampleCount, profile.lastEdgeMs, profile.lastWarmMs)
     }
 
     private fun lastPerformance(profile: StoredG2RayProfile): RoutePerformanceSummary? =

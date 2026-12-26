@@ -151,6 +151,41 @@ minutes, and apps had to reconnect.
    app checks every 1.5 seconds and starts it right after. It then waits for the
    selected route instead of settling on whichever backup answers first. That was
    probably how the phone once ended up on the distant gateway of item 24.
+28. **A stopped standby delayed every cold start.** With a second Codespace configured
+   as standby, the app asked GitHub to start the selected one only after the standby
+   had failed too, about ten seconds late. It now checks the standby's state and
+   starts the selected server at once unless the standby is already running. A start
+   that another request sent is also followed every 1.5 seconds.
+29. **The best route is measured, not calculated.** Item 25 only estimated the time over
+   open connections, and TLS setup alone took up to 2.5 s at some gateways. The app
+   now asks each working gateway several small requests over open connections and
+   sorts by the best of three connections. A gateway that did not answer a connect
+   no longer gets credit for a near one. A route that answers quickly but cannot
+   download is rejected without using up the download test of another one.
+30. **The list went stale after every session.** When the VPN stopped, the app did not
+   notice that the phone's own network counted again. All results showed as stale and
+   the automatic comparison did not run. A scan that was cut short by pressing Start
+   also blocked the next one for 30 minutes. Both are fixed.
+31. **Fast DNS is on by default, and it survives a core restart.** Each new site opens
+   sooner because the name needs no trip through the tunnel. But the app keeps the VPN
+   interface while it restarts the core, and the new core did not know the addresses
+   that the old one had handed out. An app that still used one could not connect until
+   its own cache expired. The addresses now stay valid while the app runs.
+32. **The app could open twice.** Started from its notification or tile first and from
+   its icon later, it ran two copies of its page with separate route scans.
+33. **Some connections crawled although they connected quickly.** The carrier picks a
+   path by the phone's local port, and on about half of them the packets of one
+   connection arrive in the wrong order. The sender takes that for losses and slows
+   down for good. Item 25 compared connect times, which do not show this. Now each new
+   connection fetches 16 small answers at once (about 27 KB) and the core reads from
+   the system how many packets came too early. A bad connection is replaced, running
+   downloads continue on a good one, and later connections use neighbouring ports of
+   a good one. A connection that passed is replaced later only if it is slow as well,
+   because one lost packet on a fast line also lets many others come too early. After
+   eight bad ones in a row the line itself is bad, so the core stops replacing for ten
+   minutes. The six sockets of a new connection now also start on
+   different paths. Before, a crawling connection even attracted requests, because it
+   carried little traffic.
 
 ## Results
 
@@ -313,8 +348,57 @@ So the advice in the previous section, a European entry for an American server, 
 longer holds with this core. Subtracting two connect times from the old cold results
 predicts 0.58 and 0.84 s, close to what was measured.
 
-That the carrier uses two paths is a conclusion from these numbers. It was measured
-on one phone, one carrier and one evening.
+### Outages, cold starts and routes, 26 December
+
+Phone on mobile data, Codespace in the USA. Outage: the Codespace was stopped during use.
+
+| Check | Before | After |
+| --- | --- | --- |
+| Outage until pages load again, server stopped and started again | 190 to 205 s (4 runs) | 71 s |
+| First visits to 9 sites, Fast DNS off and on | 1.09 s to the first byte | 0.75 s, sooner on 9 of 9 |
+| The same 9 sites, IPv4-only off and on | 0.72 and 0.77 s | 0.75 s, no gain, so it stays off |
+
+Four gateways in turn, new core, connections already open, 9 requests, 9 pages and 3 downloads each:
+
+| Entry point | Small request | HTTPS page | Download |
+| --- | --- | --- | --- |
+| US, 40.84.90.94 | 0.24 s | 1.08 s | 0.1 Mbit/s |
+| US, 20.120.56.11 | 0.29 s | 0.65 s | 4.0 Mbit/s |
+| UK, 85.210.196.8 | 0.48 s | 0.78 s | 4.3 Mbit/s |
+| Western Europe, 20.103.221.187 | 0.44 s | 0.99 s | 4.4 Mbit/s |
+
+A few minutes later 40.84.90.94 downloaded at 3.3 Mbit/s and 20.120.56.11 at 0.1. So it
+was not the gateway but the single connection, and that led to item 33.
+
+Plain TLS connections to 40.84.90.94 with chosen local ports, no VPN, a file of 60 KB each:
+
+| Local ports | Packets that came too early, of about 51 |
+| --- | --- |
+| 41008 to 41015, three rounds within three minutes | 0 to 2 |
+| 41000 to 41007 and 41016 to 41023, the same rounds | 0 to 30, mostly 9 to 30 |
+| 36 ports, each in another group of eight | 16 connections 0, 17 connections 10 to 28, 2 connections 2 and 4, 1 did not connect |
+
+| 18 connections with free ports, 250 KB each | Connect time | Download |
+| --- | --- | --- |
+| 8 good ones, tested twice | 200 to 240 ms | 1.9 to 2.1 Mbit/s |
+| 9 bad ones | 208 to 239 ms | 0.1 to 0.3 Mbit/s |
+
+One more did not answer at all. 32 small answers at once showed the same: 0 of about 47
+packets too early on the eight good ports, 10 to 26 on 14 of the 16 bad ones, and the
+other two needed eight seconds.
+
+The app core in turn, freshly started each time, one, three and one downloads:
+
+| | Core before item 33 | Core with item 33 |
+| --- | --- | --- |
+| Downloads below 0.5 Mbit/s | 6 of 28 | 1 of 25, just below |
+| Slowest download | 0.0 Mbit/s | 0.5 Mbit/s |
+| Pages over 2 s, without the first after the start | 2, one of them failed | 0 |
+
+Seven more starts of the new core with a trace had no download below 0.5 Mbit/s.
+
+That the carrier uses several paths is a conclusion from these numbers. It was measured
+on one phone and one carrier.
 
 ### Android, emulator with the real app
 
@@ -366,6 +450,11 @@ decoder also dropped frames, so it cannot judge smooth playback.
 | Another FakeDNS range | The present one works; no gain was shown |
 | Wake over GitHub although a Worker is configured | The Worker is the chosen way; this is documented behaviour |
 | Newer Go, other MTU, segment and pool values | No defect and no measured gain |
+| Cancel a request that a second gateway connection repeats | None of 1,241 requests was answered late, and it would break normal handovers |
+| Race three sockets instead of six | With six, none of 40 attempts to a US gateway ended on a slow path. Half of single ones do, so three would by calculation fail one time in eight |
+| Close requests whose header takes over 30 s | Would close spare connections that a proxy opens ahead of time, see item 10 |
+| Refuse to connect when a location service does not report the USA | A failing third party would become an outage; the exit is fixed by the Codespace's region |
+| IPv4-only by default | No gain, see the table of 26 December |
 
 ## Limits
 

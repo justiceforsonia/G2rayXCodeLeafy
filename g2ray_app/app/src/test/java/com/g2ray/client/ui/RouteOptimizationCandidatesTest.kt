@@ -182,11 +182,36 @@ class RouteOptimizationCandidatesTest {
         assertEquals("1", choice("3", mapOf("1" to near, "2" to near, "3" to near)))
     }
 
+    // Measured on 26 December on the same line. TLS alone took 0.5 to 2.5 s at the American edge.
+    @Test
+    fun theMeasuredTimeOverOpenConnectionsBeatsTheEstimate() {
+        fun route(id: String, delay: Long, p95: Long, warm: Long?) = measured(id, delay).let {
+            it.copy(third = it.third.copy(p95Ms = p95, jitterMs = (p95 - delay) / 2, warmMs = warm))
+        }
+        val near = RoutePerformanceSummary(true, 1_200_000, 300_000)
+        val distances = mapOf("20.85.77.1:443" to 235L, "20.85.77.3:443" to 130L)
+        fun choice(american: Long?, european: Long?) = G2RayViewModel.automaticRouteChoice(
+            listOf(route("1", 1_150, 2_900, american), route("3", 780, 900, european)), "3", Transport.XHTTP,
+            mapOf("1" to near, "3" to near), 10_000, "cell", distances
+        )?.id
+        assertEquals("the estimate is misled", "3", choice(null, null))
+        assertEquals("1", choice(250L, 480L))
+        assertEquals("a small difference is no reason to switch", "3", choice(470L, 480L))
+        val order = listOf(route("1", 1_150, 2_900, 250L), route("2", 1_200, 2_900, 280L), route("3", 780, 900, 480L),
+            route("4", 700, 800, 410L))
+        assertEquals("the quickest routes are tried with a real transfer", listOf("3", "1", "2", "4"),
+            G2RayViewModel.transferTestOrder(order, "3", emptyMap()).map { it.first.id })
+        assertEquals("the nearest edge does not take the place of the quickest one", listOf("4", "1", "3", "2"),
+            G2RayViewModel.transferTestOrder(order, "4", distances).map { it.first.id })
+    }
+
     @Test
     fun aHostNameGetsTheNearestConnectTimeAndUnmeasuredEdgesChangeNothing() {
         assertEquals(188L, G2RayViewModel.edgeMs(overseas[0].second, distances))
         assertEquals(104L, G2RayViewModel.edgeMs(profile("xhttp", "demo-443.app.github.dev"), distances))
         assertNull(G2RayViewModel.edgeMs(overseas[0].second, emptyMap()))
+        assertNull("an edge that did not answer earns no credit",
+            G2RayViewModel.edgeMs(profile("xhttp", "20.85.77.9"), distances))
     }
 
     @Test

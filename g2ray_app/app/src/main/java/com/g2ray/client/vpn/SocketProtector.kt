@@ -19,10 +19,16 @@ object SocketProtector {
     private val owner = AtomicReference<G2RayVpnService?>(null)
     var vpnService: G2RayVpnService?
         get() = owner.get()
-        set(value) = owner.set(value)
+        set(value) {
+            owner.set(value)
+            _serviceExists.value = value != null
+        }
+    private val _serviceExists = MutableStateFlow(false)
+    /** Without a service the default network counts, so observers must hear when it goes. */
+    val serviceExists = _serviceExists.asStateFlow()
 
     internal fun releaseService(service: G2RayVpnService) {
-        owner.compareAndSet(service, null)
+        if (owner.compareAndSet(service, null)) _serviceExists.value = owner.get() != null
     }
 
     @Volatile

@@ -135,6 +135,6 @@ class PhoneTransferTest {
         assertThrows(IllegalStateException::class.java) { to.restoreTransfer(snapshot) }
         assertEquals(0, dest.atomicWriteCount)
         assertTrue(to.accounts.value.isEmpty() && to.profiles.value.isEmpty() && to.pairedIds.value.isEmpty())
-        assertFalse(VpnEnginePreferences(dest).isFastDnsEnabled())
+        assertFalse(VpnEnginePreferences(dest).isIpv4OnlyEnabled())
     }
 }

@@ -29,5 +29,7 @@ data class StoredG2RayProfile(
     val lastDelayNetworkKey: String? = null,
     val lastThroughputNetworkKey: String? = null,
     /** Plain connect time to the gateway, measured together with [lastDelayMs]. */
-    val lastEdgeMs: Long? = null
+    val lastEdgeMs: Long? = null,
+    /** Time of a request over an open connection, which is what a page waits for. */
+    val lastWarmMs: Long? = null
 )

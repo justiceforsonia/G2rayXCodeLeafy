@@ -441,8 +441,8 @@ Run each case with both **HEV** and **Native** engines:
 2. Enable **Fast DNS**, reconnect, repeat the uncached-site test, and record
    time to first content. Test TLS, plain HTTP, and an app using raw TCP.
 3. Stop the VPN after Fast DNS use. Confirm normal mobile networking and DNS
-   recover immediately; if an app retains a `240.0.0.0/12` answer, leave the
-   feature off for release on that Android version.
+   recover immediately; if an app retains a `240.0.0.0/12` answer, turn the
+   feature off for release on that Android version. It is on by default.
 4. With IPv4-only compatibility off, verify both IPv4 and IPv6 test endpoints.
 5. Enable IPv4-only compatibility and reconnect. Confirm IPv4 works, IPv6 is
    blocked rather than bypassing the VPN, and a broken-IPv6 test app falls back

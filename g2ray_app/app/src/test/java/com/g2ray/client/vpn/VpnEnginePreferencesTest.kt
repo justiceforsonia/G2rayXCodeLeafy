@@ -8,22 +8,23 @@ import org.junit.Test
 
 class VpnEnginePreferencesTest {
     @Test
-    fun compatibilityFeatures_defaultOffAndPersistExplicitChoices() {
+    fun defaultsAreTheMeasuredOnesAndExplicitChoicesPersist() {
         val preferences = VpnEnginePreferences(InMemoryStore())
 
-        assertFalse(preferences.isFastDnsEnabled())
+        assertTrue(preferences.isFastDnsEnabled())
+        assertEquals(VpnSettingsSnapshot(), preferences.readSettings())
         assertFalse(preferences.isIpv4OnlyEnabled())
         assertFalse(preferences.isDpiCompatibilityEnabled())
         assertTrue(preferences.isAutoRouteOptimizationEnabled())
         assertTrue(preferences.isSeamlessFailoverEnabled())
 
-        preferences.setFastDnsEnabled(true)
+        preferences.setFastDnsEnabled(false)
         preferences.setIpv4OnlyEnabled(true)
         preferences.setDpiCompatibilityEnabled(true)
         preferences.setAutoRouteOptimizationEnabled(false)
         preferences.setSeamlessFailoverEnabled(false)
 
-        assertTrue(preferences.isFastDnsEnabled())
+        assertFalse(preferences.isFastDnsEnabled())
         assertTrue(preferences.isIpv4OnlyEnabled())
         assertTrue(preferences.isDpiCompatibilityEnabled())
         assertFalse(preferences.isAutoRouteOptimizationEnabled())

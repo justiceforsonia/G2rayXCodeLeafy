@@ -298,7 +298,8 @@ class G2RayVpnService : VpnService() {
     }
     private val codespaceIdleWakeTimer = CodespaceIdleWakeTimer()
     private var requestedEngineMode = VpnEngineMode.Auto
-    private var fastDnsEnabled = false
+    // The usual setting, so that the first interface does not have to be replaced at once.
+    private var fastDnsEnabled = true
     private var ipv4Only = false
     private var dpiCompatibilityEnabled = false
     private var seamlessFailoverEnabled = true
@@ -801,10 +802,8 @@ class G2RayVpnService : VpnService() {
         internal fun persistedRouteScore(profile: StoredG2RayProfile, networkKey: String? = null, nowMs: Long = System.currentTimeMillis()): Long {
             if (!persistedRouteHistoryFresh(profile, nowMs, networkKey)) return Long.MAX_VALUE
             val median = profile.lastDelayMs?.takeIf { it in 1..9_999 } ?: return Long.MAX_VALUE
-            val p95 = profile.lastDelayP95Ms?.takeIf { it in median..60_000L } ?: median
-            val tailPenalty = (p95 - median) / 2L
-            val jitterPenalty = profile.lastDelayJitterMs?.takeIf { it in 0..60_000L } ?: 0L
-            return ProfileHealth.warmDelay(median, profile.lastEdgeMs) + tailPenalty + jitterPenalty
+            return ProfileHealth.responseCost(median, profile.lastDelayP95Ms, profile.lastDelayJitterMs,
+                successes = 0, samples = 0, profile.lastEdgeMs, profile.lastWarmMs)
         }
 
         internal fun persistedRouteMeasurementFresh(
@@ -3495,8 +3494,7 @@ class G2RayVpnService : VpnService() {
      * test, not after it failed, saves the time of that test. A running one is only looked up once.
      */
     private fun startStoppedCodespaceEarly(profile: G2RayProfile, lifecycleToken: Long): Deferred<Boolean>? {
-        if (diagnosticLifecycleToken == lifecycleToken ||
-            runCatching { vpnPreferences.getStandbyAccountId() }.getOrNull() != null) return null
+        if (diagnosticLifecycleToken == lifecycleToken) return null
         val wake = activeWakeRecoveryConfig() ?: return null
         val name = wake.request.githubCodespaceName.trim()
         val token = wake.request.githubToken?.takeIf { it.isNotBlank() } ?: return null
@@ -3505,6 +3503,7 @@ class G2RayVpnService : VpnService() {
         return scope.async(Dispatchers.IO) {
             var sent = false
             try {
+                if (standbyIsRunning(profile, name)) return@async false // it takes over sooner than a start
                 // One status read and, only for a stopped Codespace, one start request.
                 githubCoordinator.ensureAvailable(name, token, maxAttempts = 1, requireExactIdentity = true,
                     onStartProvenance = { sent = it != GitHubStartProvenance.NO_START_SENT })
@@ -3515,6 +3514,19 @@ class G2RayVpnService : VpnService() {
             }
             sent
         }
+    }
+
+    /** One status read, and none without a usable standby. Any doubt counts as not running. */
+    private suspend fun standbyIsRunning(profile: G2RayProfile, primaryName: String): Boolean {
+        val standbyId = runCatching { vpnPreferences.getStandbyAccountId() }.getOrNull() ?: return false
+        val standby = selectCodespaceStandby(
+            activeAccountId ?: return false, primaryName, profile, standbyId,
+            accountRepository.accounts.value, accountRepository.profiles.value
+        ) ?: return false
+        val token = accountRepository.enabledApiKey(standby.accountId, ApiKeyKind.GITHUB_TOKEN)
+            ?.encryptedValue?.takeIf { it.isNotBlank() } ?: return false
+        val status = githubCoordinator.readIdleStatus(standby.codespaceName, token) ?: return false
+        return status.name == standby.codespaceName && status.state?.lowercase() in setOf("available", "running")
     }
 
     private suspend fun waitForDirectRouteAfterStart(
@@ -3708,11 +3720,12 @@ class G2RayVpnService : VpnService() {
         checkStartupOrigin: Boolean = false
     ): RunningRouteResult {
         var lastError = initialError
-        if (initialFailureScope == RouteFailureScope.XrayRoute) {
+        // The early start already looked for a running standby.
+        val startedEarly = checkStartupOrigin && initialFailureScope == RouteFailureScope.XrayRoute && startupWakeWasSent()
+        if (initialFailureScope == RouteFailureScope.XrayRoute && !startedEarly) {
             tryStandbyAfterShutdown(profile, tun, lifecycleToken, deadlineMs)?.let { return it }
         }
         val nearIdle = codespaceIdleWakeTimer.isNear(SystemClock.elapsedRealtime())
-        var startedEarly = false
         var stopping = false
         val earlyWake = if (initialFailureScope == RouteFailureScope.XrayRoute &&
             !waitingForUnderlyingNetwork && isTunnelCurrent(lifecycleToken, tun)
@@ -3720,8 +3733,7 @@ class G2RayVpnService : VpnService() {
             // Unreadable account data must not keep the local repair below from running.
             val wake = runCatching { activeWakeRecoveryConfig() }.getOrNull()
             val target = wake?.let { idleWakeTarget(profile, lifecycleToken, it) }
-            startedEarly = checkStartupOrigin && wake != null && startupWakeWasSent()
-            val shouldWake = if (startedEarly) true else if (wake == null || target == null) false else if (nearIdle) {
+            val shouldWake = if (wake != null && startedEarly) true else if (wake == null || target == null) false else if (nearIdle) {
                 codespaceIdleWakeTimer.claimIfNear(target, SystemClock.elapsedRealtime())
             } else {
                 // No GitHub dependency on a healthy route. All saved routes lead to

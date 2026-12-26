@@ -23,6 +23,7 @@ import com.g2ray.client.network.MobileVersionResult
 import com.g2ray.client.network.MobileVersionStatus
 import com.g2ray.client.network.DiscoveredRouteCandidate
 import com.g2ray.client.network.EdgeDistance
+import com.g2ray.client.network.WarmDelay
 import com.g2ray.client.network.RouteCandidateDiscovery
 import com.g2ray.client.network.RouteEndpoint
 import com.g2ray.client.network.RouteMeasurementContext
@@ -50,12 +51,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -94,12 +97,14 @@ class G2RayViewModel internal constructor(
     application: Application,
     private val routeProbeManagerFactory: (manualTransfer: Boolean) -> XrayCoreManager,
     private val vpnEnginePreferences: VpnEnginePreferences,
+    private val measureWarmDelays: suspend (List<G2RayProfile>) -> Map<String, Long> = { emptyMap() },
     private val measureEdgeDistances: suspend (List<G2RayProfile>) -> Map<String, Long> = { emptyMap() }
 ) : AndroidViewModel(application) {
     constructor(application: Application) : this(
         application,
         { manual -> XrayCoreManager(SocksRoutePerformanceProbe.forOptimization(manual)) },
         VpnEnginePreferences((application as G2RayApplication).secureStore),
+        { WarmDelay.measure(it) },
         { EdgeDistance.measure(it) }
     )
 
@@ -454,7 +459,10 @@ class G2RayViewModel internal constructor(
             return (optimizationGuardCandidates(first, ranked) + nearest).distinctBy(VlessUriParser::semanticRouteKey)
         }
 
-        /** The selected route, then the nearest edge, then the best by delay. */
+        /**
+         * The selected route, the quickest over open connections, the nearest edge, and then the next
+         * quickest ones. Without the direct measurement the nearest edge comes second.
+         */
         internal fun transferTestOrder(
             routes: List<Triple<StoredG2RayProfile, G2RayProfile, XrayDelaySummary>>,
             selectedId: String?,
@@ -470,7 +478,9 @@ class G2RayViewModel internal constructor(
             val selected = byDelay.filter { it.first.id == selectedId }
             val nearest = byDelay.filter { it.first.id != selectedId && EdgeDistance.key(it.second) in edgeDistances }
                 .minByOrNull { edgeDistances.getValue(EdgeDistance.key(it.second)) }
-            return (selected + listOfNotNull(nearest) + byDelay).distinctBy { it.first.id }
+            val quickest = byDelay.filter { it.first.id != selectedId && it.third.warmMs != null }
+                .sortedBy { requireNotNull(it.third.warmMs) }
+            return (selected + quickest.take(1) + listOfNotNull(nearest) + quickest + byDelay).distinctBy { it.first.id }
         }
 
         internal fun optionalRouteTestsAllowed(tunnelState: TunnelState): Boolean =
@@ -629,9 +639,13 @@ class G2RayViewModel internal constructor(
             }
         }
 
-        /** Connect time to the gateway of this route. A host name can lead to any, so it gets the nearest. */
+        /**
+         * Connect time to the gateway of this route. A host name can lead to any, so it gets the nearest.
+         * An address without an answer keeps an unknown time instead of a credit it has not earned.
+         */
         internal fun edgeMs(profile: G2RayProfile, edgeDistances: Map<String, Long>): Long? =
-            edgeDistances[EdgeDistance.key(profile)] ?: edgeDistances.values.minOrNull()
+            edgeDistances[EdgeDistance.key(profile)]
+                ?: edgeDistances.values.minOrNull().takeUnless { SocketProtector.isNumericAddress(profile.address) }
 
         private fun routeOptimizationScore(
             summary: XrayDelaySummary,
@@ -643,7 +657,7 @@ class G2RayViewModel internal constructor(
                 ?: return Long.MAX_VALUE
             val deprecatedTransportPenalty = if (transport == Transport.WS) 20L else 0L
             return ProfileHealth.responseCost(median, summary.p95Ms, summary.jitterMs,
-                summary.successfulSamples, summary.totalSamples, edgeMs) + deprecatedTransportPenalty +
+                summary.successfulSamples, summary.totalSamples, edgeMs, summary.warmMs) + deprecatedTransportPenalty +
                 ProfileHealth.transferCost(performance)
         }
 
@@ -733,6 +747,7 @@ class G2RayViewModel internal constructor(
 
         private const val AUTO_ROUTE_OPTIMIZATION_INTERVAL_MS = 30 * 60 * 1000L
         private const val AUTO_ROUTE_OPTIMIZATION_START_DELAY_MS = 1_500L
+        private const val SESSION_END_NETWORK_WAIT_MS = 10_000L
         private const val OPTIMIZATION_WAKE_FRESHNESS_MS = 5 * 60 * 1000L
         private const val MAX_ROUTE_OPTIMIZATION_PROBES = 36
         private const val MAX_GENERATED_ROUTE_PROBES = 18
@@ -740,6 +755,7 @@ class G2RayViewModel internal constructor(
         private const val KEEP_ROUTE_MARGIN_MS = 100L
         private const val MAX_MANUAL_THROUGHPUT_PROBES = 3
         private const val MAX_AUTO_THROUGHPUT_PROBES = 3
+        private const val MAX_FAILED_THROUGHPUT_PROBES = 2
 
         private fun mergeRouteState(
             previous: AppConnectionState,
@@ -1907,6 +1923,12 @@ class G2RayViewModel internal constructor(
         )
     }
 
+    /** The service lets go of the network a moment after it reports the end of the session. */
+    suspend fun autoOptimizeRoutesAfterSession() {
+        withTimeoutOrNull(SESSION_END_NETWORK_WAIT_MS) { measurementContext.changes().filterNotNull().first() }
+        autoOptimizeRoutesIfNeeded()
+    }
+
     fun autoOptimizeRoutesIfNeeded() {
         if (!requireSavedData()) return
         val networkKey = measurementContext.currentKey() ?: return
@@ -1989,8 +2011,10 @@ class G2RayViewModel internal constructor(
             try {
                 runRouteOptimization(accountId, manual)
             } catch (cancelled: CancellationException) {
+                forgetRouteOptimizationAttempt(accountId)
                 throw cancelled
             } catch (error: Exception) {
+                forgetRouteOptimizationAttempt(accountId)
                 clearInterruptedDelayTests(
                     ids = repository.profiles.value.filter { it.accountId == accountId }.map { it.id },
                     message = "Route optimization was interrupted; saved health was preserved."
@@ -2016,6 +2040,11 @@ class G2RayViewModel internal constructor(
             }
         }
         job.start()
+    }
+
+    /** A scan that a connection cut short has sorted nothing, so the next chance must not wait. */
+    private suspend fun forgetRouteOptimizationAttempt(accountId: String) = withContext(NonCancellable + Dispatchers.IO) {
+        runCatching { vpnEnginePreferences.setLastRouteOptimizationAttemptAt(accountId, 0L) }
     }
 
     private suspend fun runRouteOptimization(accountId: String, manual: Boolean) {
@@ -2092,9 +2121,11 @@ class G2RayViewModel internal constructor(
         _statusMessage.value = "Verifying ${probes.size} routes through libXray from this phone..."
         val profilesToMeasure = probes.map { it.profile }
         val summaries = if (manual) {
-            measureRepeatedProfiles(profilesToMeasure, measurement)
+            withWarmDelays(profilesToMeasure, measureRepeatedProfiles(profilesToMeasure, measurement), measurement)
         } else {
-            val quick = measureQuickProfiles(profilesToMeasure, measurement = measurement)
+            val quick = withWarmDelays(
+                profilesToMeasure, measureQuickProfiles(profilesToMeasure, measurement = measurement), measurement
+            )
             val finalists = optimizationConfirmationCandidates(
                 parsedProfiles.firstOrNull { it.first.id == selection.profileId }?.second,
                 profilesToMeasure.zip(quick), edgeDistances
@@ -2102,7 +2133,7 @@ class G2RayViewModel internal constructor(
             val confirmed = measureRepeatedProfiles(finalists, measurement)
             val confirmationByRoute = finalists.map(VlessUriParser::semanticRouteKey).zip(confirmed).toMap()
             profilesToMeasure.zip(quick).map { (profile, summary) ->
-                confirmationByRoute[VlessUriParser.semanticRouteKey(profile)] ?: summary
+                confirmationByRoute[VlessUriParser.semanticRouteKey(profile)]?.copy(warmMs = summary.warmMs) ?: summary
             }
         }
         val delayMeasuredAt = System.currentTimeMillis()
@@ -2163,14 +2194,19 @@ class G2RayViewModel internal constructor(
             }
             .filter { (stored, _, _) -> manual || persistedPerformance(stored) == null }
         val performanceTargets = transferTestOrder(untested, selection.profileId, edgeDistances)
-            .take(performanceLimit)
+            .take(performanceLimit + MAX_FAILED_THROUGHPUT_PROBES)
         val measuredPerformance = linkedMapOf<String, RoutePerformanceSummary>()
         val measuredPerformanceAt = linkedMapOf<String, Long>()
         if (performanceTargets.isNotEmpty()) {
             val performanceManager = routeProbeManagerFactory(manual)
-            performanceTargets.forEachIndexed { index, (stored, profile, _) ->
-                _statusMessage.value =
-                    "Measuring real transfer ${index + 1}/${performanceTargets.size} on ${stored.displayName}..."
+            for ((index, target) in performanceTargets.withIndex()) {
+                // An edge can answer small requests fastest and still lose downloads. Such a route
+                // must not use up the test of a good one.
+                val failed = measuredPerformance.values.count { !it.success }
+                if (index - failed >= performanceLimit) break
+                val (stored, profile, _) = target
+                _statusMessage.value = "Measuring real transfer ${index + 1}/" +
+                    "${minOf(performanceTargets.size, performanceLimit + failed)} on ${stored.displayName}..."
                 val result = try {
                     withContext(Dispatchers.IO) {
                         checkMeasurementNetwork(measurement)
@@ -2219,7 +2255,8 @@ class G2RayViewModel internal constructor(
                 throughputError = performance?.error,
                 delayTestedAt = if (preserveFreshAccurateHistory) stored.lastDelayTestedAt else delayMeasuredAt,
                 networkKey = networkKey,
-                edgeMs = edgeMs(profile, edgeDistances)
+                edgeMs = edgeMs(profile, edgeDistances),
+                warmMs = summary.warmMs
             )
         } + invalidProfiles.map { profile ->
             ProfileDelayUpdate(
@@ -2297,6 +2334,19 @@ class G2RayViewModel internal constructor(
             }
             append('.')
         }
+    }
+
+    /** Adds the time that a request takes once the VPN is connected to every route that works. */
+    private suspend fun withWarmDelays(
+        profiles: List<G2RayProfile>, summaries: List<XrayDelaySummary>, measurement: RouteMeasurementContext.Snapshot
+    ): List<XrayDelaySummary> {
+        val working = profiles.zip(summaries).filter { it.second.success }.map { it.first }
+        if (working.isEmpty()) return summaries
+        _statusMessage.value = "Comparing ${working.size} routes over open connections..."
+        checkMeasurementNetwork(measurement)
+        val warm = measureWarmDelays(working)
+        checkMeasurementNetwork(measurement)
+        return profiles.zip(summaries) { profile, summary -> summary.copy(warmMs = warm[WarmDelay.key(profile)]) }
     }
 
     private suspend fun measureRepeatedProfiles(

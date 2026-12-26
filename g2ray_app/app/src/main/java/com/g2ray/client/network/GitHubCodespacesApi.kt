@@ -556,7 +556,7 @@ class GitHubCodespaceCoordinator(
 
             val pollDelay = firstRegularPollAtMs?.let { (it - nowMs()).coerceAtLeast(0L) }
                 // A lost start reply keeps the slower pace: GitHub can show the old state for seconds.
-                ?: if (uncertainStartFailure == null && (startRequested || state == "shuttingdown")) {
+                ?: if (uncertainStartFailure == null && (startRequested || state in TRANSITION_STATES)) {
                     TRANSITION_POLL_INTERVAL_MS
                 } else POLL_INTERVAL_MS
             firstRegularPollAtMs = null
@@ -632,5 +632,6 @@ class GitHubCodespaceCoordinator(
         const val FIRST_CONFIRMED_START_POLL_MS = 1_000L
         const val POLL_INTERVAL_MS = 3_000L
         const val TRANSITION_POLL_INTERVAL_MS = 1_500L // while it is known to stop or start
+        val TRANSITION_STATES = setOf("shuttingdown", "queued", "starting") // one can also be started elsewhere
     }
 }
