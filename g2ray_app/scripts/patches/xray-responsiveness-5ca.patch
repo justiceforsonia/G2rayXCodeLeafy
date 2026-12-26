@@ -332,7 +332,7 @@ index ec3128c..bc612bc 100644
  	} else {
  		// stringify the entire HTTP/1.1 request so it can be
 diff --git a/transport/internet/splithttp/dialer.go b/transport/internet/splithttp/dialer.go
-index 0e52a42..301f2fa 100644
+index 0e52a42..9bc50f7 100644
 --- a/transport/internet/splithttp/dialer.go
 +++ b/transport/internet/splithttp/dialer.go
 @@ -117,16 +117,17 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
@@ -374,11 +374,14 @@ index 0e52a42..301f2fa 100644
  
  	if httpVersion == "3" {
  		quicParams := streamSettings.QuicParams
-@@ -306,7 +311,20 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+@@ -306,7 +311,23 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
  		}
  		transport = &http2.Transport{
  			DialTLSContext: func(ctxInner context.Context, network string, addr string, cfg *gotls.Config) (net.Conn, error) {
 -				return dialContext(ctxInner)
++				if err := refuseExamDial(ctxInner); err != nil {
++					return nil, err
++				}
 +				var socket dialedSocket
 +				conn, err := dialSocket(ctxInner, &socket)
 +				if err != nil {
@@ -396,7 +399,7 @@ index 0e52a42..301f2fa 100644
  			},
  			IdleConnTimeout: net.ConnIdleTimeout,
  			ReadIdleTimeout: keepAlivePeriod,
-@@ -326,14 +344,31 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+@@ -326,14 +347,31 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
  		}
  	}
  
@@ -436,7 +439,7 @@ index 0e52a42..301f2fa 100644
  	}
  
  	return client
-@@ -403,6 +438,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -403,6 +441,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  	requestURL2 := requestURL
  	httpClient2 := httpClient
  	xmuxClient2 := xmuxClient
@@ -444,7 +447,7 @@ index 0e52a42..301f2fa 100644
  	if transportConfiguration.DownloadSettings != nil {
  		globalDialerAccess.Lock()
  		if streamSettings.DownloadSettings == nil {
-@@ -445,6 +481,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -445,6 +484,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  		requestURL2.Path = config2.GetNormalizedPath()
  		requestURL2.RawQuery = config2.GetNormalizedQuery()
  		httpClient2, xmuxClient2 = getHTTPClient(ctx, dest2, memory2)
@@ -452,7 +455,7 @@ index 0e52a42..301f2fa 100644
  		errors.LogInfo(ctx, fmt.Sprintf("XHTTP is downloading from %s, mode %s, HTTP version %s, host %s", dest2, "stream-down", httpVersion2, requestURL2.Host))
  	}
  
-@@ -487,6 +524,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -487,6 +527,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  	}()
  
  	var err error
@@ -460,7 +463,7 @@ index 0e52a42..301f2fa 100644
  	if mode == "stream-one" {
  		requestURL.Path = transportConfiguration.GetNormalizedPath()
  		if xmuxClient != nil {
-@@ -502,7 +540,16 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -502,7 +543,16 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  		if xmuxClient2 != nil {
  			xmuxClient2.LeftRequests.Add(-1)
  		}
@@ -478,7 +481,7 @@ index 0e52a42..301f2fa 100644
  		if err != nil { // browser dialer only
  			return nil, err
  		}
-@@ -544,6 +591,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -544,6 +594,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  		defer uploadPipeReader.Interrupt()
  		var seq int64
  		var lastWrite time.Time
@@ -486,7 +489,7 @@ index 0e52a42..301f2fa 100644
  
  		dynamicHTTPClient := httpClient
  		dynamicXmuxClient := xmuxClient
-@@ -587,6 +635,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -587,6 +638,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  					}
  				}
  
@@ -494,7 +497,7 @@ index 0e52a42..301f2fa 100644
  				lastWrite = time.Now()
  
  				if dynamicXmuxClient != nil && (dynamicXmuxClient.LeftRequests.Add(-1) <= 0 ||
-@@ -594,14 +643,17 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -594,14 +646,17 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  					dynamicHTTPClient, dynamicXmuxClient = getHTTPClient(ctx, dest, streamSettings)
  				}
  
@@ -1203,10 +1206,10 @@ index 0000000..cd6e0f8
 +}
 diff --git a/transport/internet/splithttp/g2ray_order.go b/transport/internet/splithttp/g2ray_order.go
 new file mode 100644
-index 0000000..ca74dc3
+index 0000000..4e21fab
 --- /dev/null
 +++ b/transport/internet/splithttp/g2ray_order.go
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,259 @@
 +package splithttp
 +
 +import (
@@ -1311,12 +1314,26 @@ index 0000000..ca74dc3
 +	go c.path.leave()
 +}
 +
++type examKey struct{}
++
++// refuseExamDial ends the questions of an examination whose connection is gone.
++// They must not open another one, which would be examined as well. Requests that
++// wait for the same dial start their own, because this one was only canceled.
++func refuseExamDial(ctx context.Context) error {
++	if stop, ok := ctx.Value(examKey{}).(context.CancelFunc); ok {
++		stop()
++		return context.Canceled
++	}
++	return nil
++}
++
 +// examine loads a new connection for a moment, so that a bad path shows at once
 +// and not in the middle of a page.
 +func (c *DefaultDialerClient) examine(conn *trackedConn) {
 +	defer c.examining.Add(-1)
 +	ctx, cancel := context.WithTimeout(context.Background(), examTimeout.get())
 +	defer cancel()
++	ctx = context.WithValue(ctx, examKey{}, cancel)
 +	var wg sync.WaitGroup
 +	for range examAnswers {
 +		wg.Go(func() { _ = c.askServer(ctx) })

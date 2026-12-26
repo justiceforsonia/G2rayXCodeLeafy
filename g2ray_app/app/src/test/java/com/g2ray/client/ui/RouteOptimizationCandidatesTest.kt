@@ -197,6 +197,13 @@ class RouteOptimizationCandidatesTest {
         assertEquals("the estimate is misled", "3", choice(null, null))
         assertEquals("1", choice(250L, 480L))
         assertEquals("a small difference is no reason to switch", "3", choice(470L, 480L))
+        fun choiceWith(american: RoutePerformanceSummary) = G2RayViewModel.automaticRouteChoice(
+            listOf(route("1", 1_150, 2_900, 240L), route("3", 780, 900, 340L)), "3", Transport.XHTTP,
+            mapOf("1" to american, "3" to RoutePerformanceSummary(true, 633_000, 124_500)), 10_000, "cell", distances
+        )?.id
+        assertEquals("one download says little about a gateway", "1",
+            choiceWith(RoutePerformanceSummary(true, 438_000, 63_500)))
+        assertEquals("unless it crawls", "3", choiceWith(RoutePerformanceSummary(true, 60_000, 20_000)))
         val order = listOf(route("1", 1_150, 2_900, 250L), route("2", 1_200, 2_900, 280L), route("3", 780, 900, 480L),
             route("4", 700, 800, 410L))
         assertEquals("the quickest routes are tried with a real transfer", listOf("3", "1", "2", "4"),

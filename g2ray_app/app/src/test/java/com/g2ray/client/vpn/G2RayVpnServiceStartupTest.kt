@@ -1318,16 +1318,23 @@ class G2RayVpnServiceStartupTest {
     /** Runs both halves of a start with a stopped primary: the early request and the recovery after the first route test. */
     private suspend fun TestScope.startWithStandby(standbyState: String, token: Boolean = true): Triple<List<String>, List<String>, RunningRouteResult> {
         val started = mutableListOf<String>()
+        val read = java.util.Collections.synchronizedSet(mutableSetOf<String>())
         var used = emptyList<String>()
         lateinit var result: RunningRouteResult
         withStandbyFixture(github = { bridge ->
             object : GitHubCodespacesApiService {
-                override suspend fun getCodespace(codespaceName: String, authorization: String) =
-                    Response.success(GitHubCodespaceResponse(name = codespaceName, pending_operation = false, state = when {
+                override suspend fun getCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
+                    read += codespaceName
+                    // Neither read is answered before the other one was sent.
+                    if (token) withContext(Dispatchers.Default) {
+                        kotlinx.coroutines.withTimeout(5_000L) { while (read.size < 2) kotlinx.coroutines.delay(5) }
+                    }
+                    return Response.success(GitHubCodespaceResponse(name = codespaceName, pending_operation = false, state = when {
                         codespaceName == "fixture-backup" -> standbyState
                         started.isEmpty() -> "Shutdown"
                         else -> "Available".also { bridge.rejectedAddresses = emptySet() }
                     }))
+                }
 
                 override suspend fun startCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
                     started += codespaceName

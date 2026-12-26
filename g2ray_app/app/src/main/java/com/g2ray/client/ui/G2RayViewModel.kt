@@ -651,14 +651,16 @@ class G2RayViewModel internal constructor(
             summary: XrayDelaySummary,
             transport: Transport,
             performance: RoutePerformanceSummary? = null,
-            edgeMs: Long? = null
+            edgeMs: Long? = null,
+            bestTransferCost: Long = 0L
         ): Long {
             val median = summary.medianMs?.takeIf { summary.success && it in 1..9999 }
                 ?: return Long.MAX_VALUE
             val deprecatedTransportPenalty = if (transport == Transport.WS) 20L else 0L
             return ProfileHealth.responseCost(median, summary.p95Ms, summary.jitterMs,
                 summary.successfulSamples, summary.totalSamples, edgeMs, summary.warmMs) + deprecatedTransportPenalty +
-                ProfileHealth.transferCost(performance)
+                (if (summary.warmMs != null) ProfileHealth.transferExcess(performance, bestTransferCost)
+                else ProfileHealth.transferCost(performance))
         }
 
         private fun routeOptimizationComparisonScore(
@@ -666,10 +668,11 @@ class G2RayViewModel internal constructor(
             transport: Transport,
             performance: RoutePerformanceSummary?,
             hasPerformanceEvidence: Boolean,
-            edgeMs: Long? = null
+            edgeMs: Long? = null,
+            bestTransferCost: Long = 0L
         ): Long {
             if (!routeIsConfirmed(summary)) return Long.MAX_VALUE
-            val score = routeOptimizationScore(summary, transport, performance, edgeMs)
+            val score = routeOptimizationScore(summary, transport, performance, edgeMs, bestTransferCost)
             if (score == Long.MAX_VALUE) return score
             return score + if (hasPerformanceEvidence && performance?.success != true) {
                 ProfileHealth.UNKNOWN_TRANSFER_PENALTY_MS
@@ -705,10 +708,12 @@ class G2RayViewModel internal constructor(
                     it.xhttpExtraJson?.let { json -> org.json.JSONObject(json).has("scMaxEachPostBytes") } == true &&
                     (!hasEvidence || (transfers[selectedId]?.uploadBps ?: 0L) > 0L)
             }?.let { VlessUriParser.semanticRouteKey(it.copy(xhttpExtraJson = null)) }
+            val bestTransferCost = confirmed.mapNotNull { transfers[it.first.id] }.filter { it.success }
+                .minOfOrNull(ProfileHealth::transferCost) ?: 0L
             fun score(route: Triple<StoredG2RayProfile, G2RayProfile, XrayDelaySummary>): Long =
                 routeOptimizationComparisonScore(
                     route.third, route.second.transport, transfers[route.first.id], hasEvidence,
-                    edgeMs(route.second, edgeDistances)
+                    edgeMs(route.second, edgeDistances), bestTransferCost
                 )
             val best = confirmed.asSequence()
                 .filterNot { failed(it.first) }

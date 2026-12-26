@@ -25,7 +25,7 @@ class VpnInterfaceContainmentTest {
     fun defaultInterfaceCapturesBothFamiliesWithoutAppOrNetworkBypasses() {
         interfaceConfig(ipv4Only = false).use { snapshot ->
             assertEquals(setOf("0.0.0.0/0", "::/0"), snapshot.routes.toSet())
-            assertEquals(listOf("1.1.1.1", "8.8.8.8"), snapshot.dns)
+            assertEquals("Fast DNS is the default", listOf("198.18.0.2"), snapshot.dns)
             assertFalse(snapshot.bypass)
             assertTrue(snapshot.allowedApps.isEmpty())
             assertTrue(snapshot.disallowedApps.isEmpty())

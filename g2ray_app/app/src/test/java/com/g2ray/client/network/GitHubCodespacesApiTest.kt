@@ -340,6 +340,23 @@ class GitHubCodespacesApiTest {
     }
 
     @Test
+    fun aCallerCanKeepAStoppedCodespaceStoppedAndIsOnlyAskedThen() = runTest {
+        for ((state, asked) in listOf("Shutdown" to 1, "Available" to 0)) {
+            val api = FakeGitHubApi(ArrayDeque(listOf(
+                Response.success(GitHubCodespaceResponse(name = "demo", state = state, pending_operation = false))
+            )))
+            var questions = 0
+            val outcome = GitHubCodespaceCoordinator(api, nowMs = { 0L }).ensureAvailable(
+                "demo", "token", maxAttempts = 1, requireExactIdentity = true, mayStart = { questions++; false }
+            )
+            assertEquals(asked, questions)
+            assertEquals(0, api.startCalls)
+            assertEquals(GitHubStartProvenance.NO_START_SENT, outcome.startProvenance)
+            assertEquals(state == "Available", outcome is GitHubCodespaceOutcome.Ready)
+        }
+    }
+
+    @Test
     fun idlePriorityRejectsUnidentifiedStoppedStatusWithoutStarting() = runTest {
         val api = FakeGitHubApi(ArrayDeque(listOf(Response.success(GitHubCodespaceResponse(state = "Shutdown")))))
         val outcome = GitHubCodespaceCoordinator(api, nowMs = { 0L })

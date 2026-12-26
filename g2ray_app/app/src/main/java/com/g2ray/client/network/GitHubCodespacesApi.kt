@@ -287,6 +287,7 @@ class GitHubCodespaceCoordinator(
         reconcileUncertainWorkerWake: Boolean = false,
         prioritizeIdleWake: Boolean = false,
         requireExactIdentity: Boolean = false,
+        mayStart: suspend () -> Boolean = { true },
         onStartProvenance: (GitHubStartProvenance) -> Unit = {},
         onProgress: (GitHubCodespaceProgress) -> Unit = {}
     ): GitHubCodespaceOutcome {
@@ -454,6 +455,13 @@ class GitHubCodespaceCoordinator(
                     }
                     if (!startRequested && codespace.pending_operation != true) {
                         deferredByRetryBoundary(credential)?.let { return it.copy(startProvenance = startProvenance) }
+                        if (!mayStart()) {
+                            return GitHubCodespaceOutcome.TimedOut(
+                                "The Codespace is stopped and was left so.",
+                                idlePreflightOnly = true,
+                                startProvenance = startProvenance
+                            )
+                        }
                         onProgress(
                             GitHubCodespaceProgress(
                                 phase = GitHubCodespacePhase.STARTING,

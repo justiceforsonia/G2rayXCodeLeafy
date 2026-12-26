@@ -100,9 +100,11 @@ jobs:
           cp g2ray_app/scripts/fixtures/g2ray_fakedns_restart_test.go "$tmp/Xray-core/app/dns/fakedns/"
           (cd "$tmp/Xray-core" && go test -race ./common/retry ./proxy/vless/outbound -count=1 -timeout=90s)
           # Separate processes: some fixtures replace the global dialer, which a
-          # closing connection left over from an earlier round would still read.
+          # closing connection left over from an earlier test would still read.
+          swaps='PhysicalTLS|CancelBlackholedTLSSetup|FailedTLSClosesSocket'
           for round in 1 2 3; do
-            (cd "$tmp/Xray-core" && go test -race ./transport/internet/splithttp -run '^TestG2RayX' -count=1 -timeout=180s)
+            (cd "$tmp/Xray-core" && go test -race ./transport/internet/splithttp -run '^TestG2RayX' -skip "$swaps" -count=1 -timeout=180s)
+            (cd "$tmp/Xray-core" && go test -race ./transport/internet/splithttp -run "$swaps" -count=1 -timeout=60s)
           done
           (cd "$tmp/Xray-core" && go test -race ./app/router -run '^TestG2RayRouteChoice' -count=1 -timeout=60s)
           (cd "$tmp/Xray-core" && go test -race ./proxy/tun -count=1 -timeout=60s)

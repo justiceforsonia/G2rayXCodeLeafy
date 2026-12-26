@@ -77,6 +77,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -373,6 +374,7 @@ class G2RayVpnService : VpnService() {
         private const val STANDBY_ATTACH_TIMEOUT_MS = 12_000L
         private const val IDLE_PRIORITY_ROUTE_CHECK_MS = 5_000L
         private const val STARTED_ENDPOINT_WAIT_MS = 15_000L
+        private const val ENDPOINT_STEP_TIMEOUT_MS = 3_000L
         private const val DIRECT_ROUTE_SETTLE_TIMEOUT_MS = 2 * 60 * 1000L
         private const val DIRECT_ROUTE_PROBE_INTERVAL_MS = 3_000L
         private const val DIRECT_ROUTE_MIN_RETRY_MS = 750L
@@ -3171,65 +3173,36 @@ class G2RayVpnService : VpnService() {
         maxWaitMs: Long = 35_000L,
         pollIntervalMs: Long = 1_500L
     ): Boolean = withContext(Dispatchers.IO) {
-        if (maxWaitMs <= 0L) return@withContext false
-        val deadline = SystemClock.elapsedRealtime() + maxWaitMs
         val host = profile.sni?.takeIf { it.isNotBlank() } ?: profile.address
         val probeRequest = StandbyBackupHandoff.buildEndpointReadinessRequest(profile)
             .toByteArray(Charsets.US_ASCII)
-        fun remainingMs(): Long = deadline - SystemClock.elapsedRealtime()
-
-        while (remainingMs() > 0L && desiredConnected && !destroyed) {
-            val ready = try {
-                val dnsBudget = minOf(3_000L, remainingMs())
-                if (dnsBudget <= 0L) break
-                val addrs = withTimeoutOrNull(dnsBudget) {
-                    interruptibleDnsLookup { SocketProtector.lookupControlPlane(profile.address) }
-                } ?: emptyList()
-                val addr = addrs.filterIsInstance<java.net.Inet4Address>().firstOrNull()
-                    ?: addrs.firstOrNull()
-                if (addr == null) {
-                    false
-                } else {
-                    val connectBudget = minOf(3_000L, remainingMs())
-                    if (connectBudget <= 0L) {
-                        false
-                    } else {
-                        java.net.Socket().use { raw ->
-                            if (!SocketProtector.protectControlPlane(raw)) return@use false
-                            raw.connect(java.net.InetSocketAddress(addr, profile.port), connectBudget.toInt())
-                            val tlsBudget = minOf(3_000L, remainingMs())
-                            if (tlsBudget <= 0L) return@use false
-                            raw.soTimeout = tlsBudget.toInt()
-                            ((javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory)
-                                .createSocket(raw, host, profile.port, true) as javax.net.ssl.SSLSocket).use tls@{ ssl ->
-                                ssl.soTimeout = tlsBudget.toInt()
-                                ssl.startHandshake()
-                                if (!javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier().verify(host, ssl.session)) {
-                                    return@tls false
-                                }
-                                val ioBudget = minOf(3_000L, remainingMs())
-                                if (ioBudget <= 0L) return@tls false
-                                ssl.soTimeout = ioBudget.toInt()
-                                val out = ssl.outputStream
-                                out.write(probeRequest)
-                                out.flush()
-                                val line = ssl.inputStream.source().buffer().readUtf8LineStrict(1024L)
-                                StandbyBackupHandoff.acceptsStatusLine(profile.transport, line)
-                            }
-                        }
+        askUntilYes(maxWaitMs, pollIntervalMs, keepAsking = { desiredConnected && !destroyed }) { opened ->
+            val addrs = withTimeoutOrNull(ENDPOINT_STEP_TIMEOUT_MS) {
+                interruptibleDnsLookup { SocketProtector.lookupControlPlane(profile.address) }
+            } ?: emptyList()
+            val addr = addrs.filterIsInstance<java.net.Inet4Address>().firstOrNull()
+                ?: addrs.firstOrNull() ?: return@askUntilYes false
+            val stepMs = ENDPOINT_STEP_TIMEOUT_MS.toInt()
+            java.net.Socket().use { raw ->
+                opened(raw)
+                if (!SocketProtector.protectControlPlane(raw)) return@use false
+                raw.connect(java.net.InetSocketAddress(addr, profile.port), stepMs)
+                raw.soTimeout = stepMs
+                ((javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory)
+                    .createSocket(raw, host, profile.port, true) as javax.net.ssl.SSLSocket).use tls@{ ssl ->
+                    ssl.soTimeout = stepMs
+                    ssl.startHandshake()
+                    if (!javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier().verify(host, ssl.session)) {
+                        return@tls false
                     }
+                    val out = ssl.outputStream
+                    out.write(probeRequest)
+                    out.flush()
+                    val line = ssl.inputStream.source().buffer().readUtf8LineStrict(1024L)
+                    StandbyBackupHandoff.acceptsStatusLine(profile.transport, line)
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                false
             }
-            if (ready && SystemClock.elapsedRealtime() <= deadline) return@withContext true
-            val sleepMs = minOf(pollIntervalMs, remainingMs().coerceAtLeast(0L))
-            if (sleepMs <= 0L) break
-            delay(sleepMs)
         }
-        false
     }
 
     private suspend fun confirmIdleShutdown(networkGeneration: Long): Boolean {
@@ -3502,11 +3475,21 @@ class G2RayVpnService : VpnService() {
             !CodespaceProfileIdentity.matches(profile, name)) return null
         return scope.async(Dispatchers.IO) {
             var sent = false
+            val startedAt = SystemClock.elapsedRealtime()
             try {
-                if (standbyIsRunning(profile, name)) return@async false // it takes over sooner than a start
-                // One status read and, only for a stopped Codespace, one start request.
-                githubCoordinator.ensureAvailable(name, token, maxAttempts = 1, requireExactIdentity = true,
-                    onStartProvenance = { sent = it != GitHubStartProvenance.NO_START_SENT })
+                coroutineScope {
+                    // Read at the same time as the primary: each round trip to GitHub delays the start.
+                    val standbyRuns = async { standbyIsRunning(profile, name) }
+                    // One status read and, only for a stopped Codespace, one start request.
+                    githubCoordinator.ensureAvailable(name, token, maxAttempts = 1, requireExactIdentity = true,
+                        mayStart = {
+                            // A running standby takes over sooner than a start.
+                            (!standbyRuns.await()).also { logStartupPhase("early_start_request", activeEngine, startedAt, it) }
+                        },
+                        onStartProvenance = { sent = it != GitHubStartProvenance.NO_START_SENT })
+                    standbyRuns.cancel()
+                }
+                logStartupPhase("early_start_answer", activeEngine, startedAt, sent)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -3766,10 +3749,16 @@ class G2RayVpnService : VpnService() {
         val freshlyStarted = earlyWake is CodespaceWakeOutcome.Ready &&
             (startedEarly || !earlyWake.githubAlreadyAvailable)
         if (freshlyStarted && !waitingForUnderlyingNetwork && isTunnelCurrent(lifecycleToken, tun)) {
-            waitUntilCodespaceEndpointReady(profile, maxWaitMs = STARTED_ENDPOINT_WAIT_MS, pollIntervalMs = 300L)
+            val waitStartedAt = SystemClock.elapsedRealtime()
+            val answered = waitUntilCodespaceEndpointReady(
+                profile, maxWaitMs = STARTED_ENDPOINT_WAIT_MS, pollIntervalMs = 300L
+            )
+            logStartupPhase("started_endpoint", activeEngine, waitStartedAt, answered)
             // A newly available host may be usable through the existing core.
             if (core.state.value == TunnelCoreState.Connected) {
+                val checkStartedAt = SystemClock.elapsedRealtime()
                 val route = withTimeoutOrNull(IDLE_PRIORITY_ROUTE_CHECK_MS) { verifyRouteAfterTransition() }
+                logStartupPhase("started_route", activeEngine, checkStartedAt, route?.success == true)
                 if (route?.success == true) return route
             }
         }
@@ -3886,7 +3875,13 @@ class G2RayVpnService : VpnService() {
     ): Boolean {
         val startedAt = SystemClock.elapsedRealtime()
         var announced = false
+        var quickLooks = 0
         while (waitingForUnderlyingNetwork && isTunnelCurrent(lifecycleToken, tun)) {
+            // Android names the network a moment after it was asked. This is not an outage yet.
+            if (quickLooks++ < 25) {
+                delay(20)
+                continue
+            }
             if (!announced) {
                 markTunnelUnverified("No underlying network. VPN will reconnect automatically when connectivity returns...")
                 announced = true

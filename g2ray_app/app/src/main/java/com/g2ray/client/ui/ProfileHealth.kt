@@ -12,6 +12,7 @@ object ProfileHealth {
     const val UNAVAILABLE_DELETE_FAILURES = 2
     internal const val UNKNOWN_TRANSFER_PENALTY_MS = 750L
     private const val MISSING_UPLOAD_SAMPLE_PENALTY_MS = 250L
+    private const val UNTRIED_TRANSFER_MS = 25L // of two equal routes the proven one comes first
 
     fun displayDelay(
         profile: StoredG2RayProfile,
@@ -146,7 +147,7 @@ object ProfileHealth {
         val retries = (samples.coerceAtLeast(0) - successes.coerceAtLeast(0)).coerceAtLeast(0)
         // The core races for its connections and keeps them. How much the setup of single ones varies
         // says little about a page once the time over an open connection is known.
-        if (warmMs != null && warmMs in 1L..60_000L) return warmMs + retries * 100L
+        if (warmMs != null && warmMs in 1L..60_000L) return warmMs + retries * 50L
         return warmDelay(median, edgeMs) + (p95 - median) / 2L + jitterPenalty + retries * 300L
     }
 
@@ -160,6 +161,14 @@ object ProfileHealth {
             ?.let { transferMs(32L * 1024, it) / 2L } ?: MISSING_UPLOAD_SAMPLE_PENALTY_MS
         return download + upload
     }
+
+    /**
+     * What a transfer adds to the time over an open connection. A single download mostly shows which
+     * path the carrier gave to its connection, and the core leaves bad ones. Samples of equally fast
+     * gateways differ by half, so only a transfer that took over twice as long as the best one counts.
+     */
+    internal fun transferExcess(performance: RoutePerformanceSummary?, bestCost: Long): Long =
+        (transferCost(performance) - 2L * bestCost).coerceAtLeast(0L)
 
     internal fun freshPerformance(
         profile: StoredG2RayProfile, now: Long, networkKey: String?
@@ -220,7 +229,10 @@ object ProfileHealth {
             .thenBy { profile ->
                 val delay = delays.getValue(profile.id)
                 if (delay == Long.MAX_VALUE) delay
-                else delay + (performance[profile.id]?.let(::transferCost) ?: unknown)
+                else delay + when (val sample = performance[profile.id]) {
+                    null -> if (profile.lastWarmMs != null) UNTRIED_TRANSFER_MS else unknown
+                    else -> if (profile.lastWarmMs != null) transferExcess(sample, measured.first()) else transferCost(sample)
+                }
             }
             .thenByDescending { it.lastDelayTestedAt ?: 0L }
             .thenBy { it.createdAt })

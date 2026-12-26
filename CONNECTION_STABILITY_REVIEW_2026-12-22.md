@@ -153,15 +153,18 @@ minutes, and apps had to reconnect.
    probably how the phone once ended up on the distant gateway of item 24.
 28. **A stopped standby delayed every cold start.** With a second Codespace configured
    as standby, the app asked GitHub to start the selected one only after the standby
-   had failed too, about ten seconds late. It now checks the standby's state and
-   starts the selected server at once unless the standby is already running. A start
-   that another request sent is also followed every 1.5 seconds.
+   had failed too, about ten seconds late. It now reads the state of both servers at the
+   same time and starts the selected one at once unless the standby is already running.
+   A start that another request sent is also followed every 1.5 seconds. While it waits
+   for the new server, one question that hangs on a bad path no longer blocks the next.
 29. **The best route is measured, not calculated.** Item 25 only estimated the time over
    open connections, and TLS setup alone took up to 2.5 s at some gateways. The app
    now asks each working gateway several small requests over open connections and
    sorts by the best of three connections. A gateway that did not answer a connect
    no longer gets credit for a near one. A route that answers quickly but cannot
-   download is rejected without using up the download test of another one.
+   download is rejected without using up the download test of another one. The speed of
+   a single download counts only if it took over twice as long as the best one: samples
+   of equally fast gateways differed by half and moved the quicker ones down the list.
 30. **The list went stale after every session.** When the VPN stopped, the app did not
    notice that the phone's own network counted again. All results showed as stale and
    the automatic comparison did not run. A scan that was cut short by pressing Start
@@ -180,7 +183,7 @@ minutes, and apps had to reconnect.
    connection fetches 16 small answers at once (about 27 KB) and the core reads from
    the system how many packets came too early. A bad connection is replaced, running
    downloads continue on a good one, and later connections use neighbouring ports of
-   a good one. A connection that passed is replaced later only if it is slow as well,
+   a good one. This check never opens a connection of its own. A connection that passed is replaced later only if it is slow as well,
    because one lost packet on a fast line also lets many others come too early. After
    eight bad ones in a row the line itself is bad, so the core stops replacing for ten
    minutes. The six sockets of a new connection now also start on
@@ -355,8 +358,11 @@ Phone on mobile data, Codespace in the USA. Outage: the Codespace was stopped du
 | Check | Before | After |
 | --- | --- | --- |
 | Outage until pages load again, server stopped and started again | 190 to 205 s (4 runs) | 71 s |
+| Cold start: from the tap to the first page through a stopped server | 25.6 and 27.4 s | 15.5, 17.7 and 18.9 s; GitHub's own part 12 to 16 s |
 | First visits to 9 sites, Fast DNS off and on | 1.09 s to the first byte | 0.75 s, sooner on 9 of 9 |
 | The same 9 sites, IPv4-only off and on | 0.72 and 0.77 s | 0.75 s, no gain, so it stays off |
+
+Four more cold starts without the overlapping questions took 17.3, 18.4, 19.0 and 30.8 s.
 
 Four gateways in turn, new core, connections already open, 9 requests, 9 pages and 3 downloads each:
 
@@ -367,7 +373,10 @@ Four gateways in turn, new core, connections already open, 9 requests, 9 pages a
 | UK, 85.210.196.8 | 0.48 s | 0.78 s | 4.3 Mbit/s |
 | Western Europe, 20.103.221.187 | 0.44 s | 0.99 s | 4.4 Mbit/s |
 
-A few minutes later 40.84.90.94 downloaded at 3.3 Mbit/s and 20.120.56.11 at 0.1. So it
+The same evening, two rounds with the new core: requests 0.26 and 0.28 s over US and 0.43
+and 0.35 s over European gateways, pages 0.56, 0.57, 0.96 and 0.79 s, downloads all equal.
+
+Minutes after the first table 40.84.90.94 downloaded at 3.3 Mbit/s and 20.120.56.11 at 0.1. So it
 was not the gateway but the single connection, and that led to item 33.
 
 Plain TLS connections to 40.84.90.94 with chosen local ports, no VPN, a file of 60 KB each:

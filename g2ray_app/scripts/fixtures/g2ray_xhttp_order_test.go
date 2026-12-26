@@ -2,6 +2,7 @@ package splithttp
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -172,6 +173,7 @@ func TestG2RayXHTTPDownloadLeavesACrawlingConnection(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	_ = client.Close()
+	waitG2RayClosed(t, server, 5*time.Second) // later tests change the global dialer
 
 	globalDialerAccess.Lock()
 	pool := globalDialerMap[dialerConf{dest, settings}]
@@ -225,6 +227,39 @@ func TestG2RayXHTTPTakenPortsAreNoObstacle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	exchangeG2Ray(t, client, <-conns, []byte("down"), []byte("up"), 0)
+	server := <-conns
+	exchangeG2Ray(t, client, server, []byte("down"), []byte("up"), 0)
 	_ = client.Close()
+	waitG2RayClosed(t, server, 5*time.Second)
+}
+
+// A connection that ends during its examination must not lead to another one.
+func TestG2RayXHTTPExaminationNeverDials(t *testing.T) {
+	backend, conns := startG2RayXHTTPServer(t)
+	dest, settings, accepted := g2rayEdge(t, backend, time.Minute, false)
+	client := createHTTPClient(dest, settings).(*DefaultDialerClient)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := client.askServer(context.WithValue(ctx, examKey{}, cancel)); !errors.Is(err, context.Canceled) || ctx.Err() == nil {
+		t.Fatalf("the question went on: %v", err)
+	}
+	if client.IsReady() || accepted.Load() != 0 {
+		t.Fatal("a question opened a connection")
+	}
+
+	// A real request that waits for the same dial must not fail with it.
+	for range 20 {
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() { _ = client.askServer(context.WithValue(ctx, examKey{}, cancel)) }()
+		if err := client.askServer(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		client.client.CloseIdleConnections()
+	}
+	select {
+	case <-conns:
+		t.Fatal("a question created a session")
+	default:
+	}
 }

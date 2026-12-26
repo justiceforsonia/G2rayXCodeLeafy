@@ -244,8 +244,25 @@ class ProfileHealthTest {
         assertEquals(listOf("european", "american"), ProfileHealth.sortForBrowsing(
             listOf(american.copy(lastWarmMs = 480L), european.copy(lastWarmMs = 250L)), now, networkKey).map { it.id })
         // One lost test connection does not outweigh much quicker requests, two of three do.
-        assertEquals(390L, ProfileHealth.responseCost(1_400L, 1_900L, 500L, 2, 3, 200L, warmMs = 290L))
-        assertEquals(490L, ProfileHealth.responseCost(1_400L, 1_900L, 500L, 1, 3, 200L, warmMs = 290L))
+        assertEquals(340L, ProfileHealth.responseCost(1_400L, 1_900L, 500L, 2, 3, 200L, warmMs = 290L))
+        assertEquals(390L, ProfileHealth.responseCost(1_400L, 1_900L, 500L, 1, 3, 200L, warmMs = 290L))
+    }
+
+    // Values of 26 December. Side by side, all these gateways gave the same download speed.
+    @Test
+    fun aSingleTransferSampleDoesNotOutweighTheTimeOfOpenConnections() {
+        val now = 10_000_000L
+        fun row(id: String, warm: Long, download: Long?, upload: Long? = 80_000L) = profile(now, 3, 3).copy(
+            id = id, lastDelayMs = 1_300L, lastWarmMs = warm, lastDownloadBps = download, lastUploadBps = upload,
+            lastThroughputTestedAt = download?.let { now }, lastThroughputNetworkKey = download?.let { networkKey })
+        val european = row("european", 340L, 633_000L, 124_500L)
+        val american = row("american", 240L, 438_000L, 63_500L)
+        val untried = row("untried", 250L, null)
+        val crawling = row("crawling", 230L, 60_000L, 20_000L)
+        val equalButUntried = row("equal-but-untried", 340L, null)
+        assertEquals(listOf("american", "untried", "european", "equal-but-untried", "crawling"),
+            ProfileHealth.sortForBrowsing(
+                listOf(crawling, equalButUntried, european, untried, american), now, networkKey).map { it.id })
     }
 
     @Test
