@@ -70,9 +70,15 @@ if ! g merge-base --is-ancestor "$before" "$TARGET"; then
     printf 'backup=%s\n' "$backup"
 fi
 if [[ "$before" != "$TARGET" ]]; then
-    need=restart
+    need=nothing
+    # The server uses neither the app's source nor tests and documents.
+    g diff --quiet "$before" "$TARGET" -- . ':(exclude)g2ray_app' ':(exclude)tests' ':(exclude)worker' \
+        ':(exclude).github' ':(exclude,glob)*.md' || need=restart
     g diff --quiet "$before" "$TARGET" -- .devcontainer || need=rebuild
-    [[ "$(cat "$PENDING" 2>/dev/null)" == "$started rebuild" ]] && need=rebuild
+    due=$(cat "$PENDING" 2>/dev/null)
+    if [[ "$due" == "$started rebuild" || ( "$need" == nothing && "$due" == "$started restart" ) ]]; then
+        need=${due##* }
+    fi
     printf '%s %s\n' "$started" "$need" > "$PENDING" || fail "The Codespace's disk is not writable."
 fi
 if [[ "$before" != "$TARGET" || "$(g symbolic-ref --quiet --short HEAD)" != main ]]; then

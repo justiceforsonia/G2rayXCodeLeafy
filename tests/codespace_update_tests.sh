@@ -31,6 +31,10 @@ echo new > "$seed/server.txt" && git -C "$seed" commit --quiet -am new
 new=$(git -C "$seed" rev-parse HEAD)
 echo two > "$seed/.devcontainer/Dockerfile" && git -C "$seed" commit --quiet -am image
 image=$(git -C "$seed" rev-parse HEAD)
+mkdir -p "$seed/g2ray_app" "$seed/tests"
+echo app > "$seed/g2ray_app/App.kt"; echo text > "$seed/README.md"; echo test > "$seed/tests/a.sh"
+git -C "$seed" add . && git -C "$seed" commit --quiet -m app
+app=$(git -C "$seed" rev-parse HEAD)
 
 make_space() { # name, commit of the account's repository and Codespace
     git init --quiet --bare "$TMP/$1.git"
@@ -69,6 +73,24 @@ boot=3
 run plain "$image"
 [[ $code == 0 ]] || fail "after the rebuild nothing is left to do"
 printf 'PASS: a changed container definition asks for a rebuild\n'
+
+run plain "$app"
+[[ $code == 0 && "$(head_of "$TMP/plain")" == "$app" && "$(head_of "$TMP/plain.git" main)" == "$app" ]] ||
+    fail "new app files must not restart the server"
+make_space due "$old"
+run due "$new"
+run due "$app"
+[[ $code == 42 ]] || fail "a changed image between two versions must ask for a rebuild"
+make_space due2 "$image"
+echo change > "$seed/server.txt" && git -C "$seed" commit --quiet -am server
+server=$(git -C "$seed" rev-parse HEAD)
+echo more > "$seed/README.md" && git -C "$seed" commit --quiet -am text
+text=$(git -C "$seed" rev-parse HEAD)
+run due2 "$server"
+[[ $code == 10 ]] || fail "changed server files need a restart"
+run due2 "$text"
+[[ $code == 10 ]] || fail "a restart that is still due must not be forgotten"
+printf 'PASS: only changed server files restart the server\n'
 
 make_space drift "$new"
 echo outdated_build > "$TMP/drift/data/image"
@@ -111,11 +133,11 @@ run wrong 1111111111111111111111111111111111111111
     fail "two updates must not run at once"
 printf 'PASS: an unknown version or a second update changes nothing\n'
 
-run plain "$image" verify
+run plain "$app" verify
 [[ $code == 0 && "$out" == *image=matches* && "$out" == *engine=stopped* ]] || fail "verify must report the state"
 touch "$TMP/plain/data/engine"
-run plain "$image" verify
+run plain "$app" verify
 [[ "$out" == *engine=running* ]] || fail "verify must see the engine"
 run plain "$new" verify
-[[ $code == 1 && "$(head_of "$TMP/plain")" == "$image" ]] || fail "verify must fail on another version and change nothing"
+[[ $code == 1 && "$(head_of "$TMP/plain")" == "$app" ]] || fail "verify must fail on another version and change nothing"
 printf 'PASS: verification only reads\n'
