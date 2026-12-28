@@ -457,7 +457,8 @@ has a test that failed before it:
 - **An update no longer cuts a VPN that was connected meanwhile.** The app looks again
   before it changes files and before it restarts the Codespace.
 - A refused push to an account's repository is tried again with the next update. Before,
-  the account counted as finished.
+  the account counted as finished. A Codespace that was made from somebody else's
+  repository leaves that one alone; it can never write to it and showed "Failed" for good.
 - A stop that GitHub does not confirm is repeated twice and then reported, because a
   Codespace left running uses up free hours. A download that hangs counts as failed.
 - **The list compares downloads only within one network.** A fast result over Wi-Fi made
@@ -477,6 +478,26 @@ target network, one run:
 | New HTTPS connection, median of 5 | 0.82 s |
 | Download of 8 MB, upload of 3 MB | 9.4 and 5.7 Mbit/s |
 | Exit country at two services, IPv6-only site | USA, not reachable (no IPv6 leaves the server) |
+
+### Ports that stayed blocked, 29 December
+
+One small request per second on the phone showed single connections that waited 3 to
+11 s, while all others were fine. The cause was inside the phone, in the core's own
+network layer (Native mode). Each point has a test that failed before the fix:
+
+- **A port stayed blocked for a minute.** When a website closed a connection first, the
+  core kept its end for 60 s and silently ignored a new connection from the same port to
+  the same address. Newer Android kernels pick a new random start for ports every 10 s
+  and so return to such a port now and then. On the phone 16 of 16 were ignored. The
+  same happened when an app gave up a connection that the core was still busy with.
+- **Name questions and calls got into each other's way.** The core told UDP apart by the
+  local port only, and each name question held its port for 15 minutes. A call-type
+  question from the same port got no answer. After one, a name question got none either,
+  which costs an app about 5 s. On the phone 4 of 4 in both orders.
+- **Name questions filled the memory.** Each one kept 39 KB for those 15 minutes; 2,000
+  added 78 MB. They are now forgotten after 10 to 20 s.
+
+HEV mode removes a finished connection at once and does not have the first problem.
 
 ## Claims from other reviews that were checked and not applied
 

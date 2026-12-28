@@ -26,6 +26,7 @@ $XrayXhttpRaceTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_race_test.go
 $XrayXhttpOrderTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_order_test.go"
 $XrayRouteChoiceTests = Join-Path $PSScriptRoot "fixtures\g2ray_route_choice_test.go"
 $XrayTunQuicTests = Join-Path $PSScriptRoot "fixtures\g2ray_tun_quic_test.go"
+$XrayTunPortTests = Join-Path $PSScriptRoot "fixtures\g2ray_tun_ports_test.go"
 $XrayFakeDnsTests = Join-Path $PSScriptRoot "fixtures\g2ray_fakedns_restart_test.go"
 $XrayXhttpDialTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_dial_regression_test.go"
 $XrayXhttpRequestTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_request_lifecycle_test.go"
@@ -87,7 +88,7 @@ foreach ($inputFile in @($XrayXhttpPatch, $XrayXhttpClosePatch, $XrayXhttpTests,
         throw "A required XHTTP patch or regression fixture is missing: '$inputFile'."
     }
 }
-foreach ($inputFile in @($XrayResponsivenessPatch, $XrayXhttpFramesTests, $XrayXhttpWarmTests, $XrayXhttpResumeTests, $XrayXhttpSilenceTests, $XrayXhttpStalledTests, $XrayXhttpRaceTests, $XrayXhttpOrderTests, $XrayTunQuicTests, $XrayFakeDnsTests)) {
+foreach ($inputFile in @($XrayResponsivenessPatch, $XrayXhttpFramesTests, $XrayXhttpWarmTests, $XrayXhttpResumeTests, $XrayXhttpSilenceTests, $XrayXhttpStalledTests, $XrayXhttpRaceTests, $XrayXhttpOrderTests, $XrayTunQuicTests, $XrayTunPortTests, $XrayFakeDnsTests)) {
     if (-not (Test-Path -LiteralPath $inputFile -PathType Leaf)) {
         throw "A required responsiveness patch or regression fixture is missing: '$inputFile'."
     }
@@ -234,6 +235,7 @@ Copy-Item -LiteralPath $XrayXhttpRaceTests -Destination (Join-Path $xrayCoreDir 
 Copy-Item -LiteralPath $XrayXhttpOrderTests -Destination (Join-Path $xrayCoreDir "transport\internet\splithttp\g2ray_xhttp_order_test.go")
 Copy-Item -LiteralPath $XrayRouteChoiceTests -Destination (Join-Path $xrayCoreDir "app\router\g2ray_route_choice_test.go")
 Copy-Item -LiteralPath $XrayTunQuicTests -Destination (Join-Path $xrayCoreDir "proxy\tun\g2ray_tun_quic_test.go")
+Copy-Item -LiteralPath $XrayTunPortTests -Destination (Join-Path $xrayCoreDir "proxy\tun\g2ray_tun_ports_test.go")
 Copy-Item -LiteralPath $XrayFakeDnsTests -Destination (Join-Path $xrayCoreDir "app\dns\fakedns\g2ray_fakedns_restart_test.go")
 Copy-Item -LiteralPath $XrayVlessXhttpTests -Destination (Join-Path $xrayCoreDir "proxy\vless\outbound\g2ray_vless_xhttp_cancel_test.go")
 Copy-Item -LiteralPath $XrayWebSocketTests -Destination (Join-Path $xrayCoreDir "transport\internet\websocket\g2ray_ws_regression_test.go")
@@ -246,7 +248,7 @@ try {
     go test ./app/router -run '^TestG2RayRouteChoice' -count=1 -timeout=60s
     if ($LASTEXITCODE -ne 0) { throw "The patched route choice fixture failed." }
     go test ./proxy/tun -count=1 -timeout=60s
-    if ($LASTEXITCODE -ne 0) { throw "The patched TUN QUIC rejection fixtures failed." }
+    if ($LASTEXITCODE -ne 0) { throw "The patched TUN QUIC rejection or port reuse fixtures failed." }
     go test ./app/dns/fakedns -count=1 -timeout=60s
     if ($LASTEXITCODE -ne 0) { throw "The patched FakeDNS restart fixtures failed." }
     go test ./transport/internet/websocket -run '^TestG2RayWS' -count=1 -timeout=90s

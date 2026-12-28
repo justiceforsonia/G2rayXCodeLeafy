@@ -4,6 +4,7 @@ import com.g2ray.client.model.G2RayProfile
 import com.g2ray.client.model.ActiveVpnEngine
 import com.g2ray.client.model.StoredG2RayProfile
 import com.g2ray.client.model.Transport
+import com.g2ray.client.parser.VlessUriParser
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -430,6 +431,30 @@ class XrayConfigBuilderTest {
         assertEquals("ws", streamSettings.getString("network"))
         assertEquals("http/1.1", tlsSettings.getJSONArray("alpn").getString(0))
         assertEquals("/ws", streamSettings.getJSONObject("wsSettings").getString("path"))
+    }
+
+    @Test
+    fun answeredNameQuestionsAreForgottenSoonButIdleAppsAreNot() {
+        val profile = VlessUriParser.parse(
+            "vless://00000000-0000-0000-0000-000000000000@example.com:443?encryption=none&security=tls&sni=example.com" +
+                "&type=xhttp&host=example.com&path=%2F&mode=packet-up&alpn=h2#test"
+        ).getOrThrow()
+        for (engine in ActiveVpnEngine.entries) for (fastDns in listOf(true, false)) {
+            val root = JSONObject(XrayConfigBuilder.buildVpnConfig(profile, engine = engine, fakeDnsEnabled = fastDns))
+            val outbounds = root.getJSONArray("outbounds")
+            val dns = (0 until outbounds.length()).map(outbounds::getJSONObject).single { it.getString("protocol") == "dns" }
+            val levels = root.getJSONObject("policy").getJSONObject("levels")
+            // Every question has a port of its own: 15 minutes for each filled the memory and
+            // kept the port from calls. Shorter than two DoH servers need would lose answers.
+            assertEquals(10, levels.getJSONObject(dns.getJSONObject("settings").getInt("userLevel").toString()).getInt("connIdle"))
+            assertEquals(900, levels.getJSONObject("0").getInt("connIdle"))
+            for (index in 0 until outbounds.length()) {
+                val outbound = outbounds.getJSONObject(index)
+                if (outbound.getString("protocol") != "dns") {
+                    assertFalse(outbound.toString().contains("userLevel"))
+                }
+            }
+        }
     }
 
     @Test

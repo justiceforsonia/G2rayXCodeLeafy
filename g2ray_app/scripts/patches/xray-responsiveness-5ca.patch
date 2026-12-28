@@ -173,7 +173,7 @@ index b60b8bd..0dbd44b 100644
  
  type EnvFlag struct {
 diff --git a/proxy/tun/stack_gvisor.go b/proxy/tun/stack_gvisor.go
-index 8584616..b2a9856 100644
+index 8584616e..e66befaa 100644
 --- a/proxy/tun/stack_gvisor.go
 +++ b/proxy/tun/stack_gvisor.go
 @@ -6,6 +6,7 @@ import (
@@ -184,7 +184,25 @@ index 8584616..b2a9856 100644
  	"gvisor.dev/gvisor/pkg/buffer"
  	"gvisor.dev/gvisor/pkg/tcpip"
  	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
-@@ -100,7 +101,13 @@ func (t *stackGVisor) Start() error {
+@@ -78,6 +79,9 @@ func (t *stackGVisor) Start() error {
+ 				r.Complete(true)
+ 				return
+ 			}
++			// The endpoint answers from here on. While the request stays open, gVisor
++			// ignores a new connection from the same port, even after a reset.
++			r.Complete(false)
+ 
+ 			options := ep.SocketOptions()
+ 			options.SetKeepAlive(false)
+@@ -92,15 +96,19 @@ func (t *stackGVisor) Start() error {
+ 
+ 			// close the socket
+ 			ep.Close()
+-			// send connection complete upstream
+-			r.Complete(false)
+ 		}(r)
+ 	})
+ 	ipStack.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpForwarder.HandlePacket)
  
  	// Use custom UDP packet handler, instead of strict gVisor forwarder, for FullCone NAT support
  	udpForwarder := newUdpConnectionHandler(t.handler.HandleConnection, t.writeRawUDPPacket)
@@ -198,6 +216,111 @@ index 8584616..b2a9856 100644
  		data := pkt.Clone().Data().AsRange().ToSlice()
  		// if len(data) == 0 {
  		// 	return false
+@@ -243,6 +251,12 @@ func createStack(ep stack.LinkEndpoint) (*stack.Stack, error) {
+ 	rOpt := tcpip.TCPRecovery(0)
+ 	gStack.SetTransportProtocolOption(tcp.ProtocolNumber, &rOpt)
+ 
++	// Android takes a port again as soon as the website has closed its connection.
++	// A finished endpoint would silently ignore the new one for a minute. Packets
++	// cannot arrive late on this link, so there is nothing to wait for.
++	twOpt := tcpip.TCPTimeWaitTimeoutOption(0)
++	gStack.SetTransportProtocolOption(tcp.ProtocolNumber, &twOpt)
++
+ 	tcpRXBufOpt := tcpip.TCPReceiveBufferSizeRangeOption{
+ 		Min:     tcpRXBufMinSize,
+ 		Default: tcpRXBufDefSize,
+diff --git a/proxy/tun/udp_fullcone.go b/proxy/tun/udp_fullcone.go
+index 1a1cb084..c258c119 100644
+--- a/proxy/tun/udp_fullcone.go
++++ b/proxy/tun/udp_fullcone.go
+@@ -16,11 +16,19 @@ type packet struct {
+ 	dest *net.Destination
+ }
+ 
++// udpFlow is what one local port does. Name questions are answered on this device,
++// everything else by the server: they must not end up in each other's connection
++// when a port is used again.
++type udpFlow struct {
++	src net.Destination
++	dns bool
++}
++
+ // sub-handler specifically for udp connections under main handler
+ type udpConnectionHandler struct {
+ 	sync.RWMutex
+ 
+-	udpConns map[net.Destination]*udpConn
++	udpConns map[udpFlow]*udpConn
+ 
+ 	handleConnection func(conn net.Conn, dest net.Destination)
+ 	writePacket      func(data []byte, src net.Destination, dst net.Destination) error
+@@ -28,7 +36,7 @@ type udpConnectionHandler struct {
+ 
+ func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Destination), writePacket func(data []byte, src net.Destination, dst net.Destination) error) *udpConnectionHandler {
+ 	handler := &udpConnectionHandler{
+-		udpConns:         make(map[net.Destination]*udpConn),
++		udpConns:         make(map[udpFlow]*udpConn),
+ 		handleConnection: handleConnection,
+ 		writePacket:      writePacket,
+ 	}
+@@ -39,8 +47,9 @@ func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Desti
+ // HandlePacket handles UDP packets coming from tun, to forward to the dispatcher
+ // this custom handler support FullCone NAT of returning packets, binding connection only by the source addr:port
+ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destination, data []byte) {
++	flow := udpFlow{src: src, dns: dst.Port == 53}
+ 	u.RLock()
+-	conn, found := u.udpConns[src]
++	conn, found := u.udpConns[flow]
+ 	if found {
+ 		select {
+ 		case conn.egress <- &packet{
+@@ -58,11 +67,11 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
+ 	u.Lock()
+ 	defer u.Unlock()
+ 
+-	conn, found = u.udpConns[src]
++	conn, found = u.udpConns[flow]
+ 	if !found {
+ 		egress := make(chan *packet, 1024)
+-		conn = &udpConn{handler: u, egress: egress, src: src, dst: dst}
+-		u.udpConns[src] = conn
++		conn = &udpConn{handler: u, egress: egress, flow: flow, src: src, dst: dst}
++		u.udpConns[flow] = conn
+ 
+ 		go u.handleConnection(conn, dst)
+ 	}
+@@ -78,11 +87,11 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
+ 	}
+ }
+ 
+-func (u *udpConnectionHandler) connectionFinished(src net.Destination) {
++func (u *udpConnectionHandler) connectionFinished(flow udpFlow) {
+ 	u.Lock()
+-	conn, found := u.udpConns[src]
++	conn, found := u.udpConns[flow]
+ 	if found {
+-		delete(u.udpConns, src)
++		delete(u.udpConns, flow)
+ 		close(conn.egress)
+ 	}
+ 	u.Unlock()
+@@ -93,6 +102,7 @@ type udpConn struct {
+ 	handler *udpConnectionHandler
+ 
+ 	egress chan *packet
++	flow   udpFlow
+ 	src    net.Destination
+ 	dst    net.Destination
+ }
+@@ -161,7 +171,7 @@ func (c *udpConn) Write(p []byte) (int, error) {
+ }
+ 
+ func (c *udpConn) Close() error {
+-	c.handler.connectionFinished(c.src)
++	c.handler.connectionFinished(c.flow)
+ 
+ 	return nil
+ }
 diff --git a/transport/internet/splithttp/client.go b/transport/internet/splithttp/client.go
 index ec3128c..bc612bc 100644
 --- a/transport/internet/splithttp/client.go

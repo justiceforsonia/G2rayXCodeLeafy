@@ -26,6 +26,9 @@ object XrayConfigBuilder {
     private const val FAKE_DNS_IPV4_POOL = "240.0.0.0/12"
     private const val LOCAL_DNS = "198.18.0.2"
     private const val FAKE_DNS_POOL_SIZE = 65_535
+    private const val DNS_POLICY_LEVEL = 1
+    // Longer than Xray's own lookups may take (two DoH servers, four seconds each).
+    private const val DNS_IDLE_SECONDS = 10
     // Same object the server exports. Xray's defaults (1 MB POSTs, 30 ms apart)
     // uploaded at half the speed or less through the Codespaces edge, at equal
     // latency (0.22 vs 0.47 MB/s on 2026-12-22 over a 0.78 MB/s uplink).
@@ -141,6 +144,9 @@ object XrayConfigBuilder {
             })
         }
         root.put("policy", buildClientPolicy().apply {
+            // Every name question comes from a port of its own, and the answer is there at
+            // once. Under the long limit for apps each one kept 40 KB for 15 minutes.
+            getJSONObject("levels").put("$DNS_POLICY_LEVEL", JSONObject().put("connIdle", DNS_IDLE_SECONDS))
             // The payload that really arrives shows whether the route still works.
             root.put("stats", JSONObject())
             put("system", JSONObject().put("statsOutboundDownlink", true).apply {
@@ -212,6 +218,7 @@ object XrayConfigBuilder {
             put(JSONObject().apply {
                 put("tag", DNS_OUTBOUND_TAG)
                 put("protocol", "dns")
+                put("settings", JSONObject().put("userLevel", DNS_POLICY_LEVEL))
             })
         })
 
