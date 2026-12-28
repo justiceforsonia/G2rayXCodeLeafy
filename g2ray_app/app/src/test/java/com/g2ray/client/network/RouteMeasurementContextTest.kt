@@ -322,6 +322,11 @@ class RouteMeasurementContextTest {
             failedTransfers = 1, expectedTransfers = 4)
     }
 
+    @Test
+    fun aFasterConfigOfAnotherCodespaceIsNeitherTestedNorSelected() = runBlocking {
+        exerciseOptimization(listOf(70L, 80L, 90L), expectSecondary = false, manual = true, foreignSecondary = true)
+    }
+
     private suspend fun exerciseOptimization(
         secondarySamples: List<Long?>,
         expectSecondary: Boolean,
@@ -332,18 +337,21 @@ class RouteMeasurementContextTest {
         manual: Boolean = false,
         automatic: Boolean = true,
         failedTransfers: Int = 0,
-        expectedTransfers: Int? = null
+        expectedTransfers: Int? = null,
+        foreignSecondary: Boolean = false
     ) {
         defaultNetwork = physical(100)
         val repository = AccountRepository(InMemorySecureStore())
-        val account = repository.addAccount("Fixture", "", "fixture-space")
+        val account = repository.addAccount("Fixture", "", if (foreignSecondary) "old-space" else "fixture-space")
         val imported = listOf("203.0.113.1", "203.0.113.2").map { address ->
+            val host = if (foreignSecondary && address.endsWith(".2")) "old-space-443.app.github.dev" else "fixture.example"
             val parsed = VlessUriParser.parse(
                 "vless://00000000-0000-4000-8000-000000000001@$address:443" +
-                    "?encryption=none&security=tls&sni=fixture.example&type=ws&host=fixture.example&path=%2Fws"
+                    "?encryption=none&security=tls&sni=$host&type=ws&host=$host&path=%2Fws"
             ).getOrThrow()
             repository.importProfile(account.id, address, parsed.rawUri, parsed)
         }
+        if (foreignSecondary) repository.updateAccount(account.id, "Fixture", "", "fixture-space")
         repository.selectProfile(imported.first().id)
         val context = (application as G2RayApplication).routeMeasurementContext
         val now = System.currentTimeMillis()
@@ -397,7 +405,8 @@ class RouteMeasurementContextTest {
             val preferences = VpnEnginePreferences(InMemorySecureStore())
             preferences.setAutoRouteOptimizationEnabled(automatic)
             val viewModel = G2RayViewModel(application, { manager }, preferences) {
-                assertTrue(it.map { profile -> profile.address }.containsAll(imported.map { route -> route.address }))
+                if (!foreignSecondary) assertTrue(
+                    it.map { profile -> profile.address }.containsAll(imported.map { route -> route.address }))
                 distances
             }
             store.put("fixture", viewModel)
@@ -424,6 +433,11 @@ class RouteMeasurementContextTest {
             assertEquals(if (expectSecondary) imported[1].id else imported[0].id,
                 repository.activeSelection.value.profileId)
             assertFalse(viewModel.isRouteOptimizing.value)
+            if (foreignSecondary) {
+                assertTrue(viewModel.statusMessage.value, viewModel.statusMessage.value.startsWith("Checked 1/2 saved configs"))
+                assertNull(repository.profiles.value.single { it.id == imported[1].id }.lastDelayMs)
+                return
+            }
             val after = repository.profiles.value
             assertEquals(before.map { it.id }, after.take(before.size).map { it.id })
             if (addDiscovery) {

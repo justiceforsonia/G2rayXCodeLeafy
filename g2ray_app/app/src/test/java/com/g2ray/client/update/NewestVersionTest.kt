@@ -60,6 +60,23 @@ class NewestVersionTest {
     }
 
     @Test
+    fun anOlderVersionIsNeverInstalledOverANewerOne() = runTest {
+        // The publisher is behind the app, or has gone another way. Either would be a step back.
+        for (steps in listOf(0, null)) for (revision in listOf(app, "$app-local")) {
+            val api = FakeVersions(heads = mapOf("pub/G2" to commit('b')), ahead = mapOf(commit('b') to steps))
+            assertThrows(IOException::class.java) {
+                kotlinx.coroutines.runBlocking { NewestVersion(api, "pub/G2", revision).find(listOf("t"), emptyMap()) }
+            }
+        }
+    }
+
+    @Test
+    fun aLocalBuildStillFindsNewerVersions() = runTest {
+        val api = FakeVersions(heads = mapOf("pub/G2" to app, "new/G2" to commit('b')), ahead = mapOf(commit('b') to 1))
+        assertEquals("new/G2", NewestVersion(api, "pub/G2", "$app-local").find(listOf("t"), mapOf("new/G2" to "t1")).repository)
+    }
+
+    @Test
     fun aLostPublisherAccountDoesNotStopUpdates() = runTest {
         val api = FakeVersions(heads = mapOf("new/G2" to commit('b')), ahead = mapOf(commit('b') to 1))
         assertEquals("new/G2", NewestVersion(api, "pub/G2", app).find(listOf("t"), mapOf("new/G2" to "t1")).repository)

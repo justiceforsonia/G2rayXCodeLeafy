@@ -8,6 +8,9 @@ data class RoutingPolicy(
     val customRules: List<RoutingRule> = emptyList()
 ) {
     val hasDomainBypass: Boolean get() = bypassIranianDomains || bypassDomains.isNotEmpty()
+    /** Some traffic leaves outside the tunnel, so its receivers see the phone's own address. */
+    val showsOwnAddress: Boolean get() = hasDomainBypass || excludedPackages.isNotEmpty() ||
+        activeRules.any { it.action == RoutingAction.Direct }
     val activeRules: List<RoutingRule> get() = if (customRulesEnabled) customRules.filter { it.enabled } else emptyList()
 
     companion object {

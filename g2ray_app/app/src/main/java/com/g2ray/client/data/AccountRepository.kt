@@ -31,6 +31,7 @@ data class ProfileDelayUpdate(
     val delayTestedAt: Long? = null,
     val networkKey: String? = null,
     val edgeMs: Long? = null,
+    /** Zero: it was tried now, and the route did not answer. Null: this test did not try it. */
     val warmMs: Long? = null
 )
 
@@ -1044,7 +1045,8 @@ class AccountRepository(private val store: SecureKeyValueStore) {
                     (profile.lastDownloadBps != null || profile.lastThroughputError.isNullOrBlank())
                 val previousFailures = if (sameNetwork) profile.delayFailureCount else 0
                 val edgeMs = update.edgeMs?.takeIf { it > 0L } ?: profile.lastEdgeMs.takeIf { sameNetwork }
-                val warmMs = update.warmMs?.takeIf { it > 0L } ?: profile.lastWarmMs.takeIf { sameNetwork }
+                val warmMs = if (update.warmMs == null) profile.lastWarmMs.takeIf { sameNetwork }
+                    else update.warmMs.takeIf { it > 0L }
                 val delayUpdated = if (update.success && update.delayMs != null) {
                     profile.copy(
                         lastDelayMs = update.delayMs,

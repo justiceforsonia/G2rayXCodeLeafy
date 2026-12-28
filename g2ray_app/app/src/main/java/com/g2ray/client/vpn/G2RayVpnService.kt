@@ -3515,7 +3515,8 @@ class G2RayVpnService : VpnService() {
         val token = accountRepository.enabledApiKey(standby.accountId, ApiKeyKind.GITHUB_TOKEN)
             ?.encryptedValue?.takeIf { it.isNotBlank() } ?: return false
         val status = githubCoordinator.readIdleStatus(standby.codespaceName, token) ?: return false
-        return status.name == standby.codespaceName && status.state?.lowercase() in setOf("available", "running")
+        return status.name == standby.codespaceName && status.pending_operation != true &&
+            status.state?.lowercase() in setOf("available", "running")
     }
 
     private suspend fun waitForDirectRouteAfterStart(

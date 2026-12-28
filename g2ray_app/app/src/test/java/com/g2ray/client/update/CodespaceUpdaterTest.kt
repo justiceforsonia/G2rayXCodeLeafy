@@ -33,6 +33,8 @@ class CodespaceUpdaterTest {
         val answers = ArrayDeque(answers.toList())
         var startCode = 200
         var hang = false
+        var vpnStartsDuringUpdate = false
+        var stopWorks = true
         /** Answers during which GitHub still says that the stop is not finished. */
         var stillStopping = 0
         val inUse = mutableSetOf<String>()
@@ -58,12 +60,14 @@ class CodespaceUpdaterTest {
                 assertTrue(script.startsWith("SOURCE=pub/G2 TARGET=$newest MODE="))
                 calls += mode
                 onPhase("run")
+                if (vpnStartsDuringUpdate) inUse += "space"
                 if (hang) awaitCancellation()
                 this.answers.removeFirst()
             },
             stop = { _, _ ->
                 calls += "stop"
-                running = false
+                if (stopWorks) running = false
+                stopWorks
             },
             script = { "true\n" }, inUse = { inUse }, store = store, scope = CoroutineScope(scope.coroutineContext)
         )
@@ -126,6 +130,56 @@ class CodespaceUpdaterTest {
         assertTrue(world.status.message, world.status.message.contains("free hours are used up"))
         assertNull(world.updater.verifiedVersion("space"))
         assertFalse(world.updater.state.value.running)
+    }
+
+    @Test
+    fun aCodespaceThatTheVpnBeganToUseIsNotRestarted() = runTest {
+        val world = World(this, running = true, RemoteResult(10, mapOf("before" to old)))
+        world.vpnStartsDuringUpdate = true
+        world.updater.start(listOf(world.target), recheck = false)
+        advanceUntilIdle()
+        assertEquals(listOf("update"), world.calls)
+        assertEquals(UpdateStep.Failed, world.status.step)
+        assertTrue(world.status.message, world.status.message.contains("In use by the VPN"))
+    }
+
+    @Test
+    fun aRepositoryThatCouldNotBeUpdatedIsTriedAgainNextTime() = runTest {
+        val refused = RemoteResult(0, mapOf("before" to old, "repository" to "failed: denied"))
+        val world = World(this, running = true, refused, verified, RemoteResult(0, mapOf("before" to newest, "repository" to "updated")), verified)
+        world.updater.start(listOf(world.target), recheck = false)
+        advanceUntilIdle()
+        assertEquals(UpdateStep.Failed, world.status.step)
+        assertTrue(world.status.message, world.status.message.contains("server checked") && world.status.message.contains("denied"))
+        assertNull(world.updater.verifiedVersion("space"))
+        world.updater.start(listOf(world.target), recheck = false)
+        advanceUntilIdle()
+        assertEquals(UpdateStep.Done, world.status.step)
+        assertEquals(newest, world.updater.verifiedVersion("space"))
+    }
+
+    @Test
+    fun aCodespaceFoundBrokenLosesItsCheckedMark() = runTest {
+        val broken = RemoteResult(0, mapOf("image" to "matches", "engine" to "stopped"))
+        val world = World(this, running = true, RemoteResult(0, mapOf("before" to newest)), verified,
+            RemoteResult(0, mapOf("before" to newest)), *Array(12) { broken })
+        world.updater.start(listOf(world.target), recheck = false)
+        advanceUntilIdle()
+        assertEquals(newest, world.updater.verifiedVersion("space"))
+        world.updater.start(listOf(world.target), recheck = true)
+        advanceUntilIdle()
+        assertNull(world.updater.verifiedVersion("space"))
+    }
+
+    @Test
+    fun aCodespaceThatCouldNotBeStoppedAgainIsReported() = runTest {
+        val world = World(this, running = false, RemoteResult(0, mapOf("before" to old)), verified)
+        world.stopWorks = false
+        world.updater.start(listOf(world.target), recheck = false)
+        advanceUntilIdle()
+        assertEquals(listOf("start", "update", "verify", "stop", "stop", "stop"), world.calls)
+        assertTrue(world.status.message, world.status.message.contains("still be running"))
+        assertEquals("the update itself worked", newest, world.updater.verifiedVersion("space"))
     }
 
     @Test

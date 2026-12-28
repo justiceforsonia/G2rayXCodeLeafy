@@ -273,12 +273,14 @@ saved Codespace the app, three at a time:
 3. rebuilds the container if the server program changed (about 5 minutes),
    or restarts it if only scripts changed;
 4. checks that the new version, the right server program and a running VPN
-   engine are really there, and only then calls it updated;
+   engine are really there, and only then calls it updated. If only the push was
+   refused, the next update tries it again;
 5. stops it again if it was stopped before, so it does not use up free hours.
 
 The newest version is the newest `main` among the repository in
 `mobile-release-repo.txt` and the saved accounts' own repositories, as long as
-it continues the version from which the app was built. Server data (UUID,
+it continues the version from which the app was built. A newer version is never
+replaced by an older one, neither in a Codespace nor in a repository. Server data (UUID,
 configs, pairing) stays as it is. Commits that only this account had are kept in
 a `before-update-...` branch, changed files in a Git stash.
 

@@ -53,6 +53,17 @@ class RoutingRulesTest {
         assertTrue(RoutingPolicy(customRules = rules).activeRules.isEmpty())
     }
 
+    @Test fun everyRuleThatLeavesTheTunnelIsPointedOut() {
+        val direct = RoutingRules.parse("""[{"domain":["example.com"],"outboundTag":"direct"}]""")
+        val blocked = RoutingRules.parse("""[{"domain":["example.com"],"outboundTag":"block"}]""")
+        for (policy in listOf(RoutingPolicy(bypassIranianDomains = true), RoutingPolicy(bypassDomains = listOf("example.com")),
+            RoutingPolicy(excludedPackages = setOf("com.example")), RoutingPolicy(customRulesEnabled = true, customRules = direct))
+        ) assertTrue(policy.toString(), policy.showsOwnAddress)
+        for (policy in listOf(RoutingPolicy(), RoutingPolicy(customRules = direct),
+            RoutingPolicy(customRulesEnabled = true, customRules = blocked))
+        ) assertFalse(policy.toString(), policy.showsOwnAddress)
+    }
+
     @Test fun invalidDraftsDoNotBecomeBroadOrPartialRules() {
         val invalid = listOf(
             "[] []",

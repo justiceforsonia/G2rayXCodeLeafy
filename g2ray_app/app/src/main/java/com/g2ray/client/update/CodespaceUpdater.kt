@@ -50,7 +50,8 @@ internal class CodespaceUpdater(
     private val newestVersion: NewestVersion,
     private val coordinator: GitHubCodespaceCoordinator,
     private val remote: CodespaceRemote,
-    private val stop: suspend (codespace: String, token: String) -> Unit,
+    /** Tells whether GitHub accepted it. */
+    private val stop: suspend (codespace: String, token: String) -> Boolean,
     private val script: () -> String,
     /** Codespaces that carry the VPN right now. A rebuild would cut it off. */
     private val inUse: () -> Set<String>,
@@ -122,13 +123,15 @@ internal class CodespaceUpdater(
         if (!recheck && verifiedVersion(target.codespace) == version.commit) {
             return report(target, UpdateStep.Done, "Already on the newest version (${version.short}).")
         }
-        if (target.codespace in inUse()) {
-            return report(target, UpdateStep.Failed, "In use by the VPN. Disconnect, then update it.")
-        }
         var startedHere = false
         try {
+            requireFree(target)
             working("Checking")
             bringUp(target) { startedHere = true; working("Starting the Codespace") }
+            // The start can take minutes, in which the user may have connected through it.
+            requireFree(target)
+            // From here on only the check at the end tells what it runs.
+            remember(target.codespace, null)
             val outcome = replaceFiles(target, version) { working(it) }
             when (outcome.exitCode) {
                 SCRIPT_REBUILD -> {
@@ -136,16 +139,19 @@ internal class CodespaceUpdater(
                     waitForRebuild(target)
                 }
                 SCRIPT_RESTART -> {
+                    requireFree(target)
                     working("Restarting the Codespace")
-                    stop(target.codespace, target.token)
+                    if (!stopReliably(target)) throw Refused(NOT_RESTARTED)
                     waitUntilStopping(target)
                     bringUp(target) { }
                 }
             }
             working("Checking that the new server runs")
             verify(target, version)
-            remember(target.codespace, version.commit)
-            report(target, UpdateStep.Done, summary(outcome, version))
+            // A repository that could not be changed gets another try with the next update.
+            val complete = !outcome.values["repository"].orEmpty().startsWith("failed")
+            if (complete) remember(target.codespace, version.commit)
+            report(target, if (complete) UpdateStep.Done else UpdateStep.Failed, summary(outcome, version))
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (refused: Refused) {
@@ -154,11 +160,27 @@ internal class CodespaceUpdater(
             report(target, UpdateStep.Failed, "Failed: ${error.message ?: error.javaClass.simpleName}")
         } finally {
             // It would use up the account's free hours for nothing.
-            if (startedHere && target.codespace !in inUse()) withContext(NonCancellable) {
-                withTimeoutOrNull(30_000L) { runCatching { stop(target.codespace, target.token) } }
+            if (startedHere && target.codespace !in inUse() && !withContext(NonCancellable) { stopReliably(target) }) {
+                _state.value.accounts[target.accountId]?.let {
+                    report(target, it.step, "${it.message} It may still be running, because GitHub did not confirm the stop.")
+                }
             }
         }
     }
+
+    private fun requireFree(target: UpdateTarget) {
+        if (target.codespace in inUse()) throw Refused("In use by the VPN. Disconnect, then update it.")
+    }
+
+    private suspend fun stopReliably(target: UpdateTarget): Boolean = withTimeoutOrNull(45_000L) {
+        repeat(STOP_ATTEMPTS) { attempt ->
+            if (attempt > 0) sleep(3_000L)
+            val accepted = try { stop(target.codespace, target.token) }
+                catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { false }
+            if (accepted) return@withTimeoutOrNull true
+        }
+        false
+    } == true
 
     private suspend fun bringUp(target: UpdateTarget, onStart: () -> Unit) {
         var attempt = 0
@@ -203,7 +225,7 @@ internal class CodespaceUpdater(
             if (readState(target)?.let { it != "available" } == true) return
             sleep(3_000L)
         }
-        throw Refused("The new files are installed, but GitHub did not restart the Codespace.")
+        throw Refused(NOT_RESTARTED)
     }
 
     private suspend fun replaceFiles(
@@ -303,12 +325,15 @@ internal class CodespaceUpdater(
         runCatching { JSONObject(store.getString(PREF_VERIFIED, null).orEmpty()) }.getOrDefault(JSONObject())
 
     @Synchronized
-    private fun remember(codespace: String, commit: String) {
+    private fun remember(codespace: String, commit: String?) {
+        // A null value removes the name.
         runCatching { store.putString(PREF_VERIFIED, saved().put(codespace, commit).toString()) }
     }
 
     private companion object {
         const val PREF_VERIFIED = "codespace_versions_json"
+        const val NOT_RESTARTED = "The new files are installed, but GitHub did not restart the Codespace."
+        const val STOP_ATTEMPTS = 3
         const val SCRIPT_RESTART = 10
         const val SCRIPT_REBUILD = 42
         const val PARALLEL = 3

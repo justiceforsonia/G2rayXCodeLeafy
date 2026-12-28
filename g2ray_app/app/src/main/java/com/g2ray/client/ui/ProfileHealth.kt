@@ -133,10 +133,13 @@ object ProfileHealth {
      * A delay test opens a new connection to the gateway, which takes one round trip for TCP and
      * one for TLS. The running VPN keeps connections open, so its requests do not pay for that.
      * Without this correction a near gateway wins although every request over it is slower.
-     * It is only an estimate, because TLS takes longer at some gateways.
+     * It is only an estimate, because TLS takes longer at some gateways. The request itself still
+     * needs at least the round trip that the connect took, so a slow connect is never an advantage.
      */
-    internal fun warmDelay(median: Long, edgeMs: Long?): Long =
-        (median - 2L * (edgeMs?.coerceAtLeast(0L) ?: 0L)).coerceAtLeast(median / 4L)
+    internal fun warmDelay(median: Long, edgeMs: Long?): Long {
+        val roundTrip = edgeMs?.coerceAtLeast(0L) ?: 0L
+        return (median - 2L * roundTrip).coerceAtLeast(roundTrip).coerceAtMost(median)
+    }
 
     internal fun responseCost(
         median: Long, tail: Long?, jitter: Long?, successes: Int, samples: Int, edgeMs: Long? = null,
@@ -221,17 +224,22 @@ object ProfileHealth {
             }.toMap()
         // On a slow network every measured download is slow. A route without a sample is then
         // assumed to be like the others, not better than all routes that were really tried.
-        val measured = performance.values.map(::transferCost).sorted()
-        val unknown = if (measured.isEmpty()) 0L
-            else maxOf(UNKNOWN_TRANSFER_PENALTY_MS, measured[(measured.size - 1) / 2])
+        // Only results of the same network and age tell what is slow: a download over Wi-Fi says nothing
+        // about the mobile routes.
+        val groups = profiles.associate { it.id to (rank(it, now, networkKey).coerceAtLeast(1) to it.lastDelayNetworkKey) }
+        val measured = performance.entries.groupBy({ groups[it.key] }, { transferCost(it.value) }).mapValues { it.value.sorted() }
+        fun unknown(costs: List<Long>?) = if (costs == null) 0L
+            else maxOf(UNKNOWN_TRANSFER_PENALTY_MS, costs[(costs.size - 1) / 2])
         return profiles.sortedWith(compareBy<StoredG2RayProfile> { rank(it, now, networkKey) }
             .thenBy { hasFreshTransferFailure(it, now, networkKey) }
             .thenBy { profile ->
                 val delay = delays.getValue(profile.id)
+                val costs = measured[groups[profile.id]]
                 if (delay == Long.MAX_VALUE) delay
                 else delay + when (val sample = performance[profile.id]) {
-                    null -> if (profile.lastWarmMs != null) UNTRIED_TRANSFER_MS else unknown
-                    else -> if (profile.lastWarmMs != null) transferExcess(sample, measured.first()) else transferCost(sample)
+                    null -> if (profile.lastWarmMs != null) UNTRIED_TRANSFER_MS else unknown(costs)
+                    else -> if (profile.lastWarmMs != null) transferExcess(sample, costs!!.first())
+                        else transferCost(sample)
                 }
             }
             .thenByDescending { it.lastDelayTestedAt ?: 0L }

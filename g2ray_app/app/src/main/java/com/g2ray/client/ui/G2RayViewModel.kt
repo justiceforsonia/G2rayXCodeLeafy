@@ -2100,8 +2100,12 @@ class G2RayViewModel internal constructor(
         val networkKey = measurement.networkKey
         val selection = repository.activeSelection.value
         val storedProfiles = repository.profiles.value.filter { it.accountId == accountId }
+        val codespace = repository.accounts.value.firstOrNull { it.id == accountId }?.codespaceName?.trim().orEmpty()
         val parsedProfiles = storedProfiles.mapNotNull { stored ->
-            VlessUriParser.parse(stored.rawUri).getOrNull()?.let { stored to it }
+            // The VPN refuses configs of another Codespace, which remain after the account got a new one.
+            VlessUriParser.parse(stored.rawUri).getOrNull()
+                ?.takeUnless { codespace.isNotEmpty() && CodespaceProfileIdentity.conflictsWith(it, codespace) }
+                ?.let { stored to it }
         }
         val validIds = parsedProfiles.mapTo(hashSetOf()) { it.first.id }
         val invalidProfiles = if (manual) storedProfiles.filterNot { it.id in validIds } else emptyList()
@@ -2276,6 +2280,9 @@ class G2RayViewModel internal constructor(
             }
         }
 
+        // If others answered over an open connection, a route without that result failed there. Its
+        // earlier time would keep it at the top.
+        val warmTested = measuredStored.any { it.third.warmMs != null }
         val updates = measuredStored.mapNotNull { (stored, profile, summary) ->
             val delayMs = summary.medianMs?.takeIf { summary.success && it in 1..9999 }
             val performance = measuredPerformance[stored.id]
@@ -2304,7 +2311,7 @@ class G2RayViewModel internal constructor(
                 delayTestedAt = if (preserveFreshAccurateHistory) stored.lastDelayTestedAt else delayMeasuredAt,
                 networkKey = networkKey,
                 edgeMs = edgeMs(profile, edgeDistances),
-                warmMs = summary.warmMs
+                warmMs = summary.warmMs ?: 0L.takeIf { warmTested && summary.success }
             )
         } + invalidProfiles.map { profile ->
             ProfileDelayUpdate(

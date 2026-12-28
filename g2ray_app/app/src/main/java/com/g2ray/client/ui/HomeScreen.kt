@@ -95,6 +95,7 @@ fun HomeScreen(
     val vpnEngineMode by viewModel.vpnEngineMode.collectAsStateWithLifecycle()
     val autoRouteOptimizationEnabled by viewModel.autoRouteOptimizationEnabled.collectAsStateWithLifecycle()
     val isRouteOptimizing by viewModel.isRouteOptimizing.collectAsStateWithLifecycle()
+    val routingPolicy by viewModel.routingPolicy.collectAsStateWithLifecycle()
     val savedDataReady by viewModel.savedDataReady.collectAsStateWithLifecycle()
     val savedDataError by viewModel.repositoryLoadError.collectAsStateWithLifecycle()
     val isReloadingSavedData by viewModel.isReloadingSavedData.collectAsStateWithLifecycle()
@@ -208,6 +209,8 @@ fun HomeScreen(
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
                 Text("Route: ${vpnUiState.routeState.name}  |  Engine: ${vpnUiState.activeVpnEngine?.label ?: vpnEngineMode.label}",
+                    style = MaterialTheme.typography.bodySmall)
+                if (routingPolicy.showsOwnAddress) Text("Bypass routing is on: its apps and sites see your real IP.",
                     style = MaterialTheme.typography.bodySmall)
                 if (vpnUiState.tunnelState == TunnelState.Blocked) {
                     Text("Traffic is blocked until VPN recovery succeeds.", color = MaterialTheme.colorScheme.error)

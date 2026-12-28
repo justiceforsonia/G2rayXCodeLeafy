@@ -445,6 +445,39 @@ YouTube playback could not be tested on the emulator. YouTube shows "Sign in to 
 a bot" to signed-out visitors from this data-centre address. The emulator's video
 decoder also dropped frames, so it cannot judge smooth playback.
 
+### Updates, route order and a new main server, 28 December
+
+Compared with `db2504e`, the server's own files are unchanged. A second reading of
+the app's changes since then, and of another review of them, led to these fixes. Each
+has a test that failed before it:
+
+- **An update never goes backwards.** If the publisher's repository was older than the
+  app or had gone another way, "Update all" would still have installed it. Now the app,
+  the script in the Codespace and the push to the repository each refuse that.
+- **An update no longer cuts a VPN that was connected meanwhile.** The app looks again
+  before it changes files and before it restarts the Codespace.
+- A refused push to an account's repository is tried again with the next update. Before,
+  the account counted as finished.
+- A stop that GitHub does not confirm is repeated twice and then reported, because a
+  Codespace left running uses up free hours. A download that hangs counts as failed.
+- **The list compares downloads only within one network.** A fast result over Wi-Fi made
+  every measured mobile route look slow, so untried routes moved ahead of proven ones.
+- A very slow connect to a gateway no longer counts in its favour, and a route that
+  stops answering over open connections loses its earlier good time.
+- Optimize skips configs of a Codespace that the account no longer has.
+- The Home page says so while bypass rules show the real address to some apps or sites.
+
+The new server in the eastern USA, started from a stop and measured from a PC in the
+target network, one run:
+
+| Check | Result |
+| --- | --- |
+| GitHub reports it available, first answer of its VPN port | 11.3 s, 13.1 s after the request |
+| Small request: first one, then median and worst of 11 | 1.46 s, 0.34 s and 0.42 s |
+| New HTTPS connection, median of 5 | 0.82 s |
+| Download of 8 MB, upload of 3 MB | 9.4 and 5.7 Mbit/s |
+| Exit country at two services, IPv6-only site | USA, not reachable (no IPv6 leaves the server) |
+
 ## Claims from other reviews that were checked and not applied
 
 | Proposal | Result |
@@ -464,6 +497,11 @@ decoder also dropped frames, so it cannot judge smooth playback.
 | Close requests whose header takes over 30 s | Would close spare connections that a proxy opens ahead of time, see item 10 |
 | Refuse to connect when a location service does not report the USA | A failing third party would become an outage; the exit is fixed by the Codespace's region |
 | IPv4-only by default | No gain, see the table of 26 December |
+| Reuse the first wake result to avoid a second start request | Two seconds after the request GitHub already shows the start, so no second one is sent |
+| Accept a connection time only from one proven socket | The time is a middle one of four requests on the best of three connections, so one reopened connection does not decide it |
+| Always leave a selected route that has no download test | A route that works would be left for one that only answered one download |
+| Stop only Codespaces whose start GitHub acknowledged | An unclear answer would leave one running and use up free hours |
+| Hide the transfer code from the notification | The code is typed in the other app, where only the notification shows it |
 
 ## Limits
 
@@ -477,8 +515,9 @@ decoder also dropped frames, so it cannot judge smooth playback.
   270 s on the mobile line. The recovery is proven by tests with a simulated freeze.
 - **Item 16 needs the new image or the new app.** Either one is enough.
 - WebSocket links cannot resume. Prefer the XHTTP links.
-- An app that half-closes its upload and then waits gets no reply over XHTTP. This
-  is unchanged and also happens with the original cores.
+- An app that closes its upload side and then waits gets a reply only within about
+  10 s, the limit in the app's settings. Replies after 3 s and 8 s arrived through
+  the live server on 28 December. With Xray's default of 1 s they are lost.
 - An idle Codespace stops after its timeout, and traffic through the VPN does not
   count as activity. The measured start took 35 s. The app can only start it with a
   GitHub token or a Worker. Code cannot remove this.

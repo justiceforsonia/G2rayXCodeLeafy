@@ -10,6 +10,30 @@ import org.junit.Test
 class ProfileHealthTest {
     private val networkKey = "network-a"
     @Test
+    fun resultsOfAnotherNetworkDoNotChangeTheOrderOfTheseRoutes() {
+        val now = 100_000_000L
+        fun route(id: String, network: String, warm: Long, download: Long?) = profile(now, 3, 3).copy(
+            id = id, lastDelayMs = 900L, lastDelayP95Ms = 900L, lastDelayNetworkKey = network, lastWarmMs = warm,
+            lastDownloadBps = download, lastUploadBps = download, lastThroughputTestedAt = now, lastThroughputNetworkKey = network
+        )
+        val proven = route("proven", networkKey, 250L, 1_500_000L)
+        val untried = route("untried", networkKey, 300L, null)
+        val wifi = route("wifi", "wifi", 40L, 200_000_000L)
+        for (others in listOf(emptyList(), listOf(wifi))) assertEquals(listOf("proven", "untried"),
+            ProfileHealth.sortForBrowsing(listOf(untried, proven) + others, now, networkKey).map { it.id }.take(2))
+    }
+
+    @Test
+    fun aSlowConnectIsNoAdvantage() {
+        // A request over an open connection takes at least one round trip, just like a connect.
+        assertEquals(790L, ProfileHealth.warmDelay(800L, 790L))
+        assertEquals(800L, ProfileHealth.warmDelay(800L, 5_000L))
+        assertEquals("no jump where the estimate meets its limit", 1L,
+            ProfileHealth.warmDelay(900L, 301L) - ProfileHealth.warmDelay(900L, 300L))
+        assertEquals(1L, ProfileHealth.warmDelay(1L, 1L))
+    }
+
+    @Test
     fun legacyTimestampWithoutNetworkProvenanceIsNotCurrentPathEvidence() {
         val now = 1_000_000L
         assertFalse(ProfileHealth.isDelayFresh(profile(now, 3, 3).copy(lastDelayNetworkKey = null), now, networkKey))
@@ -238,7 +262,7 @@ class ProfileHealthTest {
         assertEquals("960 ms (worst of 3: 960 ms)",
             ProfileHealth.delayLabel(ProfileHealth.displayDelay(american, null, now, networkKey)))
         assertEquals(584L, ProfileHealth.warmDelay(960L, 188L))
-        assertEquals("an impossible connect time must not win", 100L, ProfileHealth.warmDelay(400L, 300L))
+        assertEquals("an impossible connect time must not win", 300L, ProfileHealth.warmDelay(400L, 300L))
         assertEquals(400L, ProfileHealth.warmDelay(400L, null))
         // A measured time counts more than what a delay test lets one guess.
         assertEquals(listOf("european", "american"), ProfileHealth.sortForBrowsing(

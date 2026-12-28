@@ -47,15 +47,18 @@ if [[ "${MODE:-update}" == verify ]]; then
     exit 0
 fi
 
+fetched=
 for attempt in 1 2 3; do
     message=$(timeout 90 git -c core.hooksPath=/dev/null fetch --quiet --no-tags --no-recurse-submodules \
-        "$SOURCE_URL" refs/heads/main 2>&1) && message="" && break
+        "$SOURCE_URL" refs/heads/main 2>&1) && fetched=1 && break
     sleep "$attempt"
 done
-[[ -z "$message" ]] || fail "Download failed: $(short <<< "$message")"
+[[ -n "$fetched" ]] || fail "Download failed: $(short <<< "${message:-no answer from GitHub}")"
 g cat-file -e "$TARGET^{commit}" 2>/dev/null && g merge-base --is-ancestor "$TARGET" FETCH_HEAD ||
     fail "The requested version is not in $SOURCE."
 [[ -z "$(g ls-tree "$TARGET" data logs)" ]] || fail "The requested version would overwrite saved server data."
+[[ "$before" == "$TARGET" ]] || ! g merge-base --is-ancestor "$TARGET" "$before" ||
+    fail "This Codespace already has a newer version (${before:0:7}) than ${TARGET:0:7}. Nothing was changed."
 
 stamp=$(date -u +%Y%m%d-%H%M%S)
 backup="before-update-$stamp"
@@ -95,6 +98,8 @@ update_repository() {
     old=${old%%[[:space:]]*}
     [[ "$old" != "$TARGET" ]] || { printf 'current'; return; }
     g cat-file -e "$old^{commit}" 2>/dev/null || timeout 60 git fetch --quiet --no-tags origin "$old" 2>/dev/null
+    # Somebody published a newer version there in the meantime.
+    ! g merge-base --is-ancestor "$TARGET" "$old" 2>/dev/null || { printf 'newer'; return; }
     local -a push=("$TARGET:refs/heads/main")
     if ! g merge-base --is-ancestor "$old" "$TARGET" 2>/dev/null; then
         push=("$old:refs/heads/$backup" "+$TARGET:refs/heads/main")

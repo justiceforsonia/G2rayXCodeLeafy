@@ -39,12 +39,14 @@ internal data class ProjectVersion(val repository: String, val commit: String) {
 
 /** Finds the newest published version. */
 internal class NewestVersion(private val api: ProjectVersionsApi, private val publisher: String, appRevision: String) {
-    private val appCommit = appRevision.takeIf { COMMIT.matches(it) }
+    // A build with uncommitted changes carries this mark. Its commit is still the right starting point.
+    private val appCommit = appRevision.removeSuffix("-local").takeIf { COMMIT.matches(it) }
 
     /**
      * The publisher built into the app may be an account that the user has left. So every saved
      * account's repository counts too, but only if it continues the version from which this app was
      * built: an old account can have newer commits of its own that never became part of the project.
+     * Anything else, the publisher's own version included, would be a step back and is refused.
      */
     suspend fun find(tokens: List<String>, repositories: Map<String, String>): ProjectVersion {
         val heads = linkedMapOf<String, ProjectVersion>()
@@ -59,8 +61,11 @@ internal class NewestVersion(private val api: ProjectVersionsApi, private val pu
         val newest = if (base == null) published else heads.values.mapNotNull { version ->
             val token = repositories[version.repository] ?: tokens.first()
             stepsAfter(base, version, token)?.let { version to it }
-        }.maxByOrNull { it.second }?.first ?: published
-        return newest ?: throw IOException("The newest version could not be read from GitHub. Check the internet connection.")
+        }.maxByOrNull { it.second }?.first
+        return newest ?: throw IOException(
+            if (heads.isEmpty()) "The newest version could not be read from GitHub. Check the internet connection."
+            else "GitHub shows no version that is as new as this app, so nothing was changed. Try again later."
+        )
     }
 
     private suspend fun head(repository: String, token: String): ProjectVersion? {

@@ -51,7 +51,9 @@ class G2RayApplication : Application() {
             coordinator = GitHubCodespaceCoordinator(GitHubNetwork.createApiService(false,
                 SocketProtector::protectControlPlane, SocketProtector::lookupControlPlane)),
             remote = CodespaceRemoteProcess(File(applicationInfo.nativeLibraryDir, "libg2ray_remote.so"), cacheDir),
-            stop = { name, token -> stopper.stopCodespace(name, "Bearer ${token.trim()}") },
+            stop = { name, token ->
+                stopper.stopCodespace(name, "Bearer ${token.trim()}").let { it.errorBody()?.close(); it.isSuccessful }
+            },
             script = { assets.open("codespace-update.sh").bufferedReader().use { it.readText() } },
             inUse = ::codespacesInUse,
             store = secureStore,

@@ -133,6 +133,26 @@ run wrong 1111111111111111111111111111111111111111
     fail "two updates must not run at once"
 printf 'PASS: an unknown version or a second update changes nothing\n'
 
+make_space newer "$app"
+run newer "$new"
+[[ $code == 1 && "$out" == *'already has a newer version'* && "$(head_of "$TMP/newer")" == "$app" &&
+    "$(head_of "$TMP/newer.git" main)" == "$app" ]] || fail "a newer server must not be replaced by an older one"
+make_space ahead "$old"
+git -C "$seed" push --quiet "$TMP/ahead.git" "$app:refs/heads/main"
+run ahead "$new"
+[[ $code == 10 && "$out" == *repository=newer* && "$(head_of "$TMP/ahead")" == "$new" &&
+    "$(head_of "$TMP/ahead.git" main)" == "$app" ]] || fail "a newer repository must not be replaced by an older version"
+printf 'PASS: nothing newer is replaced by something older\n'
+
+# A download that hangs is cut off without any message.
+make_space hangs "$old"
+mkdir -p "$TMP/bin"
+printf '#!/bin/sh\ncase " $* " in *" fetch "*) exit 124;; esac\nshift\nexec "$@"\n' > "$TMP/bin/timeout"
+chmod +x "$TMP/bin/timeout"
+PATH="$TMP/bin:$PATH" run hangs "$new"
+[[ $code == 1 && "$out" == *'Download failed: no answer'* ]] || fail "a silent timeout must be called a failed download"
+printf 'PASS: a download without an answer is reported as such\n'
+
 run plain "$app" verify
 [[ $code == 0 && "$out" == *image=matches* && "$out" == *engine=stopped* ]] || fail "verify must report the state"
 touch "$TMP/plain/data/engine"

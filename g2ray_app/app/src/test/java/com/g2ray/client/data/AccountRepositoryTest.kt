@@ -712,6 +712,10 @@ class AccountRepositoryTest {
             return saved.lastEdgeMs
         }
         assertEquals(listOf(40L, 40L, null), listOf(edge(40L, "a"), edge(null, "a"), edge(null, "b")))
+        // A route that did not answer in this test loses the time of an earlier one.
+        edge(40L, "c")
+        AccountRepository(store).recordProfileDelays(listOf(ProfileDelayUpdate(profile.id, true, 87, null, networkKey = "c", warmMs = 0L)))
+        assertNull(AccountRepository(store).profiles.value.single().lastWarmMs)
         assertEquals(120L, reloaded.lastDelayP95Ms)
         assertEquals(11L, reloaded.lastDelayJitterMs)
         assertEquals(3, reloaded.lastDelaySuccessfulSamples)
