@@ -33,6 +33,7 @@ echo two > "$seed/.devcontainer/Dockerfile" && git -C "$seed" commit --quiet -am
 image=$(git -C "$seed" rev-parse HEAD)
 mkdir -p "$seed/g2ray_app" "$seed/tests"
 echo app > "$seed/g2ray_app/App.kt"; echo text > "$seed/README.md"; echo test > "$seed/tests/a.sh"
+echo owner/project > "$seed/mobile-release-repo.txt"
 git -C "$seed" add . && git -C "$seed" commit --quiet -m app
 app=$(git -C "$seed" rev-parse HEAD)
 

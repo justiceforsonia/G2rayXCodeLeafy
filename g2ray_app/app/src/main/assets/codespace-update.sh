@@ -74,9 +74,9 @@ if ! g merge-base --is-ancestor "$before" "$TARGET"; then
 fi
 if [[ "$before" != "$TARGET" ]]; then
     need=nothing
-    # The server uses neither the app's source nor tests and documents.
+    # The server uses neither the app's source and update address nor tests and documents.
     g diff --quiet "$before" "$TARGET" -- . ':(exclude)g2ray_app' ':(exclude)tests' ':(exclude)worker' \
-        ':(exclude).github' ':(exclude,glob)*.md' || need=restart
+        ':(exclude).github' ':(exclude)mobile-release-repo.txt' ':(exclude,glob)*.md' || need=restart
     g diff --quiet "$before" "$TARGET" -- .devcontainer || need=rebuild
     due=$(cat "$PENDING" 2>/dev/null)
     if [[ "$due" == "$started rebuild" || ( "$need" == nothing && "$due" == "$started restart" ) ]]; then
