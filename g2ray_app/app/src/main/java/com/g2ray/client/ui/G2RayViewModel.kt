@@ -226,7 +226,7 @@ class G2RayViewModel internal constructor(
         }
 
     fun saveRoutingPolicy(policy: com.g2ray.client.vpn.RoutingPolicy, onResult: (Result<Unit>) -> Unit) {
-        if (!configurationMutationAllowedNow()) {
+        if (!userChangeAllowedNow()) {
             onResult(Result.failure(IllegalStateException("Disconnect VPN and wait for route tests before changing bypass rules.")))
             return
         }
@@ -847,6 +847,7 @@ class G2RayViewModel internal constructor(
     private var routeOptimizationJob: Job? = null
     @Volatile
     private var routeOptimizationProbeStarted = false
+    private var routeOptimizationManual = false
 
     private fun savedDataUnavailableNow(): String? = when {
         !repository.savedDataReady.value -> repository.loadError.value ?: "Saved settings are being reloaded."
@@ -888,6 +889,16 @@ class G2RayViewModel internal constructor(
 
     private fun configurationMutationAllowedNow() =
         configurationMutationAllowed(VpnStateRepository.state.value.tunnelState, startupBusy())
+
+    /** The user's own change comes before the automatic route check, which starts again at the next chance. */
+    private fun userChangeAllowedNow(): Boolean {
+        if (!routeOptimizationManual) routeOptimizationJob?.cancel()
+        return configurationMutationAllowedNow()
+    }
+
+    private fun refusal(whileVpnRuns: String) =
+        if (vpnStartAllowed(VpnStateRepository.state.value.tunnelState)) "Wait until the route check has finished, then try again."
+        else whileVpnRuns
 
     private fun <T> launchConfigurationMutation(
         operation: String,
@@ -978,7 +989,7 @@ class G2RayViewModel internal constructor(
     }
 
     internal fun restorePhoneSetup(setup: PortableSetup, complete: (Result<TransferOutcome>) -> Unit) {
-        if (!configurationMutationAllowedNow() || _isReloadingSavedData.value) {
+        if (!userChangeAllowedNow() || _isReloadingSavedData.value) {
             complete(Result.failure(IllegalStateException("VPN is active")))
             return
         }
@@ -1388,8 +1399,8 @@ class G2RayViewModel internal constructor(
     }
 
     fun setVpnEngineMode(mode: VpnEngineMode) {
-        if (!configurationMutationAllowedNow()) {
-            _statusMessage.value = "Stop VPN before changing its engine."
+        if (!userChangeAllowedNow()) {
+            _statusMessage.value = refusal("Stop VPN before changing its engine.")
             return
         }
         launchConfigurationMutation(
@@ -1407,8 +1418,8 @@ class G2RayViewModel internal constructor(
     }
 
     fun setFastDnsEnabled(enabled: Boolean) {
-        if (!configurationMutationAllowedNow()) {
-            _statusMessage.value = "Stop VPN before changing Fast DNS."
+        if (!userChangeAllowedNow()) {
+            _statusMessage.value = refusal("Stop VPN before changing Fast DNS.")
             return
         }
         launchConfigurationMutation(
@@ -1430,8 +1441,8 @@ class G2RayViewModel internal constructor(
     }
 
     fun setIpv4OnlyEnabled(enabled: Boolean) {
-        if (!configurationMutationAllowedNow()) {
-            _statusMessage.value = "Stop VPN before changing IPv4-only mode."
+        if (!userChangeAllowedNow()) {
+            _statusMessage.value = refusal("Stop VPN before changing IPv4-only mode.")
             return
         }
         launchConfigurationMutation(
@@ -1453,8 +1464,8 @@ class G2RayViewModel internal constructor(
     }
 
     fun setDpiCompatibilityEnabled(enabled: Boolean) {
-        if (!configurationMutationAllowedNow()) {
-            _statusMessage.value = "Stop VPN before changing DPI compatibility."
+        if (!userChangeAllowedNow()) {
+            _statusMessage.value = refusal("Stop VPN before changing DPI compatibility.")
             return
         }
         launchConfigurationMutation(
@@ -1476,8 +1487,8 @@ class G2RayViewModel internal constructor(
     }
 
     fun setAutoRouteOptimizationEnabled(enabled: Boolean) {
-        if (!configurationMutationAllowedNow()) {
-            _statusMessage.value = "Stop VPN before changing route optimization."
+        if (!userChangeAllowedNow()) {
+            _statusMessage.value = refusal("Stop VPN before changing route optimization.")
             return
         }
         launchConfigurationMutation(
@@ -1502,8 +1513,8 @@ class G2RayViewModel internal constructor(
     }
 
     fun setSeamlessFailoverEnabled(enabled: Boolean) {
-        if (!configurationMutationAllowedNow()) {
-            _statusMessage.value = "Stop VPN before changing seamless failover."
+        if (!userChangeAllowedNow()) {
+            _statusMessage.value = refusal("Stop VPN before changing seamless failover.")
             return
         }
         launchConfigurationMutation(
@@ -1525,7 +1536,8 @@ class G2RayViewModel internal constructor(
     }
 
     fun setLocalProxy(enabled: Boolean, port: Int) {
-        if (!configurationMutationAllowedNow()) {
+        // Route checks do not use this port, so they need not finish first.
+        if (!vpnStartAllowed(VpnStateRepository.state.value.tunnelState)) {
             _statusMessage.value = "Stop VPN before changing the local proxy."
             return
         }
@@ -1596,8 +1608,8 @@ class G2RayViewModel internal constructor(
         githubToken: String = "",
         onResult: (Result<Unit>) -> Unit = {}
     ) {
-        if (!configurationMutationAllowedNow()) {
-            onResult(Result.failure(IllegalStateException("Stop VPN before changing Codespace accounts.")))
+        if (!userChangeAllowedNow()) {
+            onResult(Result.failure(IllegalStateException(refusal("Stop VPN before changing Codespace accounts."))))
             return
         }
         val trimmedCodespace = codespaceName?.let(CodespaceProfileIdentity::nameFromInput)?.takeIf { it.isNotEmpty() }
@@ -1667,8 +1679,8 @@ class G2RayViewModel internal constructor(
     }
 
     fun setStandbyAccount(id: String?, onResult: (Result<Unit>) -> Unit) {
-        if (!configurationMutationAllowedNow()) {
-            val error = IllegalStateException("Stop VPN before changing the standby Codespace.")
+        if (!userChangeAllowedNow()) {
+            val error = IllegalStateException(refusal("Stop VPN before changing the standby Codespace."))
             _statusMessage.value = error.message.orEmpty()
             onResult(Result.failure(error))
             return
@@ -1694,8 +1706,8 @@ class G2RayViewModel internal constructor(
     }
 
     fun deleteAccount(id: String) {
-        if (!configurationMutationAllowedNow()) {
-            _statusMessage.value = "Stop VPN before changing Codespace accounts."
+        if (!userChangeAllowedNow()) {
+            _statusMessage.value = refusal("Stop VPN before changing Codespace accounts.")
             return
         }
         launchConfigurationMutation(
@@ -1713,8 +1725,8 @@ class G2RayViewModel internal constructor(
     }
 
     fun selectAccount(id: String) {
-        if (!configurationMutationAllowedNow()) {
-            _statusMessage.value = "Stop VPN before switching Codespaces."
+        if (!userChangeAllowedNow()) {
+            _statusMessage.value = refusal("Stop VPN before switching Codespaces.")
             return
         }
         launchConfigurationMutation(
@@ -1742,8 +1754,8 @@ class G2RayViewModel internal constructor(
         wakeSecret: String,
         onResult: (Result<Unit>) -> Unit = {}
     ) {
-        if (!configurationMutationAllowedNow()) {
-            onResult(Result.failure(IllegalStateException("Stop VPN before changing Worker settings.")))
+        if (!userChangeAllowedNow()) {
+            onResult(Result.failure(IllegalStateException(refusal("Stop VPN before changing Worker settings."))))
             return
         }
         val primary = workerUrl.trim()
@@ -1785,8 +1797,8 @@ class G2RayViewModel internal constructor(
         enabled: Boolean,
         onResult: (Result<Unit>) -> Unit = {}
     ) {
-        if (!configurationMutationAllowedNow()) {
-            onResult(Result.failure(IllegalStateException("Stop VPN before changing wake keys.")))
+        if (!userChangeAllowedNow()) {
+            onResult(Result.failure(IllegalStateException(refusal("Stop VPN before changing wake keys."))))
             return
         }
         val trimmedLabel = label.trim()
@@ -1823,8 +1835,8 @@ class G2RayViewModel internal constructor(
     }
 
     fun deleteApiKey(id: String) {
-        if (!configurationMutationAllowedNow()) {
-            _statusMessage.value = "Stop VPN before changing wake keys."
+        if (!userChangeAllowedNow()) {
+            _statusMessage.value = refusal("Stop VPN before changing wake keys.")
             return
         }
         launchConfigurationMutation(
@@ -1834,8 +1846,8 @@ class G2RayViewModel internal constructor(
     }
 
     fun selectApiKey(id: String) {
-        if (!configurationMutationAllowedNow()) {
-            _statusMessage.value = "Stop VPN before switching wake keys."
+        if (!userChangeAllowedNow()) {
+            _statusMessage.value = refusal("Stop VPN before switching wake keys.")
             return
         }
         launchConfigurationMutation(
@@ -1851,8 +1863,8 @@ class G2RayViewModel internal constructor(
         allowUnidentifiedOrigins: Boolean = false,
         onResult: (Result<Int>) -> Unit = {}
     ) {
-        if (!configurationMutationAllowedNow()) {
-            onResult(Result.failure(IllegalStateException("Stop VPN before importing configs.")))
+        if (!userChangeAllowedNow()) {
+            onResult(Result.failure(IllegalStateException(refusal("Stop VPN before importing configs."))))
             return
         }
         launchConfigurationMutation(
@@ -1890,8 +1902,8 @@ class G2RayViewModel internal constructor(
     }
 
     fun deleteProfile(id: String) {
-        if (!configurationMutationAllowedNow()) {
-            _statusMessage.value = "Stop VPN before changing configs."
+        if (!userChangeAllowedNow()) {
+            _statusMessage.value = refusal("Stop VPN before changing configs.")
             return
         }
         if (_profileDelayStates.value[id]?.testing == true) {
@@ -1909,8 +1921,8 @@ class G2RayViewModel internal constructor(
     }
 
     fun deleteUnavailableProfiles() {
-        if (!configurationMutationAllowedNow()) {
-            _statusMessage.value = "Stop VPN before changing configs."
+        if (!userChangeAllowedNow()) {
+            _statusMessage.value = refusal("Stop VPN before changing configs.")
             return
         }
         val measurement = measurementContext.capture()
@@ -1948,8 +1960,8 @@ class G2RayViewModel internal constructor(
     }
 
     fun selectProfile(id: String) {
-        if (!configurationMutationAllowedNow()) {
-            _statusMessage.value = "Stop VPN before switching configs."
+        if (!userChangeAllowedNow()) {
+            _statusMessage.value = refusal("Stop VPN before switching configs.")
             return
         }
         launchConfigurationMutation(
@@ -2058,6 +2070,7 @@ class G2RayViewModel internal constructor(
             }
         }
         routeOptimizationJob = job
+        routeOptimizationManual = manual
         job.invokeOnCompletion { cause ->
             if (cause != null) {
                 clearInterruptedDelayTests(

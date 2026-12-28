@@ -546,6 +546,47 @@ class SavedDataRecoveryViewModelTest {
     }
 
     @Test
+    fun ownChangesEndTheAutomaticRouteCheckButNotARequestedOne() {
+        withViewModel(repositoryWithProfile(), InMemorySecureStore()) { viewModel, _ ->
+            fun set(name: String, value: Any) =
+                G2RayViewModel::class.java.getDeclaredField(name).apply { isAccessible = true }.set(viewModel, value)
+            fun until(condition: () -> Boolean) {
+                val end = System.nanoTime() + 10_000_000_000L
+                while (!condition() && System.nanoTime() < end) Thread.sleep(10)
+                assertTrue(condition())
+            }
+
+            val requested = kotlinx.coroutines.Job()
+            set("routeOptimizationJob", requested)
+            set("routeOptimizationManual", true)
+            viewModel.setFastDnsEnabled(false)
+            assertEquals("Wait until the route check has finished, then try again.", viewModel.statusMessage.value)
+            assertTrue(requested.isActive)
+            assertTrue(viewModel.fastDnsEnabled.value)
+
+            // The proxy port plays no part in a route check.
+            viewModel.setLocalProxy(true, 27432)
+            until { viewModel.localProxy.value == (true to 27432) && !viewModel.isSavingSettings.value }
+            assertTrue(requested.isActive)
+
+            val automatic = kotlinx.coroutines.Job()
+            set("routeOptimizationJob", automatic)
+            set("routeOptimizationManual", false)
+            viewModel.setFastDnsEnabled(false)
+            assertTrue(automatic.isCancelled)
+            until { !viewModel.fastDnsEnabled.value && !viewModel.isSavingSettings.value }
+
+            VpnStateRepository.state.value = AppConnectionState(RouteState.Ready, TunnelState.Connected, "Fixture")
+            viewModel.setLocalProxy(false, 27432)
+            assertEquals("Stop VPN before changing the local proxy.", viewModel.statusMessage.value)
+            viewModel.setFastDnsEnabled(true)
+            assertEquals("Stop VPN before changing Fast DNS.", viewModel.statusMessage.value)
+            assertEquals(true to 27432, viewModel.localProxy.value)
+            requested.cancel()
+        }
+    }
+
+    @Test
     fun repeatedReloadWhileBusyDoesNotCreateASpuriousPreferenceFailure() {
         val backing = InMemorySecureStore()
         val entered = CountDownLatch(1)
