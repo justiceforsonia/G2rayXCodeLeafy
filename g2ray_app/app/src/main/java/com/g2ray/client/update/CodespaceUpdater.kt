@@ -211,7 +211,11 @@ internal class CodespaceUpdater(
     ): RemoteResult {
         val text = header(version, "update") + script()
         val result = askRepeatedly(target, text, attempts = 4, timeoutSeconds = 600) { phase ->
-            progress(if (phase == "run") "Installing version ${version.short}" else "Connecting to the Codespace")
+            progress(when (phase) {
+                "run" -> "Installing version ${version.short}"
+                "rebuild" -> "Asking GitHub to rebuild the server"
+                else -> "Connecting to the Codespace"
+            })
         }
         result.values["error"]?.let { throw Refused(it) }
         if (result.exitCode !in setOf(0, SCRIPT_RESTART, SCRIPT_REBUILD) ||
