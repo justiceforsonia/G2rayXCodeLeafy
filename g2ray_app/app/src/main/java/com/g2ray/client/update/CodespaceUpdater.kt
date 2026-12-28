@@ -232,6 +232,8 @@ internal class CodespaceUpdater(
         for (attempt in 1..attempts) {
             result = remote.run(target.token, target.codespace, script, timeoutSeconds, onPhase)
             if (result.exitCode != null || result.httpCode in 400..499) return result
+            // Once can be a server that is still starting.
+            if (attempt >= 2 && hasNoRemoteAccess(result)) return result
             if (attempt < attempts) sleep(attempt * 5_000L)
         }
         return result
@@ -269,8 +271,12 @@ internal class CodespaceUpdater(
         })
     }
 
+    private fun hasNoRemoteAccess(result: RemoteResult) = result.error?.contains("failed to start SSH server") == true
+
     private fun explain(result: RemoteResult): String = when {
         result.values["error"] != null -> result.values.getValue("error")
+        hasNoRemoteAccess(result) -> "This Codespace cannot be updated from outside. It was probably made before June 2026, " +
+            "without remote access. Delete it on github.com/codespaces and create a new one in a US region."
         result.httpCode == 401 -> "GitHub does not accept this account's saved token any more."
         result.httpCode == 403 -> "GitHub does not let this token open the Codespace. It needs a classic token with " +
             "the \"codespace\" permission. (${result.error})"

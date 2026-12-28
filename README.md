@@ -285,7 +285,8 @@ a `g2ray-backup-...` branch, changed files in a Git stash.
 The saved token must be a classic one with the `codespace` permission. The
 Codespace that carries the VPN is skipped: disconnect first. GitHub does not
 start Codespaces of accounts whose free hours are used up or that it suspended;
-the screen says so and the rest continues. The APK itself is not updated here.
+the screen says so and the rest continues. Codespaces made before June 2026 have
+no remote access and must be created anew. The APK itself is not updated here.
 
 ### Checkout updates without the app
 

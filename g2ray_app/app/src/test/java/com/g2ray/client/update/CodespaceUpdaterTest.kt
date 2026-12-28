@@ -138,6 +138,16 @@ class CodespaceUpdaterTest {
     }
 
     @Test
+    fun aCodespaceWithoutRemoteAccessIsExplainedAfterASecondLook() = runTest {
+        val closed = RemoteResult(null, error = "failed to start SSH server:\nPlease check if an SSH server is installed")
+        val world = World(this, running = false, closed, closed)
+        world.updater.start(listOf(world.target), recheck = false)
+        advanceUntilIdle()
+        assertEquals(listOf("start", "update", "update", "stop"), world.calls)
+        assertTrue(world.status.message, world.status.message.startsWith("This Codespace cannot be updated from outside"))
+    }
+
+    @Test
     fun aServerThatDoesNotComeBackIsNotCalledUpdated() = runTest {
         val broken = RemoteResult(0, mapOf("image" to "matches", "engine" to "stopped"))
         val world = World(this, running = true, RemoteResult(0, mapOf("before" to old)), *Array(12) { broken })
