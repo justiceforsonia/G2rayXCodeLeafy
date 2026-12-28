@@ -58,9 +58,12 @@ public class VerifyLibXrayBuildContractTaskTest {
             g2ray_tun_quic_test.go
             g2ray_tun_ports_test.go
             go test ./proxy/tun
+            g2ray_socks_udp_test.go
+            g2ray_free_port_test.go
+            go test ./proxy/socks ./transport/internet
             """;
         String patch = "X-G2ray-Frames resumableDownlinkReader pathWatch getWarmClient slowerThanLeast xray.tun.reject.quic " +
-            "TCPTimeWaitTimeoutOption(0) udpFlow";
+            "TCPTimeWaitTimeoutOption(0) udpFlow nameServer anyFreePort";
         VerifyLibXrayBuildContractTask.verifyResponsivenessContract(build, patch);
         for (String line : build.strip().split("\n")) {
             assertThrows(line, GradleException.class, () ->

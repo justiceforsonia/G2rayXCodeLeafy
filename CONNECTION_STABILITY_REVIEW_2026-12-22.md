@@ -497,7 +497,14 @@ network layer (Native mode). Each point has a test that failed before the fix:
 - **Name questions filled the memory.** Each one kept 39 KB for those 15 minutes; 2,000
   added 78 MB. They are now forgotten after 10 to 20 s.
 
-HEV mode removes a finished connection at once and does not have the first problem.
+HEV mode removes a finished connection at once and does not have the first problem. It
+had the second one, and another of its own:
+
+- **Lost name questions in HEV mode.** The core opened a socket on "any free port" for each
+  one and also allowed ports to be shared. Linux then gives one port to two sockets, and a
+  question can reach the wrong one. On the emulator 32 of 1,500 got no answer, more the more
+  names were looked up in the last minute. Everything that waited for such a name hung for
+  5 s. Xray has had this since May 2026, also for UDP through the local proxy.
 
 ## Claims from other reviews that were checked and not applied
 

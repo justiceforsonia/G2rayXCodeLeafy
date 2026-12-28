@@ -97,6 +97,8 @@ jobs:
           done
           cp g2ray_app/scripts/fixtures/g2ray_route_choice_test.go "$tmp/Xray-core/app/router/"
           cp g2ray_app/scripts/fixtures/g2ray_tun_quic_test.go g2ray_app/scripts/fixtures/g2ray_tun_ports_test.go "$tmp/Xray-core/proxy/tun/"
+          cp g2ray_app/scripts/fixtures/g2ray_socks_udp_test.go "$tmp/Xray-core/proxy/socks/"
+          cp g2ray_app/scripts/fixtures/g2ray_free_port_test.go "$tmp/Xray-core/transport/internet/"
           cp g2ray_app/scripts/fixtures/g2ray_fakedns_restart_test.go "$tmp/Xray-core/app/dns/fakedns/"
           (cd "$tmp/Xray-core" && go test -race ./common/retry ./proxy/vless/outbound -count=1 -timeout=90s)
           # Separate processes: some fixtures replace the global dialer, which a
@@ -108,6 +110,7 @@ jobs:
           done
           (cd "$tmp/Xray-core" && go test -race ./app/router -run '^TestG2RayRouteChoice' -count=1 -timeout=60s)
           (cd "$tmp/Xray-core" && go test -race ./proxy/tun -count=1 -timeout=60s)
+          (cd "$tmp/Xray-core" && go test -race ./proxy/socks ./transport/internet -run '^TestG2Ray' -count=1 -timeout=60s)
           (cd "$tmp/Xray-core" && go test -race ./app/dns/fakedns -count=1 -timeout=60s)
           (cd "$tmp/Xray-core" && go test -race ./transport/internet/websocket -run '^TestG2RayWS(RealFrame|ReadPreserves|HandshakeDeadline|Blackholed|EarlierParent|FailedTLS)' -count=1 -timeout=90s)
           # Xray's separate TLS-server certificate reload has a known race;
