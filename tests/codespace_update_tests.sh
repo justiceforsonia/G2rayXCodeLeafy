@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Runs the app's update script against throwaway repositories. No network, no Codespace.
+set -euo pipefail
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT="$ROOT_DIR/g2ray_app/app/src/main/assets/codespace-update.sh"
+TMP=$(mktemp -d)
+trap 'rm -rf -- "$TMP"' EXIT
+export GIT_CONFIG_GLOBAL="$TMP/gitconfig" GIT_CONFIG_NOSYSTEM=1
+git config --global user.name Test
+git config --global user.email test@example.com
+git config --global init.defaultBranch main
+git config --global core.autocrlf false
+git config --global uploadpack.allowAnySHA1InWant true
+fail() { printf 'FAIL: %s\n--- output\n%s\n' "$1" "${out:-}" >&2; exit 1; }
+
+# A tiny project whose image state and engine are read from files.
+seed="$TMP/seed"
+git init --quiet "$seed"
+mkdir -p "$seed/.devcontainer"
+cat > "$seed/g2ray.sh" <<'S'
+[[ "${G2RAY_SOURCE_ONLY:-}" == 1 ]] || exit 9
+runtime_tuning_diagnostics() { printf 'Xray binary: installed=1 image_pin=1 state=%s\n' "$(cat data/image)"; }
+xray_running() { [[ -e data/engine ]]; }
+S
+printf '/data/\n/logs/\n' > "$seed/.gitignore"
+echo one > "$seed/.devcontainer/Dockerfile"
+echo old > "$seed/server.txt"
+git -C "$seed" add . && git -C "$seed" commit --quiet -m old
+old=$(git -C "$seed" rev-parse HEAD)
+echo new > "$seed/server.txt" && git -C "$seed" commit --quiet -am new
+new=$(git -C "$seed" rev-parse HEAD)
+echo two > "$seed/.devcontainer/Dockerfile" && git -C "$seed" commit --quiet -am image
+image=$(git -C "$seed" rev-parse HEAD)
+
+make_space() { # name, commit of the account's repository and Codespace
+    git init --quiet --bare "$TMP/$1.git"
+    git -C "$seed" push --quiet "$TMP/$1.git" "$2:refs/heads/main"
+    git clone --quiet "$TMP/$1.git" "$TMP/$1"
+    mkdir -p "$TMP/$1/data"
+    echo matches > "$TMP/$1/data/image"
+    echo secret > "$TMP/$1/data/config.json"
+}
+boot=1
+run() { # name, target, mode
+    code=0
+    out=$({ printf 'SOURCE=owner/project TARGET=%s MODE=%s\n' "$2" "${3:-update}"; cat "$SCRIPT"; } |
+        G2RAY_UPDATE_ROOT="$TMP/$1" G2RAY_UPDATE_URL="$seed" G2RAY_UPDATE_STARTED="boot-$boot" bash -s 2>&1) || code=$?
+}
+head_of() { git -C "$1" rev-parse "${2:-HEAD}"; }
+
+make_space plain "$old"
+run plain "$new"
+[[ $code == 10 && "$out" == *repository=updated* && "$(head_of "$TMP/plain")" == "$new" &&
+    "$(head_of "$TMP/plain.git" main)" == "$new" ]] || fail "a plain update must move checkout and repository"
+[[ "$(cat "$TMP/plain/data/config.json")" == secret && -z "$(git -C "$TMP/plain" status --porcelain)" ]] ||
+    fail "server data must stay"
+run plain "$new"
+[[ $code == 10 && "$out" == *repository=current* ]] || fail "the restart is still due if the first answer was lost"
+boot=2
+run plain "$new"
+[[ $code == 0 && "$out" == *repository=current* && "$out" != *backup=* ]] || fail "after the restart nothing is left to do"
+printf 'PASS: a plain update moves checkout and repository, keeps the data and is repeatable\n'
+
+run plain "$image"
+[[ $code == 42 && "$(head_of "$TMP/plain")" == "$image" ]] || fail "a changed image must ask for a rebuild"
+run plain "$image"
+[[ $code == 42 ]] || fail "the rebuild is still due if the first answer was lost"
+boot=3
+run plain "$image"
+[[ $code == 0 ]] || fail "after the rebuild nothing is left to do"
+printf 'PASS: a changed container definition asks for a rebuild\n'
+
+make_space drift "$new"
+echo outdated_build > "$TMP/drift/data/image"
+run drift "$new"
+[[ $code == 42 ]] || fail "an old image under a current checkout must ask for a rebuild"
+rm "$TMP/drift/data/image"
+run drift "$new"
+[[ $code == 42 && "$out" == *image=unknown* ]] || fail "an unreadable image state must ask for a rebuild"
+printf 'PASS: an outdated image is found although the checkout is current\n'
+
+make_space own "$old"
+echo mine > "$TMP/own/mine.txt"
+git -C "$TMP/own" add mine.txt && git -C "$TMP/own" commit --quiet -m mine
+mine=$(head_of "$TMP/own")
+git -C "$TMP/own" push --quiet origin main
+echo draft > "$TMP/own/draft.txt"; echo edited > "$TMP/own/server.txt"
+run own "$new"
+backup=$(sed -n 's/^backup=//p' <<< "$out")
+[[ $code == 10 && -n "$backup" && "$(head_of "$TMP/own")" == "$new" && "$(head_of "$TMP/own" "$backup")" == "$mine" ]] ||
+    fail "own commits must be kept on a branch"
+[[ "$(head_of "$TMP/own.git" main)" == "$new" && "$(head_of "$TMP/own.git" "$backup")" == "$mine" ]] ||
+    fail "the repository's own commits must be kept on a branch as well"
+[[ "$(git -C "$TMP/own" show 'stash@{0}:server.txt')" == edited &&
+    "$(git -C "$TMP/own" show 'stash@{0}^3:draft.txt')" == draft ]] || fail "edited and new files must be in the stash"
+printf 'PASS: own commits and changed files are saved before they are replaced\n'
+
+make_space readonly "$old"
+printf '#!/bin/sh\necho "denied ghs_abcdefghijklmnop" >&2\nexit 1\n' > "$TMP/readonly.git/hooks/pre-receive"
+chmod +x "$TMP/readonly.git/hooks/pre-receive"
+run readonly "$new"
+[[ $code == 10 && "$out" == *'repository=failed'* && "$out" != *ghs_abc* && "$(head_of "$TMP/readonly")" == "$new" ]] ||
+    fail "a refused push must not stop the server update or print a token"
+printf 'PASS: a refused repository update still updates the server\n'
+
+make_space wrong "$old"
+run wrong 1111111111111111111111111111111111111111
+[[ $code == 1 && "$out" == *'not in owner/project'* && "$(head_of "$TMP/wrong")" == "$old" ]] ||
+    fail "an unknown version must change nothing"
+( flock 9; run wrong "$new"; [[ $code == 11 && "$(head_of "$TMP/wrong")" == "$old" ]] ) 9>"$TMP/wrong/data/app-update.lock" ||
+    fail "two updates must not run at once"
+printf 'PASS: an unknown version or a second update changes nothing\n'
+
+run plain "$image" verify
+[[ $code == 0 && "$out" == *image=matches* && "$out" == *engine=stopped* ]] || fail "verify must report the state"
+touch "$TMP/plain/data/engine"
+run plain "$image" verify
+[[ "$out" == *engine=running* ]] || fail "verify must see the engine"
+run plain "$new" verify
+[[ $code == 1 && "$(head_of "$TMP/plain")" == "$image" ]] || fail "verify must fail on another version and change nothing"
+printf 'PASS: verification only reads\n'

@@ -265,20 +265,36 @@ added. Missing or unusable timing data keeps the existing recovery order.
 
 ## Updates From Android
 
-Open **Settings > Versions** on the intended account. The screen distinguishes
-the installed APK's source commit, the account repository's `main`, the
-published source, and the Codespace checkout receipt. Cached GitHub checkout
-counters do not prove that a version was applied. It
-does not change the active VPN, guess a repository from a profile address, or
-claim that Xray was rebuilt. A closed Versions screen does not poll.
+Open **Settings > Update all Codespaces** and tap **Update all**. For every
+saved Codespace the app, three at a time:
 
-The trusted publisher is recorded in `mobile-release-repo.txt`. Publish
-reviewed changes there first. For a different **private** account repository,
-the phone can request the **Mobile project update** workflow after confirmation.
+1. starts it if it is stopped;
+2. puts the newest files into it and pushes them to its own GitHub repository;
+3. rebuilds the container if the server program changed (about 5 minutes),
+   or restarts it if only scripts changed;
+4. checks that the new version, the right server program and a running VPN
+   engine are really there, and only then calls it updated;
+5. stops it again if it was stopped before, so it does not use up free hours.
+
+The newest version is the newest `main` among the repository in
+`mobile-release-repo.txt` and the saved accounts' own repositories, as long as
+it continues the version from which the app was built. Server data (UUID,
+configs, pairing) stays as it is. Commits that only this account had are kept in
+a `g2ray-backup-...` branch, changed files in a Git stash.
+
+The saved token must be a classic one with the `codespace` permission. The
+Codespace that carries the VPN is skipped: disconnect first. GitHub does not
+start Codespaces of accounts whose free hours are used up or that it suspended;
+the screen says so and the rest continues. The APK itself is not updated here.
+
+### Checkout updates without the app
+
+The older, optional way pulls only files. For a different **private** account
+repository, the **Mobile project update** workflow can be started in Actions.
 GitHub checks both exact commits and pushes only a descendant of the existing
 `main`. A changed ref, divergent history, protected runtime file, or workflow
 change is refused. Local work and prior history are never overwritten. An
-accepted request means queued, not applied; check Actions and refresh Versions.
+accepted request means queued, not applied; check Actions for the result.
 
 ### One-Time Account Setup
 
@@ -302,13 +318,7 @@ accepted request means queued, not applied; check Actions and refresh Versions.
    describes the checkout at that time, not a live process. Check the actual installed Xray
    version separately in server diagnostics; an image update needs a planned
    rebuild.
-3. Keep the destination account's saved GitHub credential scoped to this
-   project. The version check needs Codespaces and repository read access.
-   Dispatch needs **Actions: write**; a read-only wake credential can use
-   **Open GitHub Actions** and the authorized browser session instead.
-4. For a separate private publisher, choose its saved GitHub account as the
-   source reader in Versions if the destination credential cannot read it.
-   In the destination repository's Actions secrets, configure
+3. For a separate private publisher, in the destination repository's Actions secrets, configure
    `G2RAY_RELEASE_READ_TOKEN` with **Contents: read** for only the publisher.
    Same-repository updates require no additional secret. Never put a token in
    source, a VPN profile, logs, or chat.

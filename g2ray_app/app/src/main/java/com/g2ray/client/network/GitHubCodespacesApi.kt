@@ -1,5 +1,6 @@
 package com.g2ray.client.network
 
+import com.g2ray.client.update.ProjectVersionsApi
 import com.squareup.moshi.JsonDataException
 
 import com.squareup.moshi.Moshi
@@ -125,12 +126,12 @@ object GitHubNetwork {
         WorkerNetwork.createHttpClient(loggingEnabled, protectSocket, dnsLookup), API_BASE_URL
     ).create(GitHubCodespaceStopApiService::class.java)
 
-    internal fun createMobileUpdatesApiService(
+    internal fun createProjectVersionsApi(
         protectSocket: (Socket) -> Boolean,
         dnsLookup: (String) -> List<InetAddress>
-    ): GitHubMobileUpdatesApi = createRetrofit(
+    ): ProjectVersionsApi = createRetrofit(
         WorkerNetwork.createHttpClient(false, protectSocket, dnsLookup), API_BASE_URL
-    ).create(GitHubMobileUpdatesApi::class.java)
+    ).create(ProjectVersionsApi::class.java)
 
     private fun createRetrofit(httpClient: OkHttpClient, baseUrl: String): Retrofit {
         val client = httpClient.newBuilder()

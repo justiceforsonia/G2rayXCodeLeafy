@@ -20,8 +20,14 @@ internal data class VpnSettingsSnapshot(
     val seamlessFailoverEnabled: Boolean = true,
     val routingPolicy: RoutingPolicy = RoutingPolicy(),
     val diagnosticsEnabled: Boolean = false,
-    val standbyAccountId: String? = null
+    val standbyAccountId: String? = null,
+    val localProxyEnabled: Boolean = false,
+    val localProxyPort: Int = DEFAULT_LOCAL_PROXY_PORT
 )
+
+// Below the range from which Android takes ports for ordinary connections, and used by no known app.
+internal const val DEFAULT_LOCAL_PROXY_PORT = 27431
+internal val LOCAL_PROXY_PORTS = 1024..65535
 
 /** Persists the user's engine preference independently of a VPN service restart. */
 class VpnEnginePreferences internal constructor(
@@ -38,7 +44,9 @@ class VpnEnginePreferences internal constructor(
         seamlessFailoverEnabled = isSeamlessFailoverEnabled(),
         routingPolicy = getRoutingPolicy(),
         diagnosticsEnabled = isDiagnosticsEnabled(),
-        standbyAccountId = getStandbyAccountId()
+        standbyAccountId = getStandbyAccountId(),
+        localProxyEnabled = isLocalProxyEnabled(),
+        localProxyPort = getLocalProxyPort()
     )
 
     fun getMode(): VpnEngineMode = VpnEngineMode.fromStorage(store.getString(PREF_VPN_ENGINE_MODE, null))
@@ -82,6 +90,17 @@ class VpnEnginePreferences internal constructor(
         store.putString(PREF_SEAMLESS_FAILOVER_ENABLED, enabled.toString())
     }
 
+    internal fun isLocalProxyEnabled(): Boolean = readBoolean(PREF_LOCAL_PROXY_ENABLED)
+
+    internal fun getLocalProxyPort(): Int =
+        store.getString(PREF_LOCAL_PROXY_PORT, null)?.toIntOrNull()?.takeIf { it in LOCAL_PROXY_PORTS }
+            ?: DEFAULT_LOCAL_PROXY_PORT
+
+    internal fun setLocalProxy(enabled: Boolean, port: Int) {
+        require(port in LOCAL_PROXY_PORTS) { "Choose a port from ${LOCAL_PROXY_PORTS.first} to ${LOCAL_PROXY_PORTS.last}." }
+        store.putStrings(mapOf(PREF_LOCAL_PROXY_ENABLED to enabled.toString(), PREF_LOCAL_PROXY_PORT to port.toString()))
+    }
+
     internal fun getStandbyAccountId(): String? =
         store.getString(PREF_STANDBY_ACCOUNT_ID, null)?.takeIf { it.isNotBlank() }
 
@@ -119,7 +138,9 @@ class VpnEnginePreferences internal constructor(
             PREF_DPI_COMPATIBILITY_ENABLED to settings.dpiCompatibilityEnabled.toString(),
             PREF_AUTO_ROUTE_OPTIMIZATION_ENABLED to settings.autoRouteOptimizationEnabled.toString(),
             PREF_SEAMLESS_FAILOVER_ENABLED to settings.seamlessFailoverEnabled.toString(),
-            PREF_STANDBY_ACCOUNT_ID to settings.standbyAccountId
+            PREF_STANDBY_ACCOUNT_ID to settings.standbyAccountId,
+            PREF_LOCAL_PROXY_ENABLED to settings.localProxyEnabled.toString(),
+            PREF_LOCAL_PROXY_PORT to settings.localProxyPort.toString()
         )
     }
 
@@ -251,6 +272,8 @@ class VpnEnginePreferences internal constructor(
         private const val PREF_DPI_COMPATIBILITY_ENABLED = "vpn_dpi_compatibility_enabled"
         private const val PREF_AUTO_ROUTE_OPTIMIZATION_ENABLED = "vpn_auto_route_optimization_enabled"
         private const val PREF_SEAMLESS_FAILOVER_ENABLED = "vpn_seamless_failover_enabled"
+        private const val PREF_LOCAL_PROXY_ENABLED = "vpn_local_proxy_enabled"
+        private const val PREF_LOCAL_PROXY_PORT = "vpn_local_proxy_port"
         private const val PREF_STANDBY_ACCOUNT_ID = "vpn_standby_account_id"
         private const val PREF_ROUTE_OPTIMIZATION_ATTEMPT_PREFIX = "vpn_route_optimization_attempt_"
     }

@@ -56,6 +56,43 @@ class XrayConfigBuilderTest {
     }
 
     @Test
+    fun theLocalProxyIsAbsentByDefaultAndFollowsTheRulesOfTheVpn() {
+        val profile = testXhttpProfile()
+        for (engine in ActiveVpnEngine.entries) for (fakeDns in listOf(false, true)) {
+            fun build(port: Int?) = JSONObject(XrayConfigBuilder.buildVpnConfig(profile, engine = engine,
+                healthSocksPort = 10808, fakeDnsEnabled = fakeDns, localProxyPort = port,
+                routingPolicy = RoutingPolicy(true, listOf("example.net"))))
+            val plain = build(null)
+            assertFalse(plain.toString().contains("local-proxy"))
+            val config = build(27431)
+            val inbounds = config.getJSONArray("inbounds")
+            assertEquals(plain.getJSONArray("inbounds").length() + 1, inbounds.length())
+            val proxy = inbounds.getJSONObject(inbounds.length() - 1)
+            assertEquals("local-proxy", proxy.getString("tag"))
+            assertEquals("socks", proxy.getString("protocol"))
+            assertEquals("127.0.0.1", proxy.getString("listen"))
+            assertEquals(27431, proxy.getInt("port"))
+            assertTrue(proxy.getJSONObject("settings").getBoolean("udp"))
+            val sniffed = proxy.getJSONObject("sniffing").getJSONArray("destOverride").toString()
+            assertEquals("made-up addresses must be turned back into names", fakeDns, sniffed.contains("fakedns"))
+            // Wherever the rules name the VPN's own entrance they name this one too, so DNS and
+            // bypass rules cannot differ. Without it the configuration is exactly the old one.
+            val rules = config.getJSONObject("routing").getJSONArray("rules")
+            val old = plain.getJSONObject("routing").getJSONArray("rules")
+            assertEquals(old.length(), rules.length())
+            val local = if (engine == ActiveVpnEngine.XrayNative) "health-socks" else "tun-socks"
+            var named = 0
+            for (i in 0 until rules.length()) {
+                val tags = rules.getJSONObject(i).optJSONArray("inboundTag")?.let { list -> List(list.length()) { list.getString(it) } }
+                val before = old.getJSONObject(i).optJSONArray("inboundTag")?.let { list -> List(list.length()) { list.getString(it) } }
+                assertEquals(before, tags?.minus("local-proxy"))
+                if (tags != null && local in tags) { assertTrue("local-proxy" in tags); named++ }
+            }
+            assertTrue(named > 0)
+        }
+    }
+
+    @Test
     fun standbyAlternativesAreBoundedNumericAndUseOnlyTheSameVerifiedTransport() {
         val primary = testXhttpProfile()
         val backup = primary.copy(sni = "other.example.com", address = "8.8.8.8")

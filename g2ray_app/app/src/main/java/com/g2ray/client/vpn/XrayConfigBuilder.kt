@@ -13,6 +13,7 @@ object XrayConfigBuilder {
     const val VPN_TUN_MTU = 1500
     private const val DNS_INBOUND_TAG = "dns-inbound"
     private const val DNS_OUTBOUND_TAG = "dns-out"
+    private const val LOCAL_PROXY_TAG = "local-proxy"
     private const val CLIENT_BUFFER_SIZE_KIB = 512
     // Reduce exposure to short phone-to-edge NAT idle windows. These probes
     // run only while the socket is otherwise idle.
@@ -96,9 +97,13 @@ object XrayConfigBuilder {
         routingPolicy: RoutingPolicy = RoutingPolicy(),
         assetDirectory: String? = null,
         standbyProfile: G2RayProfile? = null,
-        standbyAlternatives: List<G2RayProfile> = emptyList()
+        standbyAlternatives: List<G2RayProfile> = emptyList(),
+        localProxyPort: Int? = null
     ): String {
         require(healthSocksPort in 1..65535) { "Health SOCKS port must be valid" }
+        require(localProxyPort == null || (localProxyPort in 1..65535 && localProxyPort != healthSocksPort)) {
+            "Local proxy port must be valid"
+        }
         val root = JSONObject()
         val routeProfiles = compatibleRouteProfiles(profile, fallbackProfiles)
         val observePrimaryRoutes = routeProfiles.size > 1
@@ -149,6 +154,8 @@ object XrayConfigBuilder {
                 put("tun-in")
             }
             put(localInboundTag)
+            // For apps that are told to use this port. The same DNS and routing rules apply to them.
+            if (localProxyPort != null) put(LOCAL_PROXY_TAG)
         }
         root.put("inbounds", JSONArray().apply {
             if (engine == ActiveVpnEngine.XrayNative) {
@@ -162,6 +169,10 @@ object XrayConfigBuilder {
                 fakeDnsEnabled = fakeDnsEnabled,
                 domainBypassEnabled = sniffForRouting
             ))
+            localProxyPort?.let {
+                put(buildSocksInbound(it, LOCAL_PROXY_TAG, udp = true, sniffTraffic = true,
+                    fakeDnsEnabled = fakeDnsEnabled, domainBypassEnabled = sniffForRouting))
+            }
         })
 
         root.put("outbounds", JSONArray().apply {
@@ -305,7 +316,9 @@ object XrayConfigBuilder {
                 })
                 put(JSONObject().apply {
                     put("type", "field")
-                    put("inboundTag", JSONArray().put(localInboundTag))
+                    put("inboundTag", JSONArray().put(localInboundTag).apply {
+                        if (localProxyPort != null) put(LOCAL_PROXY_TAG)
+                    })
                     putProxyTarget(balancedRoutes)
                 })
                 if (engine == ActiveVpnEngine.XrayNative) {

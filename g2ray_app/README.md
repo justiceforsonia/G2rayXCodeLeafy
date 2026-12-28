@@ -158,27 +158,43 @@ one short-lived loopback forward to re-register 8088 and checks the result.
 If GitHub refuses, check the Ports tab and the workspace policy. A failed
 sync does not block the VPN or clear saved profiles.
 
-### Moving to a new phone
+### Moving everything to another G2Ray
 
-1. On the source phone, open **Settings > Transfer to another phone > Save encrypted file**.
-   Save the `.g2raybackup` in a private location. Leave the code visible until
-   the other phone is ready. If lost, make a new export; codes are unique per file.
-2. Move the file separately from its code. On a new installation with default
-   settings, open **Settings > Restore from another phone**. Choose the file,
-   scan the transfer QR from the original phone or enter the code, then tap
-   **Review**. Check the account, key, profile, sync and routing counts.
-3. Tap **Restore**. Review excluded apps and direct routes on the new phone
-   before starting VPN. Android VPN permission, Always-on and lockdown must
-   be set on the new device. Verify the connection before retiring the original.
+**On the same phone**, for example from the main to the work profile:
 
-The file contains the actual GitHub and Worker credentials, VPN profiles,
-selected routes, standby, sync keys and profile ownership, routing and engine
-preferences. It does not create or transfer ownership of GitHub workspaces.
-It excludes device-specific timings, diagnostics, caches and Android settings.
-Restore does not merge with existing accounts. Files use AES-256-GCM with a
-random 160-bit transfer code and a fresh nonce. The code is reusable for that
-file: anyone with both can decrypt it. Do not send them together, put them in
-logs or commit them. A backup is not a substitute for revoking lost credentials.
+1. In the G2Ray that has everything: **Settings > Send to another G2Ray**. It
+   shows six digits, also in a notification.
+2. In the other G2Ray: **Settings > Receive from another G2Ray**, type the
+   digits, tap **Add everything**.
+
+**On another phone** in the same Wi-Fi or hotspot: tap **Receive**, then
+**Scan from another phone**, and scan the QR code that the sender shows.
+
+**Anywhere else**: **Send > Save as file**, move the `.g2raybackup`, and open it
+with **Receive > Open a backup file** and its code. Keep file and code apart.
+
+An empty G2Ray becomes a copy, including settings. Otherwise new Codespaces,
+configs, tokens and pairings are added to the matching accounts, and nothing
+already saved there is lost; its selection and settings stay. Receiving the same
+setup again changes nothing. The receiving app's VPN must be disconnected.
+
+The data holds the actual GitHub and Worker credentials and VPN configs. It is
+always encrypted (AES-256-GCM, random 160-bit key). The key travels in the QR or
+file code; on the same phone the six digits request it. An offer closes after
+ten minutes, after **Done**, or after five wrong codes. Device timings,
+diagnostics and Android settings are not included. Android VPN permission,
+Always-on and lockdown must be set on the new device. Android 17 can block
+connections between profiles; use the file there.
+
+### Local proxy for other apps
+
+**Settings > Connection settings > Local proxy for other apps** is off by
+default. When on, the connected VPN also accepts SOCKS5 and HTTP proxy
+connections at `127.0.0.1`, port **27431** or the one you choose. For Telegram:
+SOCKS5, server `127.0.0.1`, that port, no user name or password. It follows the
+same DNS and routing rules as the VPN and also works for apps excluded from it.
+If another app already uses the port, the VPN connects without the proxy and the
+screen says so. Any app on the phone can use an open port.
 
 ### Blocking traffic outside the VPN
 
@@ -251,10 +267,11 @@ depends on what Xray can identify; it cannot classify every encrypted flow.
 
 ### Direct GitHub wake
 
-Direct mode uses GitHub's authenticated Codespaces REST API from the phone. A
-fine-grained token should be limited to the account/repositories you need and
-grant **Codespaces: read** plus **Codespaces lifecycle: write**. A classic token
-with the `codespace` scope is also accepted by GitHub. The token is stored in the
+Direct mode uses GitHub's authenticated Codespaces REST API from the phone. Use
+a classic token with only the `codespace` scope: it can wake a Codespace and
+also update it (**Settings > Update all Codespaces**). A fine-grained token with
+**Codespaces: read** plus **Codespaces lifecycle: write** is enough for waking,
+but updating with one has not been verified. The token is stored in the
 app's encrypted preferences and is never sent to the Worker.
 
 The direct API confirms the Codespace lifecycle state, then the VPN verifies the

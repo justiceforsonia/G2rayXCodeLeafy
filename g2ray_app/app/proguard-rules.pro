@@ -1,5 +1,6 @@
 # ProGuard rules for G2Ray Client
 -keep class com.g2ray.client.network.** { *; }
+-keep class com.g2ray.client.update.** { *; }
 -keep class libXray.** { *; }
 -keep class libxray.** { *; }
 -keep class com.g2ray.client.vpn.HevTunController { *; }

@@ -305,6 +305,7 @@ class G2RayVpnService : VpnService() {
     private var dpiCompatibilityEnabled = false
     private var seamlessFailoverEnabled = true
     private var routingPolicy = RoutingPolicy()
+    private var localProxyPort: Int? = null
     private var activeEngine: ActiveVpnEngine? = null
     private var hevTunnelRunning = false
     private val sessionProfileHealth = mutableMapOf<String, SessionProfileHealth>()
@@ -565,10 +566,12 @@ class G2RayVpnService : VpnService() {
         ): List<StoredG2RayProfile> {
             if (accountId.isNullOrBlank() || maxCandidates <= 0) return emptyList()
             val candidates = profiles.filter { it.accountId == accountId && it.rawUri != currentRawUri }
-            val ranked = candidates
+            // A route whose last download just failed stays available, but only after all others.
+            val (stalled, ranked) = candidates
                 .sortedWith(alternativeProfileOrder(candidates, sessionHealth, networkKey, nowMs))
+                .partition { it.hasRecentFailedDownload(nowMs, networkKey, DOWNLOAD_FAILURE_COOLDOWN_MS) }
 
-            val selected = ArrayList<StoredG2RayProfile>(minOf(maxCandidates, ranked.size))
+            val selected = ArrayList<StoredG2RayProfile>(minOf(maxCandidates, candidates.size))
             val selectedIds = HashSet<String>()
             val seenRoutes = HashSet<String>()
             val currentTransport = VlessUriParser.parse(currentRawUri).getOrNull()?.transport
@@ -593,7 +596,7 @@ class G2RayVpnService : VpnService() {
                 selected.add(minOf(1, selected.size), alternate)
                 selectedIds += alternate.id
             }
-            for (profile in ranked) {
+            for (profile in ranked + stalled) {
                 if (selected.size >= maxCandidates) break
                 if (selectedIds.add(profile.id)) {
                     selected += profile
@@ -1475,6 +1478,7 @@ class G2RayVpnService : VpnService() {
                         intent?.getBooleanExtra(EXTRA_SINGLE_EDGE, false) == true
                     seamlessFailoverEnabled = !singleEdge && vpnPreferences.isSeamlessFailoverEnabled()
                     routingPolicy = vpnPreferences.getRoutingPolicy()
+                    localProxyPort = vpnPreferences.getLocalProxyPort().takeIf { vpnPreferences.isLocalProxyEnabled() }
                     if (captureWasIpv4Only != ipv4Only || vpnInterfaceFastDns != fastDnsEnabled ||
                         captureExclusions != routingPolicy.excludedPackages) {
                         tun = installTunInterface(lifecycleToken)
@@ -2386,7 +2390,8 @@ class G2RayVpnService : VpnService() {
             fallbackProfiles = runtimeProfiles.drop(1),
             standbyProfile = standby,
             standbyAlternatives = if (standby == null) emptyList() else peerAlternatives,
-            routingPolicy = routingPolicy
+            routingPolicy = routingPolicy,
+            localProxyPort = localProxyPort
         )
         launchCore(peer?.profile)
         if (peer != null && primaryId != null) {
@@ -2398,6 +2403,7 @@ class G2RayVpnService : VpnService() {
                 launchCore(null)
             }
         }
+        VpnStateRepository.localProxyPort.value = core.activeLocalProxyPort
         logStartupPhase("core_start", engine, coreStartedAt, core.state.value == TunnelCoreState.Connected)
         if (!isTunnelCurrent(lifecycleToken, tun)) {
             return RunningRouteResult(false, "VPN lifecycle changed while Xray was starting")

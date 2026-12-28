@@ -869,9 +869,11 @@ class XrayCoreManager : TunnelCore {
         fallbackProfiles: List<G2RayProfile> = emptyList(),
         routingPolicy: RoutingPolicy = RoutingPolicy(),
         standbyProfile: G2RayProfile? = null,
-        standbyAlternatives: List<G2RayProfile> = emptyList()
+        standbyAlternatives: List<G2RayProfile> = emptyList(),
+        localProxyPort: Int? = null
     ) {
         startupRetryAllowed = true
+        activeLocalProxyPort = null
         if (!bridge.isAvailable()) {
             startupRetryAllowed = false
             _lastError.value = MISSING_CORE_MESSAGE
@@ -910,8 +912,11 @@ class XrayCoreManager : TunnelCore {
             logCoreStartupPhase("core_setup", engine, setupStartedAt, true)
 
             var lastStartupError = "Xray failed to start"
+            // An optional entrance must never keep the VPN from starting.
+            var proxyPort = localProxyPort?.takeIf(::localPortIsFree)
             for (attempt in 0 until START_PORT_ATTEMPTS) {
-                val allocatedHealthSocksPort = portAllocator()
+                var allocatedHealthSocksPort = portAllocator()
+                if (allocatedHealthSocksPort == proxyPort) allocatedHealthSocksPort = portAllocator()
                 require(allocatedHealthSocksPort in 1..65535) { "Could not allocate a local tunnel health port" }
                 val configJson = XrayConfigBuilder.buildVpnConfig(
                     profile = profile,
@@ -925,6 +930,7 @@ class XrayCoreManager : TunnelCore {
                     routingPolicy = routingPolicy,
                     standbyProfile = standbyProfile,
                     standbyAlternatives = standbyAlternatives,
+                    localProxyPort = proxyPort,
                     // invoke(runXrayFromJson) does not have a data-directory field.
                     assetDirectory = datDir.takeIf { RoutingGeoData.isRequired(routingPolicy) }
                 )
@@ -937,11 +943,13 @@ class XrayCoreManager : TunnelCore {
                 logCoreStartupPhase("core_listener", engine, listenerStartedAt, listenerReady)
                 if (listenerReady) {
                     healthSocksPort = allocatedHealthSocksPort
+                    activeLocalProxyPort = proxyPort
                     consecutiveStateQueryFailures.set(0)
                     _state.value = TunnelCoreState.Connected
                     return
                 }
 
+                proxyPort = null
                 lastStartupError = result.error ?: "Local SOCKS listener did not become ready after starting Xray"
                 // Xray's config decoder/builder rejects these before any route
                 // is dialed. Retrying ports or waking a server cannot fix them.
@@ -977,6 +985,11 @@ class XrayCoreManager : TunnelCore {
     }
 
     fun activeSocksPort(): Int? = healthSocksPort
+
+    /** The port other apps can use, or null if it is off or was taken by another program. */
+    @Volatile
+    internal var activeLocalProxyPort: Int? = null
+        private set
 
     internal fun warmPairedRoute(standby: Boolean): Boolean =
         nativeLease != null && _state.value == TunnelCoreState.Connected && bridge.warmPairedRoute(standby)
@@ -1106,6 +1119,16 @@ class XrayCoreManager : TunnelCore {
         }
     }
 
+}
+
+internal fun localPortIsFree(port: Int): Boolean = try {
+    ServerSocket().use { socket ->
+        socket.reuseAddress = true
+        socket.bind(java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), port))
+    }
+    true
+} catch (_: java.io.IOException) {
+    false
 }
 
 private fun findFreeLocalPort(): Int {

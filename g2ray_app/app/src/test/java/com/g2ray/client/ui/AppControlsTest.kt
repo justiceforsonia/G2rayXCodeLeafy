@@ -90,7 +90,7 @@ class AppControlsTest {
     }
 
     @Test fun settingsDestinationsSurviveRoundTrip() {
-        listOf(SettingsDest.Accounts, SettingsDest.Connection, SettingsDest.Routing, SettingsDest.Quota("a"),
+        listOf(SettingsDest.Accounts, SettingsDest.Updates, SettingsDest.Connection, SettingsDest.Routing, SettingsDest.Quota("a"),
             SettingsDest.AccountEditor(null), SettingsDest.AccountEditor("a"), SettingsDest.WorkerControlPlane,
             SettingsDest.ApiKeys("a"), SettingsDest.ApiKeyEditor("a", null), SettingsDest.ApiKeyEditor("a", "k"),
             SettingsDest.Profiles("a"), SettingsDest.ProfileImport("a")).forEach {

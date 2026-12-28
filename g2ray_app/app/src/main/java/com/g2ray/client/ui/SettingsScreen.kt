@@ -44,7 +44,7 @@ sealed interface SettingsDest {
     object Connection : SettingsDest
     object Routing : SettingsDest
     data class Quota(val accountId: String) : SettingsDest
-    data class Versions(val accountId: String) : SettingsDest
+    object Updates : SettingsDest
 }
 
 internal fun encodeSettingsDestination(destination: SettingsDest): String = when (destination) {
@@ -58,7 +58,7 @@ internal fun encodeSettingsDestination(destination: SettingsDest): String = when
     is SettingsDest.Profiles -> "profiles|${destination.accountId}"
     is SettingsDest.ProfileImport -> "import|${destination.accountId}"
     is SettingsDest.Quota -> "quota|${destination.accountId}"
-    is SettingsDest.Versions -> "versions|${destination.accountId}"
+    SettingsDest.Updates -> "updates"
 }
 
 internal fun decodeSettingsDestination(value: String): SettingsDest? {
@@ -74,7 +74,7 @@ internal fun decodeSettingsDestination(value: String): SettingsDest? {
         "profiles" -> parts.getOrNull(1)?.takeIf(String::isNotBlank)?.let(SettingsDest::Profiles)
         "import" -> parts.getOrNull(1)?.takeIf(String::isNotBlank)?.let(SettingsDest::ProfileImport)
         "quota" -> parts.getOrNull(1)?.takeIf(String::isNotBlank)?.let(SettingsDest::Quota)
-        "versions" -> parts.getOrNull(1)?.takeIf(String::isNotBlank)?.let(SettingsDest::Versions)
+        "updates" -> SettingsDest.Updates
         else -> null
     }
 }
@@ -162,7 +162,7 @@ fun SettingsScreen(
                 onRoutingSettings = { backstack.add(SettingsDest.Routing); Unit },
                 onManageKeys = { backstack.add(SettingsDest.ApiKeys(it)); Unit },
                 onManageQuota = { backstack.add(SettingsDest.Quota(it)); Unit },
-                onManageVersions = { backstack.add(SettingsDest.Versions(it)); Unit },
+                onUpdateCodespaces = { backstack.add(SettingsDest.Updates); Unit },
                 onManageProfiles = { backstack.add(SettingsDest.Profiles(it)); Unit }
             )
         }
@@ -218,7 +218,7 @@ fun SettingsScreen(
         SettingsDest.Connection -> ConnectionSettingsScreen(viewModel, ::handleBack)
         SettingsDest.Routing -> RoutingSettingsScreen(viewModel, ::handleBack)
         is SettingsDest.Quota -> QuotaSettingsScreen(viewModel, currentDest.accountId, ::handleBack)
-        is SettingsDest.Versions -> ProjectVersionsScreen(viewModel, currentDest.accountId, ::handleBack)
+        SettingsDest.Updates -> CodespaceUpdatesScreen(viewModel, ::handleBack)
       }
       }
       if (feedback != "Idle") Surface(color = MaterialTheme.colorScheme.surfaceVariant) {
@@ -240,7 +240,7 @@ fun AccountsScreen(
     onRoutingSettings: () -> Unit,
     onManageKeys: (String) -> Unit,
     onManageQuota: (String) -> Unit,
-    onManageVersions: (String) -> Unit,
+    onUpdateCodespaces: () -> Unit,
     onManageProfiles: (String) -> Unit
 ) {
     val accounts by viewModel.newestAccounts.collectAsStateWithLifecycle()
@@ -287,7 +287,7 @@ fun AccountsScreen(
                     Button(onClick = onAddAccount) {
                         Text("Add First Codespace")
                     }
-                    PhoneTransferButton(viewModel, exporting = false)
+                    ReceiveSetupButton(viewModel)
                 }
             }
         } else {
@@ -309,7 +309,13 @@ fun AccountsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 standbyError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                PhoneTransferButton(viewModel, exporting = true)
+                SendSetupButton(viewModel)
+                ReceiveSetupButton(viewModel)
+                OutlinedButton(onClick = onUpdateCodespaces) {
+                    Icon(Icons.Default.SystemUpdateAlt, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Update all Codespaces")
+                }
                 val paired by viewModel.repository.pairedIds.collectAsStateWithLifecycle()
                 if (paired.isNotEmpty()) {
                     OutlinedButton(onClick = { paired.forEach { viewModel.configSync.fetch(it) } }) {
@@ -405,7 +411,6 @@ fun AccountsScreen(
                             Row {
                                 TextButton(onClick = { onManageKeys(account.id) }) { Text("Keys") }
                                 TextButton(onClick = { onManageQuota(account.id) }) { Text("Usage") }
-                                TextButton(onClick = { onManageVersions(account.id) }) { Text("Versions") }
                             }
                             if (isStandby || (!isActive && account.enabled && accountProfs.isNotEmpty())) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -533,7 +538,7 @@ fun AccountEditorScreen(
                     onValueChange = { githubToken = it },
                     label = { Text("GitHub Token${if (wakeMode == CodespaceWakeMode.AUTO) " (optional)" else ""}") },
                     supportingText = {
-                        Text("Fine-grained PAT: Codespaces read + Codespaces lifecycle admin write.")
+                        Text("Best: a classic token with the \"codespace\" permission; it can wake and update. A fine-grained one may only wake.")
                     },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                     modifier = Modifier.fillMaxWidth()

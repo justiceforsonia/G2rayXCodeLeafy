@@ -238,18 +238,26 @@ class AccountRepository(private val store: SecureKeyValueStore) {
             _workerControlPlane.value, bindings, settings.copy(diagnosticsEnabled = false))
     }
 
+    /**
+     * Takes over a setup from another G2Ray. An app without accounts becomes a copy of it. Otherwise
+     * accounts and configs are added, and what is already here keeps its settings and selection.
+     */
     @Synchronized
-    internal fun restoreTransfer(setup: PortableSetup): VpnSettingsSnapshot {
+    internal fun restoreTransfer(setup: PortableSetup): TransferOutcome {
         val prefs = VpnEnginePreferences(store)
         check(savedDataReady.value && loadError.value == null && legacyProfileForRecovery.value == null)
-        check(_accounts.value.isEmpty() && _profiles.value.isEmpty() && _apiKeys.value.isEmpty() &&
-            _workerControlPlane.value == null && bindings.isEmpty() &&
-            _activeSelection.value == ActiveSelection(null, null, null) && prefs.readSettings() == VpnSettingsSnapshot())
         setup.validate()
-        val settings = setup.settings.copy(diagnosticsEnabled = false)
-        commitState(setup.accounts, setup.keys, setup.profiles, setup.selection, setup.worker,
-            setup.bindings, prefs.transferValues(settings))
-        return settings
+        if (_accounts.value.isEmpty() && _profiles.value.isEmpty() && _apiKeys.value.isEmpty() && bindings.isEmpty()) {
+            val settings = setup.settings.copy(diagnosticsEnabled = false)
+            commitState(setup.accounts, setup.keys, setup.profiles, setup.selection,
+                setup.worker ?: _workerControlPlane.value, setup.bindings, prefs.transferValues(settings))
+            return TransferOutcome(setup.accounts.size, 0, setup.profiles.size, settings)
+        }
+        val merged = TransferMerge(_accounts.value, _apiKeys.value, _profiles.value, bindings).add(setup)
+        val selection = _activeSelection.value.takeIf { it.accountId != null } ?: merged.selection
+        commitState(merged.accounts, merged.keys, merged.profiles, selection,
+            _workerControlPlane.value ?: setup.worker, merged.bindings)
+        return TransferOutcome(merged.addedAccounts, merged.changedAccounts, merged.addedProfiles, prefs.readSettings())
     }
 
     @Synchronized internal fun pairing(id: String) = bindings[id]

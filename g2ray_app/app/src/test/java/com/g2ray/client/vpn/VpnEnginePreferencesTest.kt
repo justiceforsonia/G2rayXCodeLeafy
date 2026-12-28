@@ -8,6 +8,22 @@ import org.junit.Test
 
 class VpnEnginePreferencesTest {
     @Test
+    fun theLocalProxyIsOffUntilChosenAndRefusesUnusablePorts() {
+        val store = com.g2ray.client.data.AccountRepositoryTest.InMemorySecureStore()
+        val preferences = VpnEnginePreferences(store)
+        assertFalse(preferences.isLocalProxyEnabled())
+        assertEquals(27431, preferences.getLocalProxyPort())
+        for (port in listOf(0, 80, 1023, 65536)) {
+            org.junit.Assert.assertThrows(IllegalArgumentException::class.java) { preferences.setLocalProxy(true, port) }
+        }
+        assertFalse(preferences.isLocalProxyEnabled())
+        preferences.setLocalProxy(true, 10808)
+        val saved = VpnEnginePreferences(store).readSettings()
+        assertTrue(saved.localProxyEnabled)
+        assertEquals(10808, saved.localProxyPort)
+    }
+
+    @Test
     fun defaultsAreTheMeasuredOnesAndExplicitChoicesPersist() {
         val preferences = VpnEnginePreferences(InMemoryStore())
 

@@ -349,6 +349,34 @@ class XrayCoreManagerTest {
     }
 
     @Test
+    fun aTakenLocalProxyPortNeverKeepsTheVpnFromStarting() = runTest {
+        java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { other ->
+            val bridge = FakeXrayBridge(available = true)
+            val manager = readyCore(bridge)
+            manager.start(sampleProfile(), tunFd = 42, datDir = "/tmp", protectSocket = { true },
+                engine = ActiveVpnEngine.XrayNative, localProxyPort = other.localPort)
+            assertEquals(TunnelCoreState.Connected, manager.state.value)
+            assertEquals(null, manager.activeLocalProxyPort)
+            assertFalse(bridge.configJson.contains("local-proxy"))
+        }
+        val free = java.net.ServerSocket(0).use { it.localPort }
+        val bridge = FakeXrayBridge(available = true)
+        val manager = readyCore(bridge)
+        manager.start(sampleProfile(), tunFd = 42, datDir = "/tmp", protectSocket = { true },
+                engine = ActiveVpnEngine.XrayNative, localProxyPort = free)
+        assertEquals(free, manager.activeLocalProxyPort)
+        assertTrue(bridge.configJson.contains("local-proxy"))
+        // It can also be taken between the check and the start.
+        bridge.runResults += XrayCallResult(success = false, error = "bind: address already in use")
+        bridge.runResults += XrayCallResult(success = true, error = null)
+        manager.start(sampleProfile(), tunFd = 42, datDir = "/tmp", protectSocket = { true },
+                engine = ActiveVpnEngine.XrayNative, localProxyPort = free)
+        assertEquals(TunnelCoreState.Connected, manager.state.value)
+        assertEquals(null, manager.activeLocalProxyPort)
+        assertFalse(bridge.configJson.contains("local-proxy"))
+    }
+
+    @Test
     fun start_retriesAnAddressInUseFailureWithANewEphemeralPort() = runTest {
         val bridge = FakeXrayBridge(available = true).apply {
             runResults += XrayCallResult(success = false, error = "bind: address already in use")

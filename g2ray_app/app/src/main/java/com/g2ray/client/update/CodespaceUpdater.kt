@@ -1,0 +1,310 @@
+package com.g2ray.client.update
+
+import com.g2ray.client.data.SecureKeyValueStore
+import com.g2ray.client.network.GitHubCodespaceCoordinator
+import com.g2ray.client.network.GitHubCodespaceOutcome
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
+
+/** One saved Codespace to update. */
+internal data class UpdateTarget(val accountId: String, val title: String, val codespace: String, val token: String)
+
+internal enum class UpdateStep { Waiting, Working, Done, Failed }
+
+internal data class UpdateStatus(val title: String, val step: UpdateStep, val message: String)
+
+internal data class UpdateRun(
+    val running: Boolean = false,
+    val version: ProjectVersion? = null,
+    val error: String? = null,
+    /** By account, in the order in which they are handled. */
+    val accounts: Map<String, UpdateStatus> = emptyMap()
+) {
+    val finished: Int get() = accounts.values.count { it.step == UpdateStep.Done || it.step == UpdateStep.Failed }
+}
+
+/**
+ * Brings saved Codespaces, and the GitHub repositories they were made from, to the newest version:
+ * start it, replace the project's files, rebuild the container if the server program changed,
+ * check that everything really runs, and stop it again if it was stopped before.
+ */
+internal class CodespaceUpdater(
+    private val api: ProjectVersionsApi,
+    private val newestVersion: NewestVersion,
+    private val coordinator: GitHubCodespaceCoordinator,
+    private val remote: CodespaceRemote,
+    private val stop: suspend (codespace: String, token: String) -> Unit,
+    private val script: () -> String,
+    /** Codespaces that carry the VPN right now. A rebuild would cut it off. */
+    private val inUse: () -> Set<String>,
+    private val store: SecureKeyValueStore,
+    private val scope: CoroutineScope,
+    private val sleep: suspend (Long) -> Unit = { delay(it) }
+) {
+    private val _state = MutableStateFlow(UpdateRun())
+    val state = _state.asStateFlow()
+    private var job: Job? = null
+
+    /** The version that this Codespace was last seen running, if any. */
+    fun verifiedVersion(codespace: String): String? = saved().optString(codespace).takeIf { it.isNotEmpty() }
+
+    /** @param recheck also look at Codespaces that were already found to run the newest version */
+    @Synchronized
+    fun start(targets: List<UpdateTarget>, recheck: Boolean): Boolean {
+        if (job?.isActive == true || targets.isEmpty()) return false
+        val accounts = targets.distinctBy { it.codespace }
+        _state.value = UpdateRun(running = true, accounts = accounts.associate {
+            it.accountId to UpdateStatus(it.title, UpdateStep.Waiting, "Waiting")
+        })
+        job = scope.launch {
+            try {
+                run(accounts, recheck)
+            } catch (cancelled: CancellationException) {
+                _state.update { state -> state.copy(accounts = state.accounts.mapValues { (_, item) ->
+                    if (item.step == UpdateStep.Done || item.step == UpdateStep.Failed) item
+                    else item.copy(step = UpdateStep.Failed, message = "Cancelled. Update it again to finish.")
+                }) }
+                throw cancelled
+            } catch (error: Exception) {
+                _state.update { it.copy(error = error.message ?: "The update could not start.", accounts = emptyMap()) }
+            } finally {
+                _state.update { it.copy(running = false) }
+            }
+        }
+        return true
+    }
+
+    @Synchronized
+    fun cancel() {
+        job?.cancel()
+    }
+
+    private suspend fun run(targets: List<UpdateTarget>, recheck: Boolean) = coroutineScope {
+        val repositories = ConcurrentHashMap<String, String>()
+        targets.map { target ->
+            async {
+                val answer = try { api.codespace(target.codespace, NewestVersion.bearer(target.token)) }
+                    catch (_: IOException) { null } catch (_: com.squareup.moshi.JsonDataException) { null }
+                answer?.takeIf { it.isSuccessful }?.body()?.repository?.full_name?.let { repositories[it] = target.token }
+            }
+        }.awaitAll()
+        val version = newestVersion.find(targets.map { it.token }.distinct(), repositories.toSortedMap())
+        _state.update { it.copy(version = version) }
+        val slots = Semaphore(PARALLEL)
+        targets.forEach { target -> launch { slots.withPermit { updateOne(target, version, recheck) } } }
+    }
+
+    private fun report(target: UpdateTarget, step: UpdateStep, message: String) = _state.update { state ->
+        state.copy(accounts = state.accounts + (target.accountId to UpdateStatus(target.title, step, message)))
+    }
+
+    private class Refused(message: String) : Exception(message)
+
+    private suspend fun updateOne(target: UpdateTarget, version: ProjectVersion, recheck: Boolean) {
+        fun working(message: String) = report(target, UpdateStep.Working, message)
+        if (!recheck && verifiedVersion(target.codespace) == version.commit) {
+            return report(target, UpdateStep.Done, "Already on the newest version (${version.short}).")
+        }
+        if (target.codespace in inUse()) {
+            return report(target, UpdateStep.Failed, "In use by the VPN. Disconnect, then update it.")
+        }
+        var startedHere = false
+        try {
+            working("Checking")
+            bringUp(target) { startedHere = true; working("Starting the Codespace") }
+            val outcome = replaceFiles(target, version) { working(it) }
+            when (outcome.exitCode) {
+                SCRIPT_REBUILD -> {
+                    working("Rebuilding the server. This takes about 5 minutes")
+                    waitForRebuild(target)
+                }
+                SCRIPT_RESTART -> {
+                    working("Restarting the Codespace")
+                    stop(target.codespace, target.token)
+                    waitUntilStopping(target)
+                    bringUp(target) { }
+                }
+            }
+            working("Checking that the new server runs")
+            verify(target, version)
+            remember(target.codespace, version.commit)
+            report(target, UpdateStep.Done, summary(outcome, version))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (refused: Refused) {
+            report(target, UpdateStep.Failed, refused.message.orEmpty())
+        } catch (error: Exception) {
+            report(target, UpdateStep.Failed, "Failed: ${error.message ?: error.javaClass.simpleName}")
+        } finally {
+            // It would use up the account's free hours for nothing.
+            if (startedHere && target.codespace !in inUse()) withContext(NonCancellable) {
+                withTimeoutOrNull(30_000L) { runCatching { stop(target.codespace, target.token) } }
+            }
+        }
+    }
+
+    private suspend fun bringUp(target: UpdateTarget, onStart: () -> Unit) {
+        var attempt = 0
+        var stopping = 0
+        while (true) {
+            attempt++
+            val outcome = coordinator.ensureAvailable(
+                target.codespace, target.token, maxWaitMs = START_LIMIT_MS, maxAttempts = 400, requireExactIdentity = true,
+                mayStart = { onStart(); true }
+            )
+            when (outcome) {
+                is GitHubCodespaceOutcome.Ready -> return
+                is GitHubCodespaceOutcome.Failed -> {
+                    val wait = outcome.retryAfterMs?.coerceAtLeast(3_000L) ?: 10_000L
+                    if (!outcome.retryAllowed || attempt >= 4 || wait > 60_000L) throw Refused(
+                        if (outcome.httpCode == 402) "GitHub does not start it: this account's free hours are used up. Try again after they reset."
+                        else outcome.message
+                    )
+                    sleep(wait)
+                }
+                is GitHubCodespaceOutcome.TimedOut -> {
+                    // GitHub refuses a start until a stop is really finished, which can take a minute.
+                    if (outcome.idlePreflightOnly) { attempt--; stopping++ }
+                    if (attempt >= 4 || stopping >= 24) throw Refused(outcome.message)
+                    sleep(5_000L)
+                }
+            }
+        }
+    }
+
+    private suspend fun readState(target: UpdateTarget): String? = try {
+        api.codespace(target.codespace, NewestVersion.bearer(target.token)).body()?.state?.lowercase()
+    } catch (_: IOException) {
+        null
+    } catch (_: com.squareup.moshi.JsonDataException) {
+        null
+    }
+
+    /** GitHub can still show the old state for a moment, which would look like a finished restart. */
+    private suspend fun waitUntilStopping(target: UpdateTarget) {
+        repeat(20) {
+            if (readState(target)?.let { it != "available" } == true) return
+            sleep(3_000L)
+        }
+        throw Refused("The new files are installed, but GitHub did not restart the Codespace.")
+    }
+
+    private suspend fun replaceFiles(
+        target: UpdateTarget, version: ProjectVersion, progress: (String) -> Unit
+    ): RemoteResult {
+        val text = header(version, "update") + script()
+        val result = askRepeatedly(target, text, attempts = 4, timeoutSeconds = 600) { phase ->
+            progress(if (phase == "run") "Installing version ${version.short}" else "Connecting to the Codespace")
+        }
+        result.values["error"]?.let { throw Refused(it) }
+        if (result.exitCode !in setOf(0, SCRIPT_RESTART, SCRIPT_REBUILD) ||
+            (result.exitCode == SCRIPT_REBUILD && !result.rebuilding)
+        ) throw Refused(explain(result))
+        return result
+    }
+
+    /** The script can be repeated at any point, so a lost connection only costs time. */
+    private suspend fun askRepeatedly(
+        target: UpdateTarget, script: String, attempts: Int, timeoutSeconds: Int, onPhase: (String) -> Unit
+    ): RemoteResult {
+        var result = RemoteResult(null)
+        for (attempt in 1..attempts) {
+            result = remote.run(target.token, target.codespace, script, timeoutSeconds, onPhase)
+            if (result.exitCode != null || result.httpCode in 400..499) return result
+            if (attempt < attempts) sleep(attempt * 5_000L)
+        }
+        return result
+    }
+
+    private suspend fun waitForRebuild(target: UpdateTarget) {
+        var waited = 0L
+        var began = false
+        while (waited < REBUILD_LIMIT_MS) {
+            sleep(POLL_MS)
+            waited += POLL_MS
+            val state = readState(target) ?: continue
+            if (state in setOf("failed", "deleted", "shutdown")) throw Refused("The rebuild ended with the state \"$state\".")
+            if (state != "available") began = true
+            // GitHub needs a moment before it shows that the rebuild began.
+            else if (began || waited >= 90_000L) return
+        }
+        throw Refused("The rebuild did not finish within ${REBUILD_LIMIT_MS / 60_000L} minutes.")
+    }
+
+    private suspend fun verify(target: UpdateTarget, version: ProjectVersion) {
+        val text = header(version, "verify") + script()
+        var last = RemoteResult(null)
+        for (attempt in 1..VERIFY_ATTEMPTS) {
+            last = askRepeatedly(target, text, attempts = 2, timeoutSeconds = 120) { }
+            if (last.exitCode == 0 && last.values["image"] == "matches" && last.values["engine"] == "running") return
+            // A wrong version or a refused token does not become right by waiting.
+            if (last.values["error"] != null || last.httpCode in 400..499) break
+            if (attempt < VERIFY_ATTEMPTS) sleep(15_000L)
+        }
+        throw Refused(when {
+            last.exitCode == null || last.values["error"] != null -> explain(last)
+            last.values["image"] != "matches" -> "The files are new, but the server program is not (${last.values["image"]})."
+            else -> "The files are new, but the VPN server does not run."
+        })
+    }
+
+    private fun explain(result: RemoteResult): String = when {
+        result.values["error"] != null -> result.values.getValue("error")
+        result.httpCode == 401 -> "GitHub does not accept this account's saved token any more."
+        result.httpCode == 403 -> "GitHub does not let this token open the Codespace. It needs a classic token with " +
+            "the \"codespace\" permission. (${result.error})"
+        result.error != null -> "Could not work inside the Codespace: ${result.error}"
+        else -> "The update script ended with code ${result.exitCode}."
+    }
+
+    private fun summary(result: RemoteResult, version: ProjectVersion): String {
+        val before = result.values["before"].orEmpty()
+        val repository = result.values["repository"].orEmpty()
+        return buildString {
+            append(if (before == version.commit) "Runs the newest version (${version.short})."
+                else "Updated from ${before.take(7)} to ${version.short}, server checked.")
+            if (repository.startsWith("failed")) append(" Its GitHub repository was not changed (${repository.removePrefix("failed: ")}).")
+            result.values["backup"]?.let { append(" Its own commits are kept in the branch $it.") }
+            result.values["stash"]?.let { append(" Its changed files are kept in the Git stash $it.") }
+        }
+    }
+
+    private fun header(version: ProjectVersion, mode: String) =
+        "SOURCE=${version.repository} TARGET=${version.commit} MODE=$mode\n"
+
+    private fun saved(): JSONObject =
+        runCatching { JSONObject(store.getString(PREF_VERIFIED, null).orEmpty()) }.getOrDefault(JSONObject())
+
+    @Synchronized
+    private fun remember(codespace: String, commit: String) {
+        runCatching { store.putString(PREF_VERIFIED, saved().put(codespace, commit).toString()) }
+    }
+
+    private companion object {
+        const val PREF_VERIFIED = "codespace_versions_json"
+        const val SCRIPT_RESTART = 10
+        const val SCRIPT_REBUILD = 42
+        const val PARALLEL = 3
+        const val POLL_MS = 10_000L
+        const val START_LIMIT_MS = 6 * 60_000L
+        const val REBUILD_LIMIT_MS = 25 * 60_000L
+        const val VERIFY_ATTEMPTS = 12
+    }
+}

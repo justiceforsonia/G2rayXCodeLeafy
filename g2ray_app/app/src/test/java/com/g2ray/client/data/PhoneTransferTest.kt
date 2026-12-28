@@ -97,18 +97,114 @@ class PhoneTransferTest {
         }
     }
 
-    @Test fun rejectsNonEmptyDestinationEvenAfterPreview() {
-        val snapshot = populated()
+    @Test fun aSetupInUseIsCompletedAndKeepsItsOwnChoices() {
+        val saved = populated()
+        // The token that was saved last is the valid one.
+        val snapshot = PortableSetup(saved.accounts, saved.keys.map { it.copy(updatedAt = it.updatedAt + 60_000) },
+            saved.profiles, saved.selection, saved.worker, saved.bindings, saved.settings)
         val dest = InMemorySecureStore()
         val to = AccountRepository(dest)
         val prefs = VpnEnginePreferences(dest)
-        prefs.setIpv4OnlyEnabled(true)
-        assertThrows(IllegalStateException::class.java) { to.restoreTransfer(snapshot) }
-        assertTrue(prefs.isIpv4OnlyEnabled())
         prefs.setIpv4OnlyEnabled(false)
-        to.addAccount("Existing", "", "old-space")
-        assertThrows(IllegalStateException::class.java) { to.restoreTransfer(snapshot) }
-        assertEquals("old-space", AccountRepository(dest).accounts.value.single().codespaceName)
+        val mine = to.addAccount("Existing", "", "old-space").id
+        val twin = to.addAccount("Same Codespace", "", "demo-space").id
+        to.setGitHubToken(twin, "older-token")
+        val manual = snapshot.profiles.first { it.rawUri.contains("manual") }
+        to.importProfiles(twin, listOf(VlessUriParser.parse(manual.rawUri).getOrThrow()))
+        to.selectAccount(mine)
+        val keptProfile = to.profiles.value.single()
+
+        val outcome = to.restoreTransfer(snapshot)
+
+        assertEquals(Triple(1, 1, 1), Triple(outcome.addedAccounts, outcome.changedAccounts, outcome.addedProfiles))
+        assertEquals("Received 1 new Codespace and 1 new config; 1 saved Codespace updated.", outcome.summary)
+        val loaded = AccountRepository(dest)
+        assertEquals(listOf("old-space", "demo-space", "other-space"), loaded.accounts.value.map { it.codespaceName })
+        assertEquals("Same Codespace", loaded.accounts.value[1].displayName)
+        assertEquals(1, loaded.accounts.value.count { it.isDefault })
+        assertEquals(mine, loaded.activeSelection.value.accountId)
+        assertFalse(VpnEnginePreferences(dest).isIpv4OnlyEnabled())
+        val rows = loaded.profiles.value.filter { it.accountId == twin }
+        assertEquals(keptProfile, rows.first())
+        assertEquals(2, rows.size)
+        assertEquals(1, rows.count { it.isDefault })
+        val keys = loaded.apiKeys.value.filter { it.accountId == twin && it.kind == ApiKeyKind.GITHUB_TOKEN }
+        assertEquals(token, keys.single().encryptedValue)
+        val pair = loaded.transferSnapshot().bindings.getValue(twin)
+        assertEquals(listOf(rows.last().id), pair.managedIds)
+        assertNull("the next sync has to look at the full list", pair.etag)
+
+        val again = to.restoreTransfer(snapshot)
+        assertEquals(Triple(0, 0, 0), Triple(again.addedAccounts, again.changedAccounts, again.addedProfiles))
+        assertEquals("Everything was already here.", again.summary)
+    }
+
+    @Test fun anAccountCopyThatNowBelongsToAnotherCodespaceStaysSeparate() {
+        val snapshot = populated()
+        val dest = InMemorySecureStore()
+        val to = AccountRepository(dest)
+        to.restoreTransfer(snapshot)
+        val renamed = PortableSetup(
+            snapshot.accounts.map { if (it.id == other) it.copy(codespaceName = "third-space") else it },
+            snapshot.keys, snapshot.profiles, snapshot.selection, snapshot.worker, snapshot.bindings, snapshot.settings)
+
+        assertEquals(1, to.restoreTransfer(renamed).addedAccounts)
+
+        assertEquals(setOf("demo-space", "other-space", "third-space"), to.accounts.value.map { it.codespaceName }.toSet())
+        assertEquals(3, to.accounts.value.map { it.id }.toSet().size)
+        AccountRepository(dest).transferSnapshot().validate()
+    }
+
+    @Test fun anotherG2RayOnThisPhoneGetsEverythingWithTheShortCode() = withSender { sender, _ ->
+        val setup = populated()
+        val offer = sender.open(setup)
+        assertTrue(offer.code.matches(Regex("[0-9]{6}")))
+        val wrong = if (offer.code == "000000") "000001" else "000000"
+        assertThrows(DirectTransfer.WrongCode::class.java) { DirectTransfer.receiveOnThisPhone(wrong) }
+
+        val received = DirectTransfer.receiveOnThisPhone(offer.code.take(3) + " " + offer.code.drop(3))
+
+        assertEquals(setup.accounts, received.accounts)
+        assertEquals(setup.keys, received.keys)
+        assertEquals(setup.profiles, received.profiles)
+        kotlinx.coroutines.runBlocking {
+            kotlinx.coroutines.withTimeout(5_000) { while (sender.offer.value?.sent != 1) kotlinx.coroutines.delay(10) }
+        }
+        sender.close()
+        assertNull(sender.offer.value)
+        assertThrows(DirectTransfer.NothingFound::class.java) { DirectTransfer.receiveOnThisPhone(offer.code) }
+    }
+
+    @Test fun guessingTheShortCodeClosesTheOffer() = withSender { sender, _ ->
+        val offer = sender.open(repo.transferSnapshot())
+        val wrong = if (offer.code == "000000") "000001" else "000000"
+        repeat(5) { assertThrows(DirectTransfer.WrongCode::class.java) { DirectTransfer.receiveOnThisPhone(wrong) } }
+        assertThrows(DirectTransfer.NothingFound::class.java) { DirectTransfer.receiveOnThisPhone(offer.code) }
+    }
+
+    @Test fun anotherPhoneUsesTheScannedLinkAndNeverPublicAddresses() = withSender { sender, _ ->
+        val setup = populated()
+        val link = requireNotNull(sender.open(setup).link)
+        val (hosts, port, key) = requireNotNull(DirectTransfer.parseLink(link))
+        assertEquals(listOf("192.168.43.1"), hosts)
+        // The test has no second phone, so its sockets lead back to this computer.
+        val received = DirectTransfer.receiveFromLink(link, listOf {
+            object : java.net.Socket() {
+                override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) =
+                    super.connect(java.net.InetSocketAddress("127.0.0.1", port), timeout)
+            }
+        })
+        assertEquals(setup.profiles, received.profiles)
+        for (bad in listOf("", "https://example.com", "G2RAY-SEND-1 8.8.8.8 $port $key",
+            "G2RAY-SEND-1 192.168.1.2,example.com $port $key", "G2RAY-SEND-1 192.168.1.2 99999 $key")) {
+            assertNull(bad, DirectTransfer.parseLink(bad))
+        }
+    }
+
+    private fun withSender(test: (DirectSender, kotlinx.coroutines.CoroutineScope) -> Unit) {
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO)
+        val sender = DirectSender(scope) { listOf("192.168.43.1") }
+        try { test(sender, scope) } finally { sender.close() }
     }
 
     @Test fun rejectsMismatchedOwnershipAndMetadata() {

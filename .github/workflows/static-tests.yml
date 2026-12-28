@@ -68,6 +68,9 @@ jobs:
       - name: Verify mobile release publishing and Codespace checkout guards
         run: bash ./tests/mobile_update_tests.sh
 
+      - name: Verify the update that the app sends to a Codespace
+        run: bash ./tests/codespace_update_tests.sh
+
       - name: Run behavior regression tests
         run: |
           # Linux hosts need not provide the legacy python alias.

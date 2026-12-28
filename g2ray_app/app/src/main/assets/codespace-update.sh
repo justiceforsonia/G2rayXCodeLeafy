@@ -1,0 +1,113 @@
+# Sent by the Android app to a running Codespace and executed there by "bash -l -s".
+# It must not rely on anything in the checkout, because that can be months old.
+# The app puts SOURCE (owner/repository), TARGET (commit) and MODE (update or verify) in front.
+# Results are "key=value" lines. Exit codes: 0 done, 10 restart needed, 42 container rebuild needed.
+set -uo pipefail
+export GIT_TERMINAL_PROMPT=0 GH_PROMPT_DISABLED=1
+
+fail() { printf 'error=%s\n' "$1"; exit "${2:-1}"; }
+short() { tr '\r\n' '  ' | sed -E 's/(gh[a-z]_|github_pat_)[A-Za-z0-9_]+/***/g' | cut -c1-200; }
+
+[[ "${SOURCE:-}" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$ && "${TARGET:-}" =~ ^[0-9a-f]{40}$ ]] ||
+    fail "Invalid request."
+ROOT="${G2RAY_UPDATE_ROOT:-/workspaces/$(basename "${GITHUB_REPOSITORY:-G2rayXCodeLeafy}")}"
+[[ -d "$ROOT/.git" && -f "$ROOT/g2ray.sh" ]] || fail "This Codespace does not contain the G2Ray project."
+cd "$ROOT" || fail "Cannot open the project."
+SOURCE_URL="${G2RAY_UPDATE_URL:-https://github.com/$SOURCE.git}"
+
+# Only this helper runs git without hooks; the user's own settings stay as they are.
+g() { git -c core.hooksPath=/dev/null -c submodule.recurse=false -c advice.detachedHead=false "$@"; }
+
+image_state() {
+    # Same comparison as the server's own diagnostics: version and every patch of the installed core.
+    # shellcheck disable=SC1091
+    (G2RAY_SOURCE_ONLY=1; source ./g2ray.sh >/dev/null 2>&1; runtime_tuning_diagnostics 2>/dev/null) |
+        sed -n 's/^Xray binary:.* state=\([a-z_]*\).*/\1/p' | head -n 1
+}
+
+engine_state() {
+    # shellcheck disable=SC1091
+    (G2RAY_SOURCE_ONLY=1; source ./g2ray.sh >/dev/null 2>&1; xray_running) && echo running || echo stopped
+}
+
+# Different after every start of the container. Until then the old version keeps running, and
+# this note tells so even if the connection of an earlier run was lost halfway.
+started="${G2RAY_UPDATE_STARTED:-$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)/$(awk '{print $22}' /proc/1/stat 2>/dev/null)}"
+PENDING=data/app-update-pending
+
+mkdir -p data
+exec 9>data/app-update.lock
+flock -n 9 || fail "Another update is running in this Codespace." 11
+
+before=$(g rev-parse --verify HEAD) || fail "The project's Git data cannot be read."
+printf 'before=%s\n' "$before"
+if [[ "${MODE:-update}" == verify ]]; then
+    printf 'image=%s\nengine=%s\n' "$(image_state)" "$(engine_state)"
+    [[ "$before" == "$TARGET" ]] || fail "The Codespace is at ${before:0:9}, not at ${TARGET:0:9}."
+    exit 0
+fi
+
+for attempt in 1 2 3; do
+    message=$(timeout 90 git -c core.hooksPath=/dev/null fetch --quiet --no-tags --no-recurse-submodules \
+        "$SOURCE_URL" refs/heads/main 2>&1) && message="" && break
+    sleep "$attempt"
+done
+[[ -z "$message" ]] || fail "Download failed: $(short <<< "$message")"
+g cat-file -e "$TARGET^{commit}" 2>/dev/null && g merge-base --is-ancestor "$TARGET" FETCH_HEAD ||
+    fail "The requested version is not in $SOURCE."
+[[ -z "$(g ls-tree "$TARGET" data logs)" ]] || fail "The requested version would overwrite saved server data."
+
+stamp=$(date -u +%Y%m%d-%H%M%S)
+backup="before-update-$stamp"
+# Nothing of the user is lost: changed files go to a stash, own commits to a branch.
+if [[ -n "$(g status --porcelain --untracked-files=normal)" ]]; then
+    g -c user.name=G2Ray -c user.email=g2ray@localhost stash push --quiet --include-untracked -m "$backup" ||
+        fail "Changed files could not be saved."
+    printf 'stash=%s\n' "$backup"
+fi
+if ! g merge-base --is-ancestor "$before" "$TARGET"; then
+    g branch "$backup" "$before" || fail "Own commits could not be saved."
+    printf 'backup=%s\n' "$backup"
+fi
+if [[ "$before" != "$TARGET" ]]; then
+    need=restart
+    g diff --quiet "$before" "$TARGET" -- .devcontainer || need=rebuild
+    [[ "$(cat "$PENDING" 2>/dev/null)" == "$started rebuild" ]] && need=rebuild
+    printf '%s %s\n' "$started" "$need" > "$PENDING" || fail "The Codespace's disk is not writable."
+fi
+if [[ "$before" != "$TARGET" || "$(g symbolic-ref --quiet --short HEAD)" != main ]]; then
+    g checkout --quiet -B main "$TARGET" || fail "The new version could not be checked out."
+fi
+[[ "$(g rev-parse --verify HEAD)" == "$TARGET" && -z "$(g status --porcelain --untracked-files=no)" ]] ||
+    fail "The new version could not be verified."
+
+# The Codespace's own token may write to its repository, so the app needs no such permission.
+# A refused push leaves the server updated all the same.
+update_repository() {
+    local old
+    old=$(timeout 30 git ls-remote --exit-code origin refs/heads/main 2>&1) || { printf 'failed: %s' "$(short <<< "$old")"; return; }
+    old=${old%%[[:space:]]*}
+    [[ "$old" != "$TARGET" ]] || { printf 'current'; return; }
+    g cat-file -e "$old^{commit}" 2>/dev/null || timeout 60 git fetch --quiet --no-tags origin "$old" 2>/dev/null
+    local -a push=("$TARGET:refs/heads/main")
+    if ! g merge-base --is-ancestor "$old" "$TARGET" 2>/dev/null; then
+        push=("$old:refs/heads/$backup" "+$TARGET:refs/heads/main")
+    fi
+    if old=$(timeout 90 git -c core.hooksPath=/dev/null push --quiet --atomic \
+        "--force-with-lease=refs/heads/main:$old" origin "${push[@]}" 2>&1); then
+        printf 'updated'
+    else
+        printf 'failed: %s' "$(short <<< "$old")"
+    fi
+}
+printf 'repository=%s\n' "$(update_repository)"
+g fetch --quiet origin main 2>/dev/null || true
+g branch --quiet --set-upstream-to=origin/main main 2>/dev/null || true
+
+image=$(image_state)
+printf 'checkout=%s\nimage=%s\n' "$TARGET" "${image:-unknown}"
+pending=$(cat "$PENDING" 2>/dev/null)
+if [[ "$image" != matches || "$pending" == "$started rebuild" ]]; then exit 42; fi
+if [[ "$pending" == "$started restart" ]]; then exit 10; fi
+rm -f "$PENDING"
+exit 0

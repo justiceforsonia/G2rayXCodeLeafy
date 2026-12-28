@@ -15,6 +15,7 @@ import android.os.Build
 import android.widget.Toast
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -26,11 +27,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.g2ray.client.R
 import com.g2ray.client.model.*
 import com.g2ray.client.vpn.DiagnosticEvents
+import com.g2ray.client.vpn.LOCAL_PROXY_PORTS
 import com.g2ray.client.vpn.VpnTileService
 
 @Composable
@@ -78,6 +81,28 @@ private fun QuickConnectionCheck(connected: Boolean, vm: G2RayViewModel) {
     }
 }
 
+@Composable
+private fun LocalProxySetting(vm: G2RayViewModel, enabled: Boolean, connected: Boolean) {
+    val (wanted, port) = vm.localProxy.collectAsStateWithLifecycle().value
+    val openPort by VpnStateRepository.localProxyPort.collectAsStateWithLifecycle()
+    SettingSwitch("Local proxy for other apps", wanted, enabled, FeatureHelp.LocalProxy) { vm.setLocalProxy(it, port) }
+    if (!wanted) return
+    var text by rememberSaveable(port) { mutableStateOf(port.toString()) }
+    val typed = text.toIntOrNull()?.takeIf { it in LOCAL_PROXY_PORTS }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(value = text, onValueChange = { text = it.filter(Char::isDigit).take(5) }, enabled = enabled,
+            singleLine = true, isError = typed == null, label = { Text("Port") }, modifier = Modifier.weight(1f),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            supportingText = { Text(if (typed == null) "From ${LOCAL_PROXY_PORTS.first} to ${LOCAL_PROXY_PORTS.last}" else "SOCKS5 or HTTP, server 127.0.0.1, no password") })
+        Button(enabled = enabled && typed != null && typed != port, onClick = { typed?.let { vm.setLocalProxy(true, it) } }) { Text("Save") }
+    }
+    if (connected) Text(
+        if (openPort != null) "Open now at 127.0.0.1:$openPort"
+        else "Port $port is used by another app, so the VPN runs without it. Disconnect and choose another port.",
+        color = if (openPort != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+        style = MaterialTheme.typography.bodySmall)
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ConnectionSettingsScreen(vm: G2RayViewModel, onBack: () -> Unit) {
@@ -112,6 +137,7 @@ internal fun ConnectionSettingsScreen(vm: G2RayViewModel, onBack: () -> Unit) {
             SettingSwitch("DPI compatibility", dpi, enabled, FeatureHelp.Dpi, vm::setDpiCompatibilityEnabled)
             SettingSwitch("Auto-optimize routes", optimize, enabled, FeatureHelp.Optimize, vm::setAutoRouteOptimizationEnabled)
             SettingSwitch("Same-Codespace failover", failover, enabled, FeatureHelp.Failover, vm::setSeamlessFailoverEnabled)
+            LocalProxySetting(vm, enabled, vpn.tunnelState == TunnelState.Connected)
             HorizontalDivider()
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Quick Settings tile", Modifier.weight(1f))

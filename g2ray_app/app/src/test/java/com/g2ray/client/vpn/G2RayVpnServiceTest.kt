@@ -785,6 +785,21 @@ class G2RayVpnServiceTest {
     }
 
     @Test
+    fun aBackupWhoseDownloadJustFailedIsUsedLast() {
+        val now = System.currentTimeMillis()
+        val stalled = storedProfile("stalled", "20.0.0.1", 30).copy(
+            lastThroughputTestedAt = now, lastThroughputNetworkKey = "test-network",
+            lastThroughputError = "download timeout")
+        val working = storedProfile("working", "20.0.0.2", 240)
+        fun order(rows: List<StoredG2RayProfile>, time: Long = now) = G2RayVpnService.selectAlternativeProfiles(
+            rows, "account", "vless://current", 2, networkKey = "test-network", nowMs = time).map { it.id }
+        assertEquals(listOf("working", "stalled"), order(listOf(stalled, working)))
+        assertEquals(listOf("stalled"), order(listOf(stalled)))
+        assertEquals(listOf("stalled", "working"), order(listOf(stalled, working), now + DOWNLOAD_FAILURE_COOLDOWN_MS + 1))
+        assertEquals(listOf("stalled", "working"), order(listOf(stalled.copy(lastThroughputNetworkKey = "other"), working)))
+    }
+
+    @Test
     fun backupSelectionTriesDifferentEdgeAddressesBeforeTransportVariants() {
         val currentRawUri = "vless://current@20.0.0.9:443"
         val selected = G2RayVpnService.selectAlternativeProfiles(

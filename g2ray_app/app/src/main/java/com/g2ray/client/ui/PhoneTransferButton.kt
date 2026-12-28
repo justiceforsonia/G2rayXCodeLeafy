@@ -9,6 +9,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Phonelink
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material3.*
@@ -23,8 +24,11 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.g2ray.client.data.DirectTransfer
 import com.g2ray.client.data.PhoneTransfer
 import com.g2ray.client.data.PortableSetup
+import com.g2ray.client.data.counted
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.CancellationException
@@ -33,26 +37,45 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun PhoneTransferButton(vm: G2RayViewModel, exporting: Boolean) {
+internal fun SendSetupButton(vm: G2RayViewModel) {
     var open by remember { mutableStateOf(false) }
     OutlinedButton(onClick = { open = true }) {
         Icon(Icons.Default.Phonelink, contentDescription = null)
         Spacer(Modifier.width(8.dp))
-        Text(if (exporting) "Transfer to another phone" else "Restore from another phone")
+        Text("Send to another G2Ray")
     }
-    if (open) TransferDialog(vm, exporting) { open = false }
+    if (open) SendDialog(vm) { open = false }
 }
 
 @Composable
-private fun TransferDialog(vm: G2RayViewModel, exporting: Boolean, close: () -> Unit) {
+internal fun ReceiveSetupButton(vm: G2RayViewModel) {
+    var open by remember { mutableStateOf(false) }
+    OutlinedButton(onClick = { open = true }) {
+        Icon(Icons.Default.Download, contentDescription = null)
+        Spacer(Modifier.width(8.dp))
+        Text("Receive from another G2Ray")
+    }
+    if (open) ReceiveDialog(vm) { open = false }
+}
+
+// The dialogs show credentials: no screenshots, saveable state or clipboard.
+private val secureDialog = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false)
+
+@Composable
+private fun SendDialog(vm: G2RayViewModel, close: () -> Unit) {
     val resolver = LocalContext.current.contentResolver
     val scope = rememberCoroutineScope()
-    // No saveable state, clipboard or external intents containing the transfer key.
-    var code by remember { mutableStateOf("") }
-    var file by remember { mutableStateOf<Uri?>(null) }
-    var preview by remember { mutableStateOf<PortableSetup?>(null) }
+    val offer by vm.transferOffer.collectAsStateWithLifecycle()
+    var opened by remember { mutableStateOf(false) }
+    var fileCode by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    val failed = "The setup could not be read. Check the saved configs."
+    LaunchedEffect(Unit) {
+        try { vm.openTransfer(); opened = true }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { error = failed }
+    }
     val save = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
@@ -60,7 +83,7 @@ private fun TransferDialog(vm: G2RayViewModel, exporting: Boolean, close: () -> 
         busy = true
         scope.launch {
             try {
-                code = withContext(Dispatchers.IO) {
+                fileCode = withContext(Dispatchers.IO) {
                     require(uri.scheme == "content")
                     val setup = vm.repository.transferSnapshot()
                     requireNotNull(resolver.openOutputStream(uri, "wt")).use { PhoneTransfer.write(setup, it) }
@@ -74,113 +97,192 @@ private fun TransferDialog(vm: G2RayViewModel, exporting: Boolean, close: () -> 
             }
         }
     }
-    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            file = uri
-            error = null
-        }
+    fun finish() {
+        vm.closeTransfer()
+        close()
     }
-    val scan = rememberLauncherForActivityResult(ScanContract()) { result ->
-        result.contents?.let {
-            if (it.length in 32..64 && it.matches(Regex("[A-Za-z2-9-]+"))) {
-                code = it
+    AlertDialog(
+        properties = secureDialog,
+        onDismissRequest = { if (!busy && fileCode.isEmpty()) finish() },
+        title = { Text(if (fileCode.isNotEmpty()) "File code" else "Send everything") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                val current = offer
+                when {
+                    fileCode.isNotEmpty() -> {
+                        Text("File saved. In the other G2Ray tap Receive, open the file and scan or type this code. It disappears when you close.")
+                        QrImage(fileCode)
+                        Text(fileCode.split("-").chunked(4).joinToString("\n") { it.joinToString("-") },
+                            fontFamily = FontFamily.Monospace, modifier = Modifier.align(Alignment.CenterHorizontally))
+                    }
+                    current != null -> {
+                        Text("On this phone, for example in the work profile: open the other G2Ray, tap Receive and type")
+                        Text("${current.code.take(3)} ${current.code.drop(3)}", style = MaterialTheme.typography.displaySmall,
+                            fontFamily = FontFamily.Monospace, modifier = Modifier.align(Alignment.CenterHorizontally))
+                        if (current.link != null) {
+                            Text("On another phone in the same Wi-Fi or hotspot: tap Receive and scan")
+                            QrImage(current.link)
+                        } else Text("To send to another phone, connect both to the same Wi-Fi or hotspot first.",
+                            style = MaterialTheme.typography.bodySmall)
+                        Text(if (current.sent > 0) "Sent." else "Waiting for the other G2Ray...",
+                            color = MaterialTheme.colorScheme.primary)
+                        Text("Sends all accounts, configs, GitHub tokens, pairings and settings.",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    opened -> Text("Closed. Open it again to send.")
+                }
+                if (busy || (!opened && error == null)) LinearProgressIndicator(Modifier.fillMaxWidth())
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        dismissButton = {
+            if (fileCode.isEmpty()) TextButton(enabled = !busy, onClick = {
                 error = null
-            } else error = "Not a transfer code."
-        }
-    }
+                try { save.launch("G2Ray-${System.currentTimeMillis()}.g2raybackup") }
+                catch (_: Exception) { error = "File picker unavailable." }
+            }) { Text("Save as file") }
+        },
+        confirmButton = { Button(enabled = !busy, onClick = ::finish) { Text("Done") } }
+    )
+}
 
-    fun review(uri: Uri) {
+@Composable
+private fun ColumnScope.QrImage(text: String) {
+    val qr = remember(text) { encodeConfigQr(text, 384).asImageBitmap() }
+    Image(qr, contentDescription = "Transfer QR", modifier = Modifier.align(Alignment.CenterHorizontally).size(188.dp))
+}
+
+@Composable
+private fun ReceiveDialog(vm: G2RayViewModel, close: () -> Unit) {
+    val resolver = LocalContext.current.contentResolver
+    val scope = rememberCoroutineScope()
+    var code by remember { mutableStateOf("") }
+    var file by remember { mutableStateOf<Uri?>(null) }
+    var preview by remember { mutableStateOf<PortableSetup?>(null) }
+    var result by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun load(read: suspend () -> PortableSetup) {
         busy = true
         error = null
-        val key = code
         scope.launch {
             try {
-                preview = withContext(Dispatchers.IO) {
-                    require(uri.scheme == "content")
-                    requireNotNull(resolver.openInputStream(uri)).use { PhoneTransfer.read(it, key) }
-                }
+                preview = withContext(Dispatchers.IO) { read() }
                 code = ""
             } catch (e: CancellationException) {
                 throw e
+            } catch (_: DirectTransfer.WrongCode) {
+                code = ""
+                error = "Wrong code. Type the code that the other G2Ray shows now."
+            } catch (_: DirectTransfer.NothingFound) {
+                error = "No sending G2Ray found. Open Settings > Send in the other one and keep it open. " +
+                    "Android 17 can block this between profiles; use a file then."
             } catch (_: Exception) {
-                error = "Could not open backup. Check the file and transfer code. Nothing was imported."
+                error = "Could not read it. Check the code and the file. Nothing was changed."
             } finally {
                 busy = false
             }
         }
     }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            file = uri
+            code = ""
+            error = null
+        }
+    }
+    val scan = rememberLauncherForActivityResult(ScanContract()) { scanned ->
+        scanned.contents?.let {
+            when {
+                file == null && DirectTransfer.parseLink(it) != null -> load { vm.receiveTransfer(it) }
+                file != null && it.length in 32..64 && it.matches(Regex("[A-Za-z2-9-]+")) -> code = it
+                else -> error = "Not a transfer code."
+            }
+        }
+    }
+    fun openScanner() {
+        try {
+            scan.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                .setPrompt("Scan the code of the other G2Ray").setBeepEnabled(false).setOrientationLocked(false))
+        } catch (_: Exception) { error = "Scanner unavailable. Type the code." }
+    }
+    fun openFile(uri: Uri, key: String) = load {
+        require(uri.scheme == "content")
+        requireNotNull(resolver.openInputStream(uri)).use { PhoneTransfer.read(it, key) }
+    }
 
     val setup = preview
-    val saved = exporting && code.isNotEmpty()
     AlertDialog(
-        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
-        onDismissRequest = { if (!busy && !saved) close() },
+        properties = secureDialog,
+        onDismissRequest = { if (!busy) close() },
         title = { Text(when {
-            saved -> "Transfer code"
-            exporting -> "Transfer phone setup"
-            setup != null -> "Review setup"
-            else -> "Restore phone setup"
+            result != null -> "Received"
+            setup != null -> "Add everything?"
+            else -> "Receive from another G2Ray"
         }) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 when {
-                    saved -> {
-                        Text("File saved. On the new phone, open the backup and scan this code. Keep them separate. This code disappears when you close.")
-                        val qr = remember(code) { encodeConfigQr(code, 384).asImageBitmap() }
-                        Image(qr, contentDescription = "Transfer code QR", modifier = Modifier
-                            .align(Alignment.CenterHorizontally).size(188.dp))
-                        Text(code.split("-").chunked(4).joinToString("\n") { it.joinToString("-") },
-                            fontFamily = FontFamily.Monospace, modifier = Modifier.align(Alignment.CenterHorizontally))
-                    }
-                    exporting -> Text("The encrypted file includes all accounts, VPN profiles, GitHub tokens, pairing keys and routing. Anyone with the file and its code can use your credentials. Save it privately and send only the file to your new phone.")
+                    result != null -> Text(result.orEmpty())
                     setup != null -> {
-                        val policy = setup.settings.routingPolicy
-                        Text("${setup.accounts.size} accounts, ${setup.profiles.size} configs, ${setup.keys.size} API keys, ${setup.bindings.size} sync pairings.")
-                        Text("Routing: ${policy.activeRules.size} active rules, ${policy.bypassDomains.size} bypass domains, ${policy.excludedPackages.size} excluded apps. Iran bypass: ${if (policy.bypassIranianDomains) "on" else "off"}.")
-                        Text("Only restore a file you created. Includes saved credentials and sync settings. Review bypass rules before connecting.")
+                        Text("${counted(setup.accounts.size, "Codespace")}, ${counted(setup.profiles.size, "config")}, " +
+                            "${counted(setup.keys.size, "saved token")}.")
+                        Text(if (vm.accounts.value.isEmpty()) "This G2Ray becomes a copy, including the settings."
+                            else "New ones are added. What is already saved here stays, and so do this app's settings.")
                     }
-                    else -> {
-                        Text("Choose your .g2raybackup file. Restore requires an empty app with default settings.")
-                        OutlinedButton(enabled = !busy, onClick = {
-                            try { pick.launch(arrayOf("*/*")) }
-                            catch (_: Exception) { error = "File picker unavailable." }
-                        }) { Text(if (file == null) "Choose file" else "File selected · Change") }
+                    file != null -> {
+                        Text("File selected. Type or scan its code.")
                         OutlinedTextField(value = code, onValueChange = { if (it.length <= 64) code = it },
-                            enabled = !busy, singleLine = true, label = { Text("Transfer code") },
+                            enabled = !busy, singleLine = true, label = { Text("File code") },
                             visualTransformation = PasswordVisualTransformation(),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                            trailingIcon = {
-                                IconButton(enabled = !busy, onClick = {
-                                    try {
-                                        scan.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                                            .setPrompt("Scan transfer code").setBeepEnabled(false).setOrientationLocked(false))
-                                    } catch (_: Exception) { error = "Scanner unavailable. Enter the code manually." }
-                                }) { Icon(Icons.Default.QrCodeScanner, "Scan transfer code") }
-                            })
+                            trailingIcon = { IconButton(enabled = !busy, onClick = ::openScanner) {
+                                Icon(Icons.Default.QrCodeScanner, "Scan file code")
+                            } })
+                    }
+                    else -> {
+                        Text("In the other G2Ray open Settings and tap Send. On this phone, for example from the main to the work profile, type the 6 digits it shows:")
+                        OutlinedTextField(value = code, enabled = !busy, singleLine = true, label = { Text("6 digits") },
+                            onValueChange = { typed ->
+                                val digits = typed.filter(Char::isDigit).take(6)
+                                // Every wrong code counts, so the same one must not be sent twice.
+                                if (digits != code) {
+                                    code = digits
+                                    if (digits.length == 6) load { vm.receiveTransfer(digits) }
+                                }
+                            },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                        OutlinedButton(enabled = !busy, onClick = ::openScanner) {
+                            Icon(Icons.Default.QrCodeScanner, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Scan from another phone")
+                        }
+                        TextButton(enabled = !busy, onClick = {
+                            try { pick.launch(arrayOf("*/*")) } catch (_: Exception) { error = "File picker unavailable." }
+                        }) { Text("Open a backup file") }
                     }
                 }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         },
-        dismissButton = { if (!saved) TextButton(enabled = !busy, onClick = close) { Text("Cancel") } },
+        dismissButton = { if (result == null) TextButton(enabled = !busy, onClick = close) { Text("Cancel") } },
         confirmButton = {
+            val selected = file
             when {
-                saved -> Button(onClick = close) { Text("Done") }
-                exporting -> Button(enabled = !busy, onClick = {
-                    error = null
-                    try { save.launch("G2Ray-${System.currentTimeMillis()}.g2raybackup") }
-                    catch (_: Exception) { error = "File picker unavailable." }
-                }) { Text("Save encrypted file") }
+                result != null -> Button(onClick = close) { Text("Done") }
                 setup != null -> Button(enabled = !busy, onClick = {
                     busy = true
-                    vm.restorePhoneSetup(setup) { success ->
+                    error = null
+                    vm.restorePhoneSetup(setup) { outcome ->
                         busy = false
-                        if (success) close() else error = "Restore failed. Check that VPN is stopped and this app is empty with default settings."
+                        outcome.onSuccess {
+                            result = it.summary
+                        }.onFailure { error = "Nothing was changed. Disconnect the VPN in this app and try again." }
                     }
-                }) { Text("Restore") }
-                else -> Button(enabled = file != null && code.isNotBlank() && !busy,
-                    onClick = { file?.let(::review) }) { Text("Review") }
+                }) { Text("Add everything") }
+                selected != null -> Button(enabled = code.isNotBlank() && !busy, onClick = { openFile(selected, code) }) { Text("Open") }
             }
         }
     )

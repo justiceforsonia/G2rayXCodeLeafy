@@ -3,6 +3,8 @@ package com.g2ray.client.ui
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -15,12 +17,13 @@ import com.g2ray.client.network.CodespaceWakeOutcome
 import com.g2ray.client.network.CodespaceWakePhase
 import com.g2ray.client.network.CodespaceWakeRequest
 import com.g2ray.client.network.GitHubCodespaceCoordinator
+import com.g2ray.client.data.DirectTransfer
+import com.g2ray.client.data.PortableSetup
+import com.g2ray.client.data.TransferOutcome
+import com.g2ray.client.data.TransferService
 import com.g2ray.client.network.GitHubNetwork
-import com.g2ray.client.network.GitHubMobileUpdates
-import com.g2ray.client.network.MobileUpdateRepository
-import com.g2ray.client.network.MobileUpdateResult
-import com.g2ray.client.network.MobileVersionResult
-import com.g2ray.client.network.MobileVersionStatus
+import com.g2ray.client.update.CodespaceUpdateService
+import com.g2ray.client.update.UpdateTarget
 import com.g2ray.client.network.DiscoveredRouteCandidate
 import com.g2ray.client.network.EdgeDistance
 import com.g2ray.client.network.WarmDelay
@@ -197,6 +200,9 @@ class G2RayViewModel internal constructor(
         initialSettings.seamlessFailoverEnabled
     )
     val seamlessFailoverEnabled: StateFlow<Boolean> = _seamlessFailoverEnabled.asStateFlow()
+    private val _localProxy = MutableStateFlow(initialSettings.localProxyEnabled to initialSettings.localProxyPort)
+    /** Whether the local proxy is wanted, and its port. */
+    val localProxy: StateFlow<Pair<Boolean, Int>> = _localProxy.asStateFlow()
     private val _standbyAccountId = MutableStateFlow(initialSettings.standbyAccountId)
     val standbyAccountId: StateFlow<String?> = _standbyAccountId.asStateFlow()
     private val _routingPolicy = MutableStateFlow(initialSettings.routingPolicy)
@@ -304,12 +310,6 @@ class G2RayViewModel internal constructor(
     }
     private val codespaceWakeCoordinator by lazy {
         CodespaceWakeCoordinator(workerCoordinator, githubCoordinator)
-    }
-    private val mobileUpdates by lazy {
-        GitHubMobileUpdates(
-            GitHubNetwork.createMobileUpdatesApiService(SocketProtector::protectControlPlane, SocketProtector::lookupControlPlane),
-            requireNotNull(MobileUpdateRepository.parse(BuildConfig.PROJECT_RELEASE_REPOSITORY))
-        )
     }
     private val routeCandidateDiscovery by lazy { newRouteDiscovery() }
 
@@ -945,6 +945,7 @@ class G2RayViewModel internal constructor(
         _dpiCompatibilityEnabled.value = settings.dpiCompatibilityEnabled
         _autoRouteOptimizationEnabled.value = settings.autoRouteOptimizationEnabled
         _seamlessFailoverEnabled.value = settings.seamlessFailoverEnabled
+        _localProxy.value = settings.localProxyEnabled to settings.localProxyPort
         _standbyAccountId.value = settings.standbyAccountId
         _routingPolicy.value = settings.routingPolicy
         _diagnosticsEnabled.value = settings.diagnosticsEnabled
@@ -952,9 +953,33 @@ class G2RayViewModel internal constructor(
         _preferenceLoadError.value = null
     }
 
-    internal fun restorePhoneSetup(setup: com.g2ray.client.data.PortableSetup, complete: (Boolean) -> Unit) {
+    private val directSender get() = getApplication<G2RayApplication>().directSender
+    internal val transferOffer get() = directSender.offer
+
+    internal suspend fun openTransfer() {
+        withContext(Dispatchers.IO) { directSender.open(repository.transferSnapshot()) }
+        TransferService.show(getApplication())
+    }
+
+    internal fun closeTransfer() = directSender.close()
+
+    /** @param code six digits from this phone, or the scanned text of another one */
+    internal fun receiveTransfer(code: String): PortableSetup {
+        if (code.all(Char::isDigit)) return DirectTransfer.receiveOnThisPhone(code)
+        // With another VPN active, only a socket of the Wi-Fi itself reaches the other phone.
+        val connectivity = getApplication<Application>().getSystemService(ConnectivityManager::class.java)
+        @Suppress("DEPRECATION")
+        val wifi = connectivity.allNetworks.filter {
+            val transports = connectivity.getNetworkCapabilities(it)
+            transports?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
+                !transports.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        }
+        return DirectTransfer.receiveFromLink(code, wifi.map { network -> { network.socketFactory.createSocket() } } + { java.net.Socket() })
+    }
+
+    internal fun restorePhoneSetup(setup: PortableSetup, complete: (Result<TransferOutcome>) -> Unit) {
         if (!configurationMutationAllowedNow() || _isReloadingSavedData.value) {
-            complete(false)
+            complete(Result.failure(IllegalStateException("VPN is active")))
             return
         }
         launchConfigurationMutation("restore phone setup", mutation = {
@@ -964,14 +989,14 @@ class G2RayViewModel internal constructor(
                 throw e
             } catch (_: Exception) {
                 // Parser exceptions can include fields from the encrypted file.
-                error("Could not restore. A fresh installation with default settings is required.")
+                error("Could not add the received setup. Nothing was changed.")
             }
         }) { result ->
             result.onSuccess {
-                publishSettings(it)
-                _statusMessage.value = "Phone setup restored. Review routing before connecting."
+                publishSettings(it.settings)
+                _statusMessage.value = it.summary
             }
-            complete(result.isSuccess)
+            complete(result)
         }
     }
 
@@ -1061,32 +1086,20 @@ class G2RayViewModel internal constructor(
         return repository.enabledApiKey(accountId, ApiKeyKind.GITHUB_TOKEN)
     }
 
-    internal suspend fun checkProjectVersions(accountId: String, publisherAccountId: String? = null): MobileVersionResult {
-        val name = accounts.value.firstOrNull { it.id == accountId }?.codespaceName?.trim().orEmpty()
-        val token = githubTokenFor(accountId)?.encryptedValue.orEmpty()
-        val sourceToken = publisherAccountId?.let(::githubTokenFor)?.encryptedValue ?: token
-        return mobileUpdates.check(name, token, sourceToken)
+    internal val codespaceUpdater get() = getApplication<G2RayApplication>().codespaceUpdater
+
+    /** Every saved Codespace that has a name and a GitHub token, the newest first. */
+    internal fun updateTargets(): List<UpdateTarget> = G2RayAccount.newestFirst(accounts.value).mapNotNull { account ->
+        val name = account.codespaceName?.trim().orEmpty()
+        val token = githubTokenFor(account.id)?.encryptedValue?.trim().orEmpty()
+        if (name.isEmpty() || token.isEmpty()) null else UpdateTarget(account.id, account.displayName, name, token)
     }
 
-    internal suspend fun requestProjectUpdate(
-        accountId: String,
-        publisherAccountId: String?,
-        status: MobileVersionStatus
-    ): MobileUpdateResult {
-        val name = accounts.value.firstOrNull { it.id == accountId }?.codespaceName?.trim()
-        if (name != status.codespace) return MobileUpdateResult.Rejected("The saved Codespace changed. Recheck versions.")
-        // Re-resolve the repository using the current saved account before a write.
-        val token = githubTokenFor(accountId)?.encryptedValue.orEmpty()
-        val publisherToken = publisherAccountId?.let(::githubTokenFor)?.encryptedValue ?: token
-        val now = (mobileUpdates.check(status.codespace, token, publisherToken) as? MobileVersionResult.Checked)?.status
-            ?: return MobileUpdateResult.Rejected("GitHub status could not be rechecked.")
-        if (!now.repo.matches(status.repo) || now.repositoryHead != status.repositoryHead ||
-            now.reviewedHead != status.reviewedHead || !now.canRequestUpdate ||
-            accounts.value.firstOrNull { it.id == accountId }?.codespaceName?.trim() != status.codespace ||
-            githubTokenFor(accountId)?.encryptedValue != token ||
-            (publisherAccountId?.let(::githubTokenFor)?.encryptedValue ?: token) != publisherToken
-        ) return MobileUpdateResult.Rejected("The account or version changed. Recheck before updating.")
-        return mobileUpdates.request(now, token)
+    internal fun updateCodespaces(accountId: String? = null) {
+        if (!requireSavedData()) return
+        val targets = updateTargets().filter { accountId == null || it.accountId == accountId }
+        // One Codespace that was chosen by hand is always looked at again.
+        if (codespaceUpdater.start(targets, recheck = accountId != null)) CodespaceUpdateService.show(getApplication())
     }
 
     private fun wakeRequestFor(account: G2RayAccount): CodespaceWakeRequest {
@@ -1507,6 +1520,23 @@ class G2RayViewModel internal constructor(
             }
             result.onFailure {
                 _statusMessage.value = "Could not save seamless failover: ${it.localizedMessage ?: it.javaClass.simpleName}"
+            }
+        }
+    }
+
+    fun setLocalProxy(enabled: Boolean, port: Int) {
+        if (!configurationMutationAllowedNow()) {
+            _statusMessage.value = "Stop VPN before changing the local proxy."
+            return
+        }
+        launchConfigurationMutation(
+            operation = "save the local proxy",
+            mutation = { vpnEnginePreferences.setLocalProxy(enabled, port) }
+        ) { result ->
+            result.onSuccess {
+                _localProxy.value = enabled to port
+                _statusMessage.value = if (enabled) "Local proxy 127.0.0.1:$port opens with the next VPN connection."
+                    else "Local proxy disabled."
             }
         }
     }

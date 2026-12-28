@@ -27,3 +27,10 @@ metadata can remain as the pinned rebuild reference. APK packaging still
 requires the matching AAR. The binary itself is
 ignored by git because it is large and should be rebuilt or supplied from a
 trusted release process.
+
+# Update helper
+
+`remote/<abi>/libg2ray_remote.so` is the small program with which the app works
+inside a Codespace (**Settings > Update all Codespaces**). Build it with
+[`scripts/build-remote-helper.sh`](../../scripts/build-remote-helper.sh). APK
+builds require it to match `remote.properties`; unit tests do not.

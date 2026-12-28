@@ -3,6 +3,7 @@ import com.g2ray.gradle.VerifyHevBundleTask
 import com.g2ray.gradle.VerifyLibXrayBuildContractTask
 import com.g2ray.gradle.VerifyLibXrayBundleTask
 import com.g2ray.gradle.VerifyPersistedJsonSchemaTask
+import com.g2ray.gradle.VerifyRemoteHelperTask
 import com.android.build.api.artifact.SingleArtifact
 
 plugins {
@@ -24,6 +25,7 @@ val libXrayXhttpLifecyclePatch = rootProject.file("scripts/patches/xray-xhttp-li
 val libXrayResponsivenessPatch = rootProject.file("scripts/patches/xray-responsiveness-5ca.patch")
 val hevMetadataFile = file("libs/hev.properties")
 val hevJniLibsDirectory = file("src/main/jniLibs")
+val remoteHelperDirectory = file("libs/remote")
 val releaseKeystorePath = System.getenv("G2RAY_RELEASE_KEYSTORE")?.trim().orEmpty()
 val releaseStorePassword = System.getenv("G2RAY_RELEASE_STORE_PASSWORD")?.trim().orEmpty()
 val releaseKeyAlias = System.getenv("G2RAY_RELEASE_KEY_ALIAS")?.trim().orEmpty()
@@ -81,8 +83,8 @@ android {
     applicationId = "com.g2ray.client"
     minSdk = 24
     targetSdk = 36
-        versionCode = 8
-        versionName = "1.2.5"
+        versionCode = 9
+        versionName = "1.2.6"
         buildConfigField("String", "PROJECT_SOURCE_REVISION", "\"$buildRevision\"")
         buildConfigField("String", "PROJECT_RELEASE_REPOSITORY", "\"$releaseRepository\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -106,6 +108,9 @@ android {
         compose = true
         buildConfig = true
   }
+    // Android runs a bundled program only if it was unpacked next to the native libraries.
+    packaging { jniLibs { useLegacyPackaging = true } }
+    sourceSets.getByName("main") { jniLibs.directories.add(remoteHelperDirectory.path) }
 }
 
 dependencies {
@@ -208,6 +213,14 @@ val verifyHevBundle = tasks.register<VerifyHevBundleTask>("verifyHevBundle") {
     metadataFile.set(hevMetadataFile)
 }
 
+val verifyRemoteHelper = tasks.register<VerifyRemoteHelperTask>("verifyRemoteHelper") {
+    group = "verification"
+    description = "Requires the Codespace update helper built from exactly the current sources."
+    helperDirectory.set(remoteHelperDirectory)
+    metadataFile.set(file("libs/remote.properties"))
+    sourceDirectory.set(rootProject.file("scripts/remote-helper"))
+}
+
 val verifyReleasePersistenceSchema = tasks.register<VerifyPersistedJsonSchemaTask>("verifyReleasePersistenceSchema") {
     group = "verification"
     description = "Checks that R8 preserves the reflection-based saved account/profile JSON schema."
@@ -225,15 +238,15 @@ androidComponents.onVariants(androidComponents.selector().withBuildType("release
 tasks.register("assembleFunctionalDebug") {
     group = "build"
     description = "Builds a debug APK only after verifying that the functional VPN core is bundled."
-    dependsOn(verifyBundledCore, verifyHevBundle, verifyLibXrayBuildContract, "assembleDebug")
+    dependsOn(verifyBundledCore, verifyHevBundle, verifyRemoteHelper, verifyLibXrayBuildContract, "assembleDebug")
 }
 
 tasks.matching { it.name == "assembleDebug" }.configureEach {
-    dependsOn(verifyBundledCore, verifyHevBundle, verifyLibXrayBuildContract)
+    dependsOn(verifyBundledCore, verifyHevBundle, verifyRemoteHelper, verifyLibXrayBuildContract)
 }
 
 tasks.matching { it.name == "packageDebug" }.configureEach {
-    dependsOn(verifyBundledCore, verifyHevBundle, verifyLibXrayBuildContract)
+    dependsOn(verifyBundledCore, verifyHevBundle, verifyRemoteHelper, verifyLibXrayBuildContract)
 }
 
 tasks.named("check") {
@@ -256,5 +269,5 @@ val verifyReleaseSigning = tasks.register("verifyReleaseSigning") {
 tasks.matching {
     it.name in setOf("assembleRelease", "bundleRelease", "packageRelease", "signReleaseBundle")
 }.configureEach {
-    dependsOn(verifyReleaseSigning, verifyBundledCore, verifyHevBundle, verifyLibXrayBuildContract, verifyReleasePersistenceSchema)
+    dependsOn(verifyReleaseSigning, verifyBundledCore, verifyHevBundle, verifyRemoteHelper, verifyLibXrayBuildContract, verifyReleasePersistenceSchema)
 }

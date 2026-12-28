@@ -11,3 +11,4 @@ captures/
 .env
 debug.keystore
 app/libs/libXray.aar
+app/libs/remote/
