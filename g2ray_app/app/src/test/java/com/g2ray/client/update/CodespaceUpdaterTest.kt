@@ -159,6 +159,17 @@ class CodespaceUpdaterTest {
     }
 
     @Test
+    fun somebodyElsesRepositoryIsLeftAloneAndNotTriedAgain() = runTest {
+        val foreign = RemoteResult(0, mapOf("before" to old, "repository" to "foreign: other-owner"))
+        val world = World(this, running = true, foreign, verified)
+        world.updater.start(listOf(world.target), recheck = false)
+        advanceUntilIdle()
+        assertEquals(UpdateStep.Done, world.status.step)
+        assertTrue(world.status.message, world.status.message.contains("belongs to other-owner"))
+        assertEquals(newest, world.updater.verifiedVersion("space"))
+    }
+
+    @Test
     fun aCodespaceFoundBrokenLosesItsCheckedMark() = runTest {
         val broken = RemoteResult(0, mapOf("image" to "matches", "engine" to "stopped"))
         val world = World(this, running = true, RemoteResult(0, mapOf("before" to newest)), verified,

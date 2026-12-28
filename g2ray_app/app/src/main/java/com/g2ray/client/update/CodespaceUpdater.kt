@@ -313,6 +313,7 @@ internal class CodespaceUpdater(
             append(if (before == version.commit) "Runs the newest version (${version.short})."
                 else "Updated from ${before.take(7)} to ${version.short}, server checked.")
             if (repository.startsWith("failed")) append(" Its GitHub repository was not changed (${repository.removePrefix("failed: ")}).")
+            if (repository.startsWith("foreign")) append(" Its GitHub repository belongs to ${repository.removePrefix("foreign: ")} and was left alone.")
             result.values["backup"]?.let { append(" Its own commits are kept in the branch $it.") }
             result.values["stash"]?.let { append(" Its changed files are kept in the Git stash $it.") }
         }

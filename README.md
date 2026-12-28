@@ -282,7 +282,8 @@ The newest version is the newest `main` among the repository in
 it continues the version from which the app was built. A newer version is never
 replaced by an older one, neither in a Codespace nor in a repository. Server data (UUID,
 configs, pairing) stays as it is. Commits that only this account had are kept in
-a `before-update-...` branch, changed files in a Git stash.
+a `before-update-...` branch, changed files in a Git stash. A Codespace that was
+made directly from somebody else's repository leaves that repository alone.
 
 The saved token must be a classic one with the `codespace` permission. The
 Codespace that carries the VPN is skipped: disconnect first. GitHub does not

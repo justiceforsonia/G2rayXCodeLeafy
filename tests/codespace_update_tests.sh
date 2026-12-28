@@ -124,6 +124,19 @@ chmod +x "$TMP/readonly.git/hooks/pre-receive"
 run readonly "$new"
 [[ $code == 10 && "$out" == *'repository=failed'* && "$out" != *ghs_abc* && "$(head_of "$TMP/readonly")" == "$new" ]] ||
     fail "a refused push must not stop the server update or print a token"
+refuse() { # name, owner of the repository, account of the Codespace
+    printf '#!/bin/sh\necho "Permission to %s/project.git denied to %s." >&2\nexit 1\n' "$2" "$3" > "$TMP/$1.git/hooks/pre-receive"
+    chmod +x "$TMP/$1.git/hooks/pre-receive"
+}
+make_space foreign "$old"
+refuse foreign other-owner me
+run foreign "$new"
+[[ $code == 10 && "$out" == *'repository=foreign: other-owner'* && "$(head_of "$TMP/foreign")" == "$new" ]] ||
+    fail "somebody else's repository is not a failed update"
+make_space locked "$old"
+refuse locked Me me
+run locked "$new"
+[[ $code == 10 && "$out" == *'repository=failed'* ]] || fail "the account's own repository must be tried again"
 printf 'PASS: a refused repository update still updates the server\n'
 
 make_space wrong "$old"

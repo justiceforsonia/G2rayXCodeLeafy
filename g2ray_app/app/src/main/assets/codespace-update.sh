@@ -107,6 +107,10 @@ update_repository() {
     if old=$(timeout 90 git -c core.hooksPath=/dev/null push --quiet --atomic \
         "--force-with-lease=refs/heads/main:$old" origin "${push[@]}" 2>&1); then
         printf 'updated'
+    elif [[ "$old" =~ Permission\ to\ ([A-Za-z0-9-]+)/[^[:space:]]+\ denied\ to\ ([A-Za-z0-9-]+) &&
+        "${BASH_REMATCH[1],,}" != "${BASH_REMATCH[2],,}" ]]; then
+        # Made from somebody else's repository. Its owner updates that one.
+        printf 'foreign: %s' "${BASH_REMATCH[1]}"
     else
         printf 'failed: %s' "$(short <<< "$old")"
     fi
