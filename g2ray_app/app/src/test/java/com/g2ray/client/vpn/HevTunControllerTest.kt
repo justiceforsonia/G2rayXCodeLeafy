@@ -17,6 +17,7 @@ class HevTunControllerTest {
         assertTrue(config.contains("udp: 'udp'"))
         assertTrue(config.contains("pipeline: 'true'"))
         assertTrue(config.contains("tcp-read-write-timeout: 300000"))
+        assertTrue("must stay below HEV's 1,024 UDP flows", config.contains("max-session-count: 900"))
     }
 
     @Test

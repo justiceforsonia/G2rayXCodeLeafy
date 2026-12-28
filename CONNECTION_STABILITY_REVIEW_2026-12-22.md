@@ -498,13 +498,18 @@ network layer (Native mode). Each point has a test that failed before the fix:
   added 78 MB. They are now forgotten after 10 to 20 s.
 
 HEV mode removes a finished connection at once and does not have the first problem. It
-had the second one, and another of its own:
+had the second one, and two of its own:
 
 - **Lost name questions in HEV mode.** The core opened a socket on "any free port" for each
   one and also allowed ports to be shared. Linux then gives one port to two sockets, and a
   question can reach the wrong one. On the emulator 32 of 1,500 got no answer, more the more
   names were looked up in the last minute. Everything that waited for such a name hung for
   5 s. Xray has had this since May 2026, also for UDP through the local proxy.
+- **No room for more than 1,024 name questions in a minute.** That is HEV's limit for open
+  UDP flows, and each question keeps one for 60 s. Every further one was dropped until the
+  app restarted the tunnel. HEV now closes the session that was idle for longest once 900
+  are open. 6,000 questions in a row were all answered, while a download and an upload
+  continued without a break.
 
 ## Claims from other reviews that were checked and not applied
 

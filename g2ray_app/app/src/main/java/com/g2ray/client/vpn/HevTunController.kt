@@ -24,6 +24,10 @@ class HevTunController private constructor() {
         // socket that only appears alive instead of reconnecting promptly.
         private const val TCP_READ_WRITE_TIMEOUT_MS = 300_000
         private const val UDP_READ_WRITE_TIMEOUT_MS = 60_000
+        // HEV has room for 1,024 UDP flows and drops every new one after that. Each name
+        // question keeps its flow for a minute, so many pages at once could use them up.
+        // At this number HEV closes the session that was idle for longest instead.
+        private const val MAX_SESSIONS = 900
 
         @Volatile
         private var loadAttempted = false
@@ -128,6 +132,7 @@ class HevTunController private constructor() {
                 appendLine("misc:")
                 appendLine("  tcp-read-write-timeout: $TCP_READ_WRITE_TIMEOUT_MS")
                 appendLine("  udp-read-write-timeout: $UDP_READ_WRITE_TIMEOUT_MS")
+                appendLine("  max-session-count: $MAX_SESSIONS")
                 appendLine("  log-level: warn")
             }
         }
