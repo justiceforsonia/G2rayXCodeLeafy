@@ -23,8 +23,11 @@ import com.g2ray.client.network.GitHubCodespaceResponse
 import com.g2ray.client.network.confirmsStoppedCodespace
 import com.g2ray.client.network.GitHubCodespacesApiService
 import com.g2ray.client.parser.VlessUriParser
+import java.io.Closeable
 import java.lang.reflect.InvocationTargetException
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.time.Duration
 import java.util.concurrent.Executor
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
@@ -59,6 +62,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowSystemClock
 import org.json.JSONObject
 import retrofit2.Response
 
@@ -712,6 +716,237 @@ class G2RayVpnServiceStartupTest {
                 assertEquals(selected.id, repository.activeSelection.value.profileId)
             }
         }
+    }
+
+    /** A running core whose route has just failed, and what the test can see and do. */
+    private class FailedRoute(
+        val bridge: RejectingBridge, val asked: List<String>,
+        val recover: suspend (RouteFailureScope) -> RunningRouteResult, val verify: suspend () -> RunningRouteResult
+    )
+
+    /** The route works when [routeWorks] says so, and the gateways answer when [accept] does. */
+    private suspend fun TestScope.withFailedRoute(
+        gateways: List<String> = listOf("198.51.100.3"),
+        routeWorks: (RejectingBridge) -> Boolean,
+        fullPathWorks: (RejectingBridge) -> Boolean = routeWorks,
+        accept: (asked: List<String>) -> Boolean,
+        onStatusRead: (RejectingBridge) -> Unit = {},
+        check: suspend FailedRoute.() -> Unit
+    ) {
+        var works: () -> Boolean = { true }
+        var pathWorks: () -> Boolean = { true }
+        withRejectedConfigService(RunningRouteProbe {
+            if (works()) RunningRouteResult(true) else RunningRouteResult(false, "No answer", failureScope = RouteFailureScope.XrayRoute)
+        }) { service, tun, bridge ->
+            val profile = timedCodespaceProfile(service, minutesSinceLastUse = 1)
+            val repository = AccountRepository::class.java.cast(
+                (G2RayVpnService::class.java.getDeclaredField("accountRepository\$delegate")
+                    .apply { isAccessible = true }.get(service) as Lazy<*>).value
+            )!!
+            val accountId = repository.accounts.value.single().id
+            for (address in gateways) profile(address, origin = "fixture-space-443.app.github.dev").let {
+                repository.importProfile(accountId, address, it.rawUri, it)
+            }
+            bridge.rejectedAddresses = emptySet()
+            bridge.life = 0L
+            setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                override suspend fun probe() = if (pathWorks()) RunningRouteResult(true) else RunningRouteResult(false, "No answer")
+            })
+            setField(service, "activeProfile", profile)
+            setField(service, "githubCoordinator\$delegate", lazyOf(GitHubCodespaceCoordinator(
+                object : GitHubCodespacesApiService {
+                    override suspend fun getCodespace(codespaceName: String, authorization: String):
+                        Response<GitHubCodespaceResponse> {
+                        onStatusRead(bridge)
+                        return Response.success(GitHubCodespaceResponse(
+                            name = codespaceName, state = "Available", pending_operation = false
+                        ))
+                    }
+
+                    override suspend fun startCodespace(codespaceName: String, authorization: String):
+                        Response<GitHubCodespaceResponse> = error("The server runs, nothing may start it")
+                }
+            )))
+            assertTrue(invokeRoute(service, "startEngineAndVerify", profile, tun, ActiveVpnEngine.XrayNative, 0L, null).success)
+            works = { routeWorks(bridge) }
+            pathWorks = { fullPathWorks(bridge) }
+            val asked = mutableListOf<String>()
+            val answer: suspend (InetSocketAddress, (Closeable) -> Unit) -> Boolean = { gateway, _ ->
+                asked += gateway.hostString
+                accept(asked).also { if (!it) ShadowSystemClock.advanceBy(Duration.ofSeconds(1)) }
+            }
+            setField(service, "gatewayAccepts", answer)
+            FailedRoute(
+                bridge, asked,
+                recover = { scope ->
+                    invokeRoute(
+                        service, "recoverRouteWithWorkerAttempt", profile, tun, 0L, "Full route failed", scope,
+                        WakeRetryCooldown(SystemClock::elapsedRealtime), SystemClock.elapsedRealtime() + 180_000L, false
+                    )
+                },
+                verify = { invokeRoute(service, "verifyRouteAfterTransition") }
+            ).check()
+        }
+    }
+
+    @Test
+    fun aSignalGapKeepsTheCoreAndItsConnections() = runTest {
+        // Unknown is the scope of an automatic retry.
+        for (scope in listOf(RouteFailureScope.XrayRoute, RouteFailureScope.Unknown)) {
+            var signal = false
+            withFailedRoute(routeWorks = { signal }, accept = { asked -> signal = asked.size > 20; signal }) {
+                val result = recover(scope)
+                assertTrue(result.error, result.success)
+                assertEquals("a restart would break every open connection", 1, bridge.starts)
+                assertEquals(setOf("203.0.113.1", "198.51.100.3"), asked.toSet())
+            }
+        }
+    }
+
+    @Test
+    fun checksInsideASignalGapDoNotCount() = runTest {
+        // After a gap the core needs some seconds: the first check on the working line fails too.
+        for ((failing, success) in listOf(1 to true, 2 to false)) {
+            var signal = false
+            var checks = 0
+            withFailedRoute(
+                routeWorks = { signal && checks > failing },
+                fullPathWorks = { if (signal) checks++; signal && checks > failing },
+                accept = { asked -> signal = asked.size > 20; signal }
+            ) {
+                assertEquals("$failing failed checks after the gap", success, verify().success)
+                assertEquals(2, checks)
+                assertEquals(1, bridge.starts)
+            }
+        }
+    }
+
+    @Test
+    fun aDeadServerOnAWorkingLineIsNoticedAsSoonAsBefore() = runTest {
+        var checks = 0
+        withFailedRoute(routeWorks = { false }, fullPathWorks = { checks++; false }, accept = { true }) {
+            val startedAt = testScheduler.currentTime
+            assertEquals(RouteFailureScope.XrayRoute, verify().failureScope)
+            assertEquals(2, checks)
+            assertEquals(1, asked.size)
+            assertEquals(1_500L, testScheduler.currentTime - startedAt)
+        }
+    }
+
+    @Test
+    fun aLineThatReturnsBetweenTwoChecksIsNotABrokenPacketPath() = runTest {
+        for ((failing, checksNeeded) in listOf(1 to 2, 99 to 4)) {
+            var checks = 0
+            withFailedRoute(routeWorks = { true }, fullPathWorks = { ++checks > failing }, accept = { true }) {
+                val result = verify()
+                assertEquals(failing == 1, result.success)
+                if (!result.success) assertEquals(RouteFailureScope.PacketEngine, result.failureScope)
+                assertEquals(checksNeeded, checks)
+                assertEquals(1, bridge.starts)
+            }
+        }
+    }
+
+    @Test
+    fun aDeadRouteOnAWorkingLineIsRepairedAtOnce() = runTest {
+        withFailedRoute(routeWorks = { it.starts > 1 }, accept = { true }) {
+            val startedAt = testScheduler.currentTime
+            val result = recover(RouteFailureScope.XrayRoute)
+            assertTrue(result.error, result.success)
+            assertEquals(2, bridge.starts)
+            assertEquals(1, asked.size)
+            assertTrue(testScheduler.currentTime - startedAt < 1_500L)
+        }
+    }
+
+    @Test
+    fun oneSilentGatewayDoesNotCountAsASignalGap() = runTest {
+        withFailedRoute(routeWorks = { it.starts > 1 }, accept = { it.last() != "203.0.113.1" }) {
+            val result = recover(RouteFailureScope.XrayRoute)
+            assertTrue(result.error, result.success)
+            assertEquals(2, bridge.starts)
+            assertEquals(listOf("203.0.113.1", "198.51.100.3"), asked)
+        }
+        withFailedRoute(gateways = emptyList(), routeWorks = { it.starts > 1 }, accept = { false }) {
+            val result = recover(RouteFailureScope.XrayRoute)
+            assertTrue(result.error, result.success)
+            assertEquals(2, bridge.starts)
+            assertEquals("another gateway is needed to tell them apart", emptyList<String>(), asked)
+        }
+    }
+
+    @Test
+    fun aLongOutageGetsOneRepairAndThenOnlyTheLineCounts() = runTest {
+        var signal = false
+        var statusReads = 0
+        withFailedRoute(
+            gateways = listOf("198.51.100.3", "192.0.2.5"), routeWorks = { signal }, accept = { signal },
+            onStatusRead = { statusReads++ }
+        ) {
+            val startedAt = testScheduler.currentTime
+            assertEquals("The internet connection is silent.", recover(RouteFailureScope.XrayRoute).error)
+            val waitedMs = testScheduler.currentTime - startedAt
+            assertTrue("waited $waitedMs ms", waitedMs in 20_000L..70_000L)
+            assertEquals("one repair, and no other route on a dead line", 2, bridge.starts)
+            repeat(3) { assertEquals("The internet connection is silent.", recover(RouteFailureScope.Unknown).error) }
+            assertEquals("the running core continues by itself", 2, bridge.starts)
+            assertEquals(0, statusReads)
+
+            signal = true
+            val result = recover(RouteFailureScope.Unknown)
+            assertTrue(result.error, result.success)
+            assertEquals(2, bridge.starts)
+        }
+    }
+
+    @Test
+    fun aServerThatStoppedDuringTheOutageIsLookedUpAtOnce() = runTest {
+        var signal = false
+        var statusReads = 0
+        withFailedRoute(routeWorks = { it.starts > 2 }, accept = { signal }, onStatusRead = { statusReads++ }) {
+            assertEquals("The internet connection is silent.", recover(RouteFailureScope.XrayRoute).error)
+            signal = true
+            val result = recover(RouteFailureScope.Unknown)
+            assertTrue(result.error, result.success)
+            assertEquals(1, statusReads)
+            assertEquals(3, bridge.starts)
+        }
+    }
+
+    @Test
+    fun aRepairDuringASilentLineCanStillSucceed() = runTest {
+        withFailedRoute(routeWorks = { it.starts > 1 }, accept = { false }) {
+            val result = recover(RouteFailureScope.XrayRoute)
+            assertTrue(result.error, result.success)
+            assertEquals(2, bridge.starts)
+        }
+    }
+
+    @Test
+    fun transfersThatMoveAgainWhileGitHubIsAskedNeedNoRestart() = runTest {
+        for ((bytes, starts) in listOf(40_000L to 1, 10_000L to 2)) {
+            withFailedRoute(
+                routeWorks = { it.starts > 1 || (it.life ?: 0L) >= 40_000L }, accept = { true },
+                onStatusRead = { it.life = bytes }
+            ) {
+                val result = recover(RouteFailureScope.XrayRoute)
+                assertTrue(result.error, result.success)
+                assertEquals("after $bytes bytes", starts, bridge.starts)
+            }
+        }
+    }
+
+    @Test
+    fun theLineIsCheckedThroughGatewaysOfDifferentNetworks() {
+        val saved = listOf("203.0.113.9", "gateway.example", "198.51.100.3", "198.51.7.4", "192.0.2.5", "10.1.0.1", "192.0.2.5")
+        val gateways = G2RayVpnService.lineCheckGateways(profile("203.0.113.1"), saved.asSequence().map { profile(it) })
+        assertEquals(
+            listOf("203.0.113.1", "198.51.100.3", "192.0.2.5", "10.1.0.1", "203.0.113.9", "198.51.7.4"),
+            gateways.map { it.hostString }
+        )
+        assertEquals(12, G2RayVpnService.lineCheckGateways(
+            profile("203.0.113.1"), (1..40).asSequence().map { profile("10.$it.0.1") }
+        ).size)
     }
 
     @Test
@@ -1641,6 +1876,8 @@ class G2RayVpnServiceStartupTest {
         var rejectStandby = false
         var rejectionError = "infra/conf: Failed to build transport config"
         var running = false
+        var life: Long? = null
+        override fun signsOfLife() = life
         override fun isAvailable() = true
         override fun capabilities(): XrayRuntimeCapabilities = error("Unexpected capability check")
         override fun registerDialerController(protectFd: (Int) -> Boolean) = Unit

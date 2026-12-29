@@ -42,6 +42,8 @@ type g2rayHostileEdge struct {
 	mute     atomic.Bool                          // removes the empty first frame, like a server without it
 	refused  atomic.Int32
 	cuts     atomic.Int32
+	asked    atomic.Int32 // questions that no app waits for
+	goodbyes atomic.Int32
 	mu       sync.Mutex
 	open     map[gonet.Conn]struct{}
 }
@@ -73,6 +75,7 @@ func startG2RayHostileEdge(t *testing.T, serverURL string) *g2rayHostileEdge {
 	}
 	server.StartTLS()
 	t.Cleanup(func() { e.down.Store(true); e.cutAll(); server.Close() })
+	resumableServers.Clear() // every test calls its server example.com
 	hash := sha256.Sum256(server.Certificate().Raw)
 	e.dest = net.TCPDestination(net.LocalHostIP, net.Port(server.Listener.Addr().(*gonet.TCPAddr).Port))
 	e.settings = &internet.MemoryStreamConfig{ProtocolName: "splithttp", ProtocolSettings: &Config{
@@ -140,6 +143,12 @@ func (e *g2rayHostileEdge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 	if e.down.Load() {
 		panic(http.ErrAbortHandler)
+	}
+	if r.Method == http.MethodOptions {
+		e.asked.Add(1)
+	}
+	if r.Header.Get(downlinkCloseHeader) != "" {
+		e.goodbyes.Add(1)
 	}
 	if rand.Intn(100) < int(e.refuse.Load()) {
 		e.refused.Add(1)
@@ -507,6 +516,94 @@ func TestG2RayXHTTPOutageAndRestart(t *testing.T) {
 		t.Fatalf("a forgotten session ended with %v after %v", err, time.Since(start))
 	}
 	_ = client.Close()
+}
+
+// After a while without a line the app restarts the core, usually with another
+// gateway. What is opened then must wait for the return as well as before.
+func TestG2RayXHTTPARestartedCoreKnowsItsServer(t *testing.T) {
+	origin, conns := startG2RayXHTTPServer(t)
+	edge := startG2RayHostileEdge(t, origin)
+	before, _ := edge.connect(t, conns)
+	defer before.Close()
+	gateway := startG2RaySilentRelay(t, edge.dest.NetAddr())
+	edge.dest = net.DestinationFromAddr(gateway.listener.Addr())
+	restarted := *edge.settings
+	edge.settings = &restarted
+	edge.down.Store(true)
+	edge.cutAll()
+	client := edge.dial(t)
+	defer client.Close()
+	writeG2RayBytes(t, client, "hello")
+	time.Sleep(500 * time.Millisecond)
+	edge.down.Store(false)
+	select {
+	case server := <-conns:
+		readG2RayBytes(t, server, "hello")
+		writeG2RayBytes(t, server, "world")
+		readG2RayBytes(t, client, "world")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the connection never reached the server")
+	}
+}
+
+func TestG2RayXHTTPServersAreToldApart(t *testing.T) {
+	gateway, other := net.TCPDestination(net.ParseAddress("192.0.2.1"), 443), net.TCPDestination(net.ParseAddress("192.0.2.2"), 443)
+	name := func(dest net.Destination, config *Config, sni string) string {
+		return serverName(dest, &internet.MemoryStreamConfig{ProtocolSettings: config, SecurityType: "tls", SecuritySettings: &tls.Config{ServerName: sni}})
+	}
+	host := &Config{Host: "one.example", Path: "/a"}
+	if name(gateway, host, "one.example") != name(other, host, "front.example") {
+		t.Error("two gateways of one server look like two servers")
+	}
+	if name(gateway, &Config{Path: "/a"}, "one.example") != name(gateway, host, "") {
+		t.Error("a server without a host setting is not recognized by its name")
+	}
+	for i, c := range []string{name(gateway, &Config{Host: "two.example", Path: "/a"}, ""), name(gateway, &Config{Host: "one.example", Path: "/b"}, ""),
+		name(gateway, &Config{Path: "/a"}, ""), name(other, &Config{Path: "/a"}, "")} {
+		if c == name(gateway, host, "") || (i == 3 && c == name(gateway, &Config{Path: "/a"}, "")) {
+			t.Errorf("different servers share the name %s", c)
+		}
+	}
+}
+
+// The server never saw what was opened and given up during an outage. Goodbyes for
+// all that would only be in the way of the pages that still wait.
+func TestG2RayXHTTPOnlyKnownDownloadsSayGoodbye(t *testing.T) {
+	setG2RayDuration(t, downlinkRetryDelay, 5*time.Millisecond)
+	origin, conns := startG2RayXHTTPServer(t)
+	edge := startG2RayHostileEdge(t, origin)
+	client, server := edge.connect(t, conns)
+	late, lateServer := edge.connect(t, conns)
+	edge.down.Store(true)
+	edge.cutAll()
+	for range 20 {
+		lost := edge.dial(t)
+		writeG2RayBytes(t, lost, "hello")
+		time.Sleep(20 * time.Millisecond)
+		_ = lost.Close()
+	}
+	waiting := edge.dial(t)
+	writeG2RayBytes(t, waiting, "hello")
+	time.Sleep(50 * time.Millisecond)
+	_ = client.Close()
+	edge.down.Store(false)
+	waitG2RayClosed(t, server, 2*time.Second)
+	select {
+	case server = <-conns:
+		readG2RayBytes(t, server, "hello")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the waiting connection never reached the server")
+	}
+	_ = late.Close()
+	waitG2RayClosed(t, lateServer, 2*time.Second)
+	writeG2RayBytes(t, server, "world") // known since the return
+	readG2RayBytes(t, waiting, "world")
+	_ = waiting.Close()
+	waitG2RayClosed(t, server, 2*time.Second)
+	time.Sleep(200 * time.Millisecond)
+	if n := edge.goodbyes.Load(); n != 3 {
+		t.Fatalf("%d goodbyes for 3 known downloads", n)
+	}
 }
 
 func TestG2RayXHTTPPausedAppNeverBlocksTheEdge(t *testing.T) {

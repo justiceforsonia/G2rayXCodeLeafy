@@ -3,12 +3,16 @@ package com.g2ray.client.vpn
 import android.net.Network
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import com.g2ray.client.data.AccountRepository
+import com.g2ray.client.data.AccountRepositoryTest
 import com.g2ray.client.model.AppConnectionState
 import com.g2ray.client.model.RouteState
 import com.g2ray.client.model.TunnelState
 import com.g2ray.client.model.VpnStateRepository
 import com.g2ray.client.parser.VlessUriParser
 import java.util.concurrent.atomic.AtomicLong
+import java.io.Closeable
+import java.net.InetSocketAddress
 import java.time.Duration
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CompletableDeferred
@@ -20,6 +24,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -581,6 +586,80 @@ class G2RayVpnServiceReverificationTest {
             assertTrue(field(service, "waitingForUnderlyingNetwork") as Boolean)
             assertEquals(0, bridge.stops)
         }
+    }
+
+    @Test
+    fun aSignalGapFoundByTheHealthCheckEndsInTheSameCoreVerifiedAgain() = runTest {
+        var signal = false
+        val probe = CountingProbe().apply { onProbe = { RunningRouteResult(signal, "Fixture silent line") } }
+        withConnectedService(probe) { service, bridge ->
+            useTwoGateways(service) { signal }
+            VpnStateRepository.state.value = VpnStateRepository.state.value.copy(
+                tunnelState = TunnelState.Connected, routeReady = true, tunnelVerified = true
+            )
+            startHealthMonitor(service)
+            tick(30_000L)
+            repeat(60) { tick(500L) }
+            assertEquals(TunnelState.Starting, VpnStateRepository.state.value.tunnelState)
+            assertTrue(VpnStateRepository.state.value.message, "silent" in VpnStateRepository.state.value.message)
+
+            signal = true
+            repeat(4) { tick(500L) }
+            assertTrue(VpnStateRepository.state.value.message, VpnStateRepository.state.value.tunnelVerified)
+            assertEquals("a restart would break every open connection", 0, bridge.stops)
+        }
+    }
+
+    @Test
+    fun theHealthCheckRepairsAWorkingTunnelThatIsStillShownAsUnverified() = runTest {
+        withConnectedService(CountingProbe()) { service, bridge ->
+            assertFalse(VpnStateRepository.state.value.tunnelVerified)
+            startHealthMonitor(service)
+            tick(30_000L)
+            tick(500L)
+            assertTrue(VpnStateRepository.state.value.tunnelVerified)
+            assertEquals(0, bridge.stops)
+        }
+    }
+
+    @Test
+    fun theReturnOfASilentLineEndsTheWaitForTheNextAttempt() = runTest {
+        val probe = CountingProbe().apply { onProbe = { RunningRouteResult(false, "Fixture route failed") } }
+        withConnectedService(probe) { service, bridge ->
+            var signal = false
+            useTwoGateways(service) { signal }
+            // The other one is gone for good, and silence takes three seconds to notice.
+            val answer: suspend (InetSocketAddress, (Closeable) -> Unit) -> Boolean = { gateway, _ ->
+                (signal && gateway.hostString == "198.51.100.3").also { if (!it) delay(3_000L) }
+            }
+            setField(service, "gatewayAccepts", answer)
+            setField(service, "desiredConnected", true)
+            schedulePersistentReconnect(service)
+            var seconds = 0
+            while (bridge.stops == 0) {
+                assertTrue("one repair must follow", ++seconds < 90)
+                tick(1_000L)
+            }
+            assertTrue("$seconds s of patience", seconds > 60)
+            // The next attempt is due after ten seconds.
+            signal = true
+            repeat(3) { tick(1_000L) }
+            assertEquals(2, bridge.stops)
+        }
+    }
+
+    private fun useTwoGateways(service: G2RayVpnService, accept: () -> Boolean) {
+        val repository = AccountRepository(AccountRepositoryTest.InMemorySecureStore())
+        val account = repository.addAccount("Fixture", "", null)
+        val profile = VlessUriParser.parse(
+            "vless://00000000-0000-4000-8000-000000000001@198.51.100.3:443" +
+                "?encryption=none&security=tls&type=ws&sni=fixture.example&host=fixture.example&path=%2Fws"
+        ).getOrThrow()
+        repository.importProfile(account.id, "Second gateway", profile.rawUri, profile)
+        setField(service, "accountRepository\$delegate", lazyOf(repository))
+        setField(service, "activeAccountId", account.id)
+        val answer: suspend (InetSocketAddress, (Closeable) -> Unit) -> Boolean = { _, _ -> accept() }
+        setField(service, "gatewayAccepts", answer)
     }
 
     private suspend fun TestScope.exercisePeriodicProbeNetworkChange(loseNetworkFirst: Boolean) {

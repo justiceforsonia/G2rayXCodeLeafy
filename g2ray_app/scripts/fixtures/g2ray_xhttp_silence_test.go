@@ -21,6 +21,8 @@ type g2raySilentRelay struct {
 	listener stdnet.Listener
 	target   string
 	accepted atomic.Int32
+	ended    atomic.Int32 // silenced connections that the client closed
+	resets   atomic.Int32 // and how many of them without delivering what waited
 	pace     atomic.Int64 // time for each started KB of upload
 	moved    atomic.Uint64
 	mu       sync.Mutex
@@ -61,6 +63,12 @@ func (r *g2raySilentRelay) serve() {
 				for {
 					n, err := from.Read(buffer)
 					if err != nil {
+						if from == near && silent.Load() {
+							if err != io.EOF {
+								r.resets.Add(1)
+							}
+							r.ended.Add(1)
+						}
 						break
 					}
 					if from == near && !silent.Load() {
@@ -160,6 +168,60 @@ func TestG2RayXHTTPSilentlyDeadPathIsReplaced(t *testing.T) {
 		if now := relay.accepted.Load(); now != before {
 			t.Fatalf("%d healthy connections were replaced", now-before)
 		}
+	})
+}
+
+// startG2RayDeadSpot returns a session whose connections have just gone silent. New
+// ones work.
+func startG2RayDeadSpot(t *testing.T) (client, server stat.Connection, relay *g2raySilentRelay, edge *g2rayHostileEdge) {
+	setG2RayDuration(t, pathQuiet, 600*time.Millisecond)
+	setG2RayDuration(t, pathAnswer, 400*time.Millisecond)
+	setG2RayDuration(t, pathSuspicious, 100*time.Millisecond)
+	origin, conns := startG2RayXHTTPServer(t)
+	edge = startG2RayHostileEdge(t, origin)
+	relay = startG2RaySilentRelay(t, edge.dest.NetAddr())
+	edge.dest = net.DestinationFromAddr(relay.listener.Addr())
+	setPathStrikes(0)
+	client, server = edge.connect(t, conns)
+	t.Cleanup(func() { _ = client.Close() })
+	time.Sleep(700 * time.Millisecond)
+	relay.silence()
+	return client, server, relay, edge
+}
+
+// The system would deliver what waits in a closed socket as soon as the line is back,
+// although all of it was sent again.
+func TestG2RayXHTTPDeadConnectionsDeliverNothing(t *testing.T) {
+	client, server, relay, _ := startG2RayDeadSpot(t)
+	writeG2RayBytes(t, client, "question")
+	readG2RayBytes(t, server, "question")
+	for limit := time.Now().Add(5 * time.Second); relay.ended.Load() == 0 && time.Now().Before(limit); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if ended, resets := relay.ended.Load(), relay.resets.Load(); ended == 0 || resets < ended {
+		t.Fatalf("%d dead connections, %d of them reset", ended, resets)
+	}
+}
+
+// A client that lost its connection would open one of its own for a stream that still
+// uploads through it, next to those of the pool.
+func TestG2RayXHTTPUploadsLeaveADeadClient(t *testing.T) {
+	client, server, _, edge := startG2RayDeadSpot(t)
+	for range 20 {
+		writeG2RayBytes(t, client, "question")
+		readG2RayBytes(t, server, "question")
+	}
+	globalDialerAccess.Lock()
+	defer globalDialerAccess.Unlock()
+	pool := make(map[any]bool)
+	for _, c := range globalDialerMap[dialerConf{edge.dest, edge.settings}].xmuxClients {
+		pool[&c.XmuxConn.(*DefaultDialerClient).path] = true
+	}
+	pathWatches.Range(func(watch, name any) bool {
+		if name == serverName(edge.dest, edge.settings) && !pool[watch] {
+			t.Error("an upload has a connection of its own")
+		}
+		return true
 	})
 }
 

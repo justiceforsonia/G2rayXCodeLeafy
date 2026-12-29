@@ -3,6 +3,7 @@ package splithttp
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -120,12 +121,27 @@ func TestG2RayXHTTPRaceReportsFailureAndCancellation(t *testing.T) {
 			t.Fatal("a refused address must fail at once", err, time.Since(began))
 		}
 		n = &raceNet{paths: []time.Duration{time.Hour}}
-		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 7500*time.Millisecond)
 		defer cancel()
 		if _, err := dialQuickest(ctx, &connectRecord{best: good}, n.dial); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatal(err)
 		}
-		n.check(t, nil, 2*raceSockets)
+		n.check(t, nil, 2*raceSockets+7)
+	})
+}
+
+// The first packets of these sockets went into a dead spot. The system repeats them
+// at 7 s, but the line is back after 3.3 s.
+func TestG2RayXHTTPRaceFindsAReturnedLineSoon(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		record := &connectRecord{best: good}
+		n := &raceNet{paths: slices.Concat(slices.Repeat([]time.Duration{7*time.Second + good}, 2*raceSockets+3), []time.Duration{good})}
+		began := time.Now()
+		won, err := dialQuickest(t.Context(), record, n.dial)
+		if waited := time.Since(began); err != nil || waited != 4*time.Second+good || won.took != good || record.best != good {
+			t.Fatal(waited, won.took, record.best, err)
+		}
+		n.check(t, won.conn, 2*raceSockets+4)
 	})
 }
 

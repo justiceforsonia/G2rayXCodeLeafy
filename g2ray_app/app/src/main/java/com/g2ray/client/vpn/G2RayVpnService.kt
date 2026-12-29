@@ -89,8 +89,12 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okio.buffer
 import okio.source
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.io.Closeable
 import java.io.IOException
+import java.net.InetSocketAddress
 import kotlin.random.Random
 
 internal class TunnelLifecycleGuard {
@@ -194,6 +198,9 @@ class G2RayVpnService : VpnService() {
     private var networkHandoffJob: Job? = null
     @Volatile
     private var failedHandoffGeneration: Long? = null
+    /** Set while the phone's own line is known to be silent. */
+    @Volatile
+    private var lineSilence: LineSilence? = null
     private var networkMonitorRetryJob: Job? = null
     @Volatile
     private var routeRecoveryInProgress = false
@@ -260,6 +267,17 @@ class G2RayVpnService : VpnService() {
         }
     }
     private val core = XrayCoreManager()
+    /** Opens a connection outside the VPN. Nothing is sent: an accepted one proves that the line works. */
+    private val gatewayAccepts: suspend (InetSocketAddress, (Closeable) -> Unit) -> Boolean = { gateway, opened ->
+        withContext(Dispatchers.IO) {
+            java.net.Socket().use { socket ->
+                opened(socket)
+                if (!SocketProtector.protectControlPlane(socket)) return@use false
+                socket.connect(gateway, ENDPOINT_STEP_TIMEOUT_MS.toInt())
+                true
+            }
+        }
+    }
     private val fullVpnDataPathProbe: VpnDataPathProbe = OkHttpVpnDataPathProbe {
         val connectivity = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager
         connectivity?.getNetworkCapabilities(connectivity.activeNetwork)
@@ -379,8 +397,30 @@ class G2RayVpnService : VpnService() {
         private const val DIRECT_ROUTE_SETTLE_TIMEOUT_MS = 2 * 60 * 1000L
         private const val DIRECT_ROUTE_PROBE_INTERVAL_MS = 3_000L
         private const val DIRECT_ROUTE_MIN_RETRY_MS = 750L
+        // A line that works usually answers within this time. After it the phone may have no signal.
+        private const val LINE_ANSWER_MS = 1_500L
+        private const val SIGNAL_GAP_WAIT_MS = 60_000L
+        // One small packet each time, far fewer than the core itself sends in an outage. Some saved
+        // gateways may be gone for good, so several are asked within a second.
+        private const val OUTAGE_LINE_CHECK_MS = 500L
+        private const val OUTAGE_LINE_CHECKS_AT_ONCE = 6
+        private const val LINE_CHECK_GATEWAYS = 12
+        private const val MAX_SIGNAL_GAPS_PER_CHECK = 3
+        private const val SILENT_LINE = "The internet connection is silent."
         private const val SESSION_PROFILE_HEALTH_MAX_AGE_MS = 15 * 60 * 1000L
         private const val LIVE_ROUTE_MEASUREMENT_MAX_AGE_MS = 6 * 60 * 60 * 1000L
+
+        /**
+         * The selected gateway and the saved ones, those of other networks first. One of them may be
+         * down by itself. If all are silent, the phone's own line is, and no saved route can work.
+         */
+        internal fun lineCheckGateways(selected: G2RayProfile, saved: Sequence<G2RayProfile>): List<InetSocketAddress> {
+            fun G2RayProfile.network() = address.split('.', ':').take(2)
+            val all = (sequenceOf(selected) + saved).filter { SocketProtector.isNumericAddress(it.address) }
+                .distinctBy { it.address }.toList()
+            return all.sortedBy { one -> all.takeWhile { it !== one }.count { it.network() == one.network() } }
+                .take(LINE_CHECK_GATEWAYS).map { InetSocketAddress(it.address, it.port) }
+        }
 
         internal fun shouldRecoverImmediatelyForLocalSocksFailure(error: String?): Boolean {
             val value = error.orEmpty()
@@ -1336,9 +1376,16 @@ class G2RayVpnService : VpnService() {
         if (!networkIsCurrent()) return obsolete
         var route = diagnoseVpnRoute(resetConnections = true)
         currentCoroutineContext().ensureActive()
-        if (!networkIsCurrent()) return obsolete
-        if (shouldConfirmTransitionRouteFailure(route)) {
-            delay(TRANSITION_ROUTE_CONFIRM_DELAY_MS)
+        var confirmations = 1
+        var gaps = 0
+        while (confirmations > 0 && networkIsCurrent() && shouldConfirmTransitionRouteFailure(route)) {
+            confirmations--
+            if (gaps < MAX_SIGNAL_GAPS_PER_CHECK && route.failureScope == RouteFailureScope.XrayRoute && waitOutSignalGap()) {
+                // The checks so far say nothing, and after a gap the core needs some seconds.
+                gaps++
+                confirmations = 1
+            } else if (lineSilence != null) break
+            else delay(TRANSITION_ROUTE_CONFIRM_DELAY_MS)
             if (!networkIsCurrent()) return obsolete
             route = diagnoseVpnRoute(resetConnections = true)
             currentCoroutineContext().ensureActive()
@@ -1364,7 +1411,7 @@ class G2RayVpnService : VpnService() {
         if (resetConnections) {
             fullVpnDataPathProbe.reset()
         }
-        val fullPath = fullVpnDataPathProbe.probe()
+        var fullPath = fullVpnDataPathProbe.probe()
         currentCoroutineContext().ensureActive()
         if (!routeNetworkIsCurrent(generation)) return routeOnCurrentNetwork(fullPath, generation)
         val xrayRoute = if (fullPath.success) {
@@ -1376,6 +1423,13 @@ class G2RayVpnService : VpnService() {
             core.verifyRunningRoute()
         }
         currentCoroutineContext().ensureActive()
+        if (!fullPath.success && xrayRoute.success && routeNetworkIsCurrent(generation)) {
+            // The line may have come back between the two checks. Android's packet path is
+            // broken only if it fails while the route works.
+            fullVpnDataPathProbe.reset()
+            fullPath = fullVpnDataPathProbe.probe()
+            currentCoroutineContext().ensureActive()
+        }
         return routeOnCurrentNetwork(classifyVpnRouteHealth(
             fullPath = fullPath,
             xrayRoute = xrayRoute,
@@ -2044,9 +2098,14 @@ class G2RayVpnService : VpnService() {
                         var idleRouteLoss = false
                         if (route.success) {
                             routeFailureCount = 0
+                            // A signal gap can end while a standby is being prepared, which has to finish first.
+                            if (!VpnStateRepository.state.value.tunnelVerified) requestRouteReverification()
                             if (codespaceIdleWakeTimer.needsRefresh(SystemClock.elapsedRealtime())) {
                                 observeCodespaceIdleTime()
                             }
+                        } else if (route.failureScope == RouteFailureScope.XrayRoute && waitOutSignalGap()) {
+                            routeFailureCount = 0
+                            requestRouteReverification()
                         } else {
                             routeFailureCount++
                             val recoverNormally = shouldRecoverImmediatelyForLocalSocksFailure(route.error) ||
@@ -2147,6 +2206,7 @@ class G2RayVpnService : VpnService() {
             return false
         }
         failedHandoffGeneration = null
+        lineSilence = null
         reconnectRetryJob?.cancel()
         reconnectRetryJob = null
         val standby = activeStandbyName
@@ -2231,6 +2291,10 @@ class G2RayVpnService : VpnService() {
     }
 
     private data class RouteBinding(val accountId: String, val includeSiblings: Boolean)
+
+    private data class LineSilence(
+        val lifecycleToken: Long, val networkGeneration: Long, val sinceMs: Long, val repairTried: Boolean = false
+    )
 
     private fun standbyForCore(profile: G2RayProfile, lifecycleToken: Long): CodespaceStandby? {
         if (diagnosticLifecycleToken == lifecycleToken || activeStandbyName != null) return null
@@ -3699,6 +3763,74 @@ class G2RayVpnService : VpnService() {
         }
     }
 
+    private fun lineCheckGateways(): List<InetSocketAddress> = activeProfile?.let { profile ->
+        lineCheckGateways(profile, parsedProfilesForAccount(activeAccountId).map { it.second }).takeIf { it.size > 1 }
+    }.orEmpty()
+
+    /** Whether any gateway accepts a connection within [budgetMs]. */
+    private suspend fun lineAnswers(
+        gateways: List<InetSocketAddress>, budgetMs: Long, overlapMs: Long, atOnce: Int = gateways.size,
+        keepAsking: () -> Boolean = { true }
+    ): Boolean {
+        val next = AtomicInteger()
+        return askUntilYes(budgetMs, pauseMs = 1_000L, overlapMs, atOnce, keepAsking) { opened ->
+            gatewayAccepts(gateways[next.getAndIncrement() % gateways.size], opened)
+        }
+    }
+
+    private fun currentLineSilence(): LineSilence? = lineSilence?.takeIf {
+        it.lifecycleToken == activeLifecycleToken && it.networkGeneration == underlyingNetworkGeneration.get()
+    }
+
+    /**
+     * In a signal gap nothing answers, which looks like a dead server. A repair cannot help then
+     * and breaks every open connection, while the running core continues them as soon as the
+     * signal is back. Waits for that. Returns true if the line was silent and answers again, so
+     * route checks from before say nothing.
+     */
+    private suspend fun waitOutSignalGap(): Boolean {
+        val lifecycleToken = activeLifecycleToken
+        val tun = vpnInterface ?: return false
+        val generation = underlyingNetworkGeneration.get()
+        fun coreIsUsable() = isTunnelCurrent(lifecycleToken, tun) && routeNetworkIsCurrent(generation) &&
+            core.state.value == TunnelCoreState.Connected
+        val gateways = lineCheckGateways()
+        if (gateways.isEmpty() || !coreIsUsable()) return false
+        val startedAt = SystemClock.elapsedRealtime()
+        val before = currentLineSilence()
+        lineSilence = before
+        val answered = coroutineScope {
+            val notice = launch {
+                delay(LINE_ANSWER_MS)
+                if (before == null) lineSilence = LineSilence(lifecycleToken, generation, startedAt)
+                markTunnelUnverified("$SILENT_LINE Open connections continue as soon as it is back...")
+            }
+            // One wait for each outage.
+            val waitMs = SIGNAL_GAP_WAIT_MS - (startedAt - (before?.sinceMs ?: startedAt))
+            lineAnswers(
+                gateways, maxOf(waitMs, ENDPOINT_STEP_TIMEOUT_MS), overlapMs = if (before == null) 300L else 100L,
+                keepAsking = ::coreIsUsable
+            ).also { notice.cancel() }
+        }
+        if (lineSilence == null) return false // it answered at once, so the server or the way to it is at fault
+        logStartupPhase("signal_gap", activeEngine, startedAt, answered)
+        if (answered) lineSilence = null
+        return answered && coreIsUsable()
+    }
+
+    /** After a repair that did not help. If no gateway answers at all, only the return of the line can help. */
+    private suspend fun lineIsSilent(): Boolean {
+        val gateways = lineCheckGateways()
+        if (gateways.isEmpty()) return false
+        val startedAt = SystemClock.elapsedRealtime()
+        val silence = currentLineSilence()
+            ?: LineSilence(activeLifecycleToken, underlyingNetworkGeneration.get(), startedAt)
+        val answered = lineAnswers(gateways, ENDPOINT_STEP_TIMEOUT_MS, overlapMs = 100L)
+        lineSilence = if (answered) null else silence.copy(repairTried = true)
+        logStartupPhase("line_check", activeEngine, startedAt, answered)
+        return !answered
+    }
+
     private suspend fun recoverRouteWithWorkerAttempt(
         profile: G2RayProfile,
         tun: ParcelFileDescriptor,
@@ -3710,14 +3842,29 @@ class G2RayVpnService : VpnService() {
         checkStartupOrigin: Boolean = false
     ): RunningRouteResult {
         var lastError = initialError
+        var failureScope = initialFailureScope
+        if (!checkStartupOrigin && failureScope in setOf(RouteFailureScope.XrayRoute, RouteFailureScope.Unknown)) {
+            if (waitOutSignalGap()) {
+                val route = verifyRouteAfterTransition()
+                if (route.success) return route
+                failureScope = route.failureScope
+                lastError = route.error ?: lastError
+            }
+            // The running core continues by itself. Restarts and other routes need the line, too.
+            if (currentLineSilence()?.repairTried == true && core.state.value == TunnelCoreState.Connected) {
+                return RunningRouteResult(false, SILENT_LINE)
+            }
+        }
+        val lineWasSilent = currentLineSilence() != null
+        val answersBefore = core.signsOfLife()
         // The early start already looked for a running standby.
-        val startedEarly = checkStartupOrigin && initialFailureScope == RouteFailureScope.XrayRoute && startupWakeWasSent()
-        if (initialFailureScope == RouteFailureScope.XrayRoute && !startedEarly) {
+        val startedEarly = checkStartupOrigin && failureScope == RouteFailureScope.XrayRoute && startupWakeWasSent()
+        if (failureScope == RouteFailureScope.XrayRoute && !startedEarly && !lineWasSilent) {
             tryStandbyAfterShutdown(profile, tun, lifecycleToken, deadlineMs)?.let { return it }
         }
         val nearIdle = codespaceIdleWakeTimer.isNear(SystemClock.elapsedRealtime())
         var stopping = false
-        val earlyWake = if (initialFailureScope == RouteFailureScope.XrayRoute &&
+        val earlyWake = if (failureScope == RouteFailureScope.XrayRoute && !lineWasSilent &&
             !waitingForUnderlyingNetwork && isTunnelCurrent(lifecycleToken, tun)
         ) {
             // Unreadable account data must not keep the local repair below from running.
@@ -3769,7 +3916,7 @@ class G2RayVpnService : VpnService() {
                 if (route?.success == true) return route
             }
         }
-        if (initialFailureScope == RouteFailureScope.PacketEngine && activeEngine == ActiveVpnEngine.Hev) {
+        if (failureScope == RouteFailureScope.PacketEngine && activeEngine == ActiveVpnEngine.Hev) {
             markTunnelUnverified("The Android packet path stalled; restarting HEV without waking Codespaces...")
             val hevRepair = restartHevDataPathOnce(tun, lifecycleToken)
             if (hevRepair.success) return hevRepair
@@ -3779,6 +3926,13 @@ class G2RayVpnService : VpnService() {
             if (!awaitUnderlyingNetwork(lifecycleToken, tun)) {
                 return RunningRouteResult(false, "VPN lifecycle changed while waiting for an underlying network")
             }
+            // GitHub can take ten seconds to answer. Transfers that move again by then need no restart.
+            val answersNow = core.signsOfLife()
+            if (failureScope == RouteFailureScope.XrayRoute && answersBefore != null && answersNow != null &&
+                answersNow - answersBefore >= LIVE_TRANSFER_MIN_BYTES
+            ) {
+                verifyRouteAfterTransition().let { if (it.success) return it }
+            }
             val route = restartRouteOnce(profile, tun, lifecycleToken)
             if (route.success || !route.retryAllowed) return route
             lastError = route.error ?: lastError
@@ -3786,6 +3940,12 @@ class G2RayVpnService : VpnService() {
                 return route
             }
             if (attempt + 1 < MAX_LOCAL_ROUTE_RECOVERY_ATTEMPTS) delay(1_500)
+        }
+        if (!freshlyStarted) {
+            if (lineIsSilent()) return RunningRouteResult(false, SILENT_LINE)
+            if (lineWasSilent && core.state.value == TunnelCoreState.Connected) {
+                verifyRouteAfterTransition().let { if (it.success) return it }
+            }
         }
 
         // If only the selected phone-to-edge path failed, a measured backup
@@ -3995,12 +4155,20 @@ class G2RayVpnService : VpnService() {
                 val retryDelay = reconnectDelayMs(attempt, retryWaitMs)
                 var failedHandoffRetry: Long? = null
                 markTunnelUnverified("$retryReason Retrying automatically in ${(retryDelay + 999L) / 1000L}s...")
+                val lineIsBack = AtomicBoolean()
+                val lineWatch = if (currentLineSilence() == null) null else launch {
+                    val gateways = lineCheckGateways()
+                    if (gateways.isNotEmpty()) lineIsBack.set(
+                        lineAnswers(gateways, retryDelay + backoff, OUTAGE_LINE_CHECK_MS, OUTAGE_LINE_CHECKS_AT_ONCE)
+                    )
+                }
                 awaitWakeRetryDelay(
                     retryDelay + Random.nextLong(0L, backoff / 5L + 1L), SystemClock::elapsedRealtime,
                     minimumDelayMs = retryWaitMs?.coerceIn(0L, MAX_WAKE_RETRY_DELAY_MS) ?: 0L,
                     shouldRetryEarly = {
                         val generation = underlyingNetworkGeneration.get()
                         when {
+                            lineIsBack.get() -> true
                             !routeNetworkIsCurrent(generation) || generation == retryNetworkGeneration -> false
                             core.state.value in setOf(TunnelCoreState.Error, TunnelCoreState.Disconnected) -> true
                             failedHandoffGeneration == generation -> {
@@ -4011,6 +4179,7 @@ class G2RayVpnService : VpnService() {
                         }
                     }
                 )
+                lineWatch?.cancel()
                 if (!desiredConnected || !isTunnelCurrent(token, tun)) break
                 lifecycleOperationMutex.withLock {
                     if (!desiredConnected || !isTunnelCurrent(token, tun)) return@launch

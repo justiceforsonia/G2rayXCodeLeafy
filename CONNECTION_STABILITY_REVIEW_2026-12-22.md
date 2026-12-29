@@ -511,6 +511,58 @@ had the second one, and two of its own:
   are open. 6,000 questions in a row were all answered, while a download and an upload
   continued without a break.
 
+### Dead spots and long outages, 29 December
+
+A lift, a tunnel or a weak cell silences a mobile line for seconds without telling the
+phone. This was repeated on the emulator, over the real mobile line and the real server,
+by cutting only the line for 4 to 150 s.
+
+- **The app answered silence with restarts.** A failed route check looked like a broken
+  tunnel, so the app restarted its core, up to nine times and through every saved
+  gateway. Each restart ended all open connections, and once the core was left on a
+  gateway that no longer worked. Now a failed check first asks whether the phone's own
+  line answers at all. If it does not, the app keeps the core and waits up to 60 s. After
+  that it makes exactly one repair and then only watches the line.
+- **The return was slower than necessary.** GitHub's tunnel passes only some dozens of
+  requests per second. In the first three seconds after an outage the core sent about 200
+  test requests for its new connections and up to 80 goodbyes for downloads the server
+  had never seen, ahead of the pages that waited. Test requests now wait 5 s and are left
+  out where the traffic already showed that a connection is good.
+- **A restarted core forgot its server.** Until the first answer it did not know that the
+  server can continue a download, and kept dialling for abandoned connections for 40 s.
+  It now remembers this under the server's name, across restarts and gateways.
+- **A connection attempt from the silence slept on after the return.** The system repeats
+  a lost first packet only after 1, 3 and 7 s. The core now adds one fresh socket per
+  second to an attempt that nobody answers. On a working line an attempt is over long
+  before that, so nothing changes there.
+- **Dead connections still delivered their data.** The core closed them in the normal
+  way, so the system sent what waited in them once the line was back. All of it had been
+  sent again elsewhere by then, and the copies held up new requests for about 2 s, once
+  for 5 s. Dead connections are now reset. An upload that ran on one also moves to a
+  connection of the pool, instead of opening one of its own that nobody checks.
+
+| Measured after the return of the line | Before | Now |
+| --- | --- | --- |
+| App, outage of 130 to 150 s: first page | 8.4 and 25.8 s | 1.5 s (HEV 2.5 s) |
+| App, same outages: last slow page | 30 s | 2.4 s (HEV 2.6 s) |
+| App, same outages: pages opened after the return that failed | 40 and 43 | 0 |
+| App, same outages: core restarts | 7 and 9 | 1 |
+| Core, outage of 120 s with a restart in it: first answer | 6.2 s | 1.9 s |
+| Core, call with 50 packets per second, gap of 4 s: no more delay after | 6.0 to 9.8 s | 2.8 to 3.3 s |
+
+The last line compares four with three runs over the same line. For it, the lab repeated
+lost packets in the rhythm of a real system and did not count confirmations of the
+emulator's own router.
+
+In the gaps of 4, 14 and 28 s no page opened after the return failed either, and the core
+was never restarted. Through 14 s two WebSocket connections lost no message, with both
+engines. After 28 s the test website had often hung up by itself. A silence of more than
+45 s still ends open connections.
+
+A stopped server on a working line is not taken for a gap, because the phone's own line
+then answers within 0.3 s. The repair began 21 and 25 s after the first failed request,
+before it was 35 s.
+
 ## Claims from other reviews that were checked and not applied
 
 | Proposal | Result |

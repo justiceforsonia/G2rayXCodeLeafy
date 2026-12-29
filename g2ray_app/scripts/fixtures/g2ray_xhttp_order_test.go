@@ -3,6 +3,8 @@ package splithttp
 import (
 	"context"
 	"errors"
+	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -38,6 +40,7 @@ func useG2RayPaths(t *testing.T, bad func(port int) bool) *carrierPaths {
 	p := &carrierPaths{seen: make(map[string]*[2]uint32), bad: bad}
 	previous := socketOrder.Swap(packetOrder(p.order))
 	raceLoopback.Store(true)
+	setG2RayDuration(t, returnTime, time.Millisecond) // whatever earlier tests left behind
 	t.Cleanup(func() { socketOrder.Store(previous); raceLoopback.Store(false) })
 	return p
 }
@@ -102,19 +105,27 @@ func TestG2RayXHTTPGoodPortsAreUsedAgain(t *testing.T) {
 		}
 		return found
 	}
-	if got := blocks(); len(got) != 2*raceSockets {
+	if got := blocks(); len(got) != 3*raceSockets {
 		t.Fatalf("unknown paths: only %d different ones were tried", len(got))
 	}
 	record.learnPort(addr("10.0.0.1", 41017), false)
 	record.learnPort(addr("10.0.0.1", 41010), true)
 	for range 50 {
-		got := blocks()
-		if got[41010/portBlock] != raceSockets || got[41017/portBlock] != 0 || len(got) != raceSockets+1 {
+		got, ports := blocks(), record.choosePorts()
+		if got[41010/portBlock] != portBlock || got[41017/portBlock] != 0 || len(got) != 3*raceSockets-portBlock+1 {
 			t.Fatalf("known paths: %v", got)
+		}
+		for i, port := range ports { // good ones at once and for a later try, others in between
+			if good := i < raceSockets || (i >= 2*raceSockets && i < portBlock+raceSockets); good != (port/portBlock == 41010/portBlock) {
+				t.Fatalf("socket %d: %v", i, ports)
+			}
+			if slices.Contains(ports[:i], port) {
+				t.Fatalf("port %d twice", port)
+			}
 		}
 	}
 	record.learnPort(addr("10.9.9.9", 50000), false) // Wi-Fi instead of mobile data
-	if got := blocks(); len(got) != 2*raceSockets || len(record.ports.blocks) != 1 {
+	if got := blocks(); len(got) != 3*raceSockets || len(record.ports.blocks) != 1 {
 		t.Fatalf("another network kept the old paths: %v", got)
 	}
 	for i := range 10 * knownBadLimit {
@@ -231,6 +242,77 @@ func TestG2RayXHTTPTakenPortsAreNoObstacle(t *testing.T) {
 	exchangeG2Ray(t, client, server, []byte("down"), []byte("up"), 0)
 	_ = client.Close()
 	waitG2RayClosed(t, server, 5*time.Second)
+}
+
+// After an outage the examinations of all the new connections would take the place
+// of the requests that waited. They come later, and only where they are still needed.
+func TestG2RayXHTTPExaminationsWaitAfterAnOutage(t *testing.T) {
+	useG2RayPaths(t, func(int) bool { return false })
+	setG2RayDuration(t, downlinkRetryDelay, 5*time.Millisecond)
+	origin, conns := startG2RayXHTTPServer(t)
+	edge := startG2RayHostileEdge(t, origin)
+	asked := func(least int32) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); edge.asked.Load() < least; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("only %d questions", edge.asked.Load())
+			}
+		}
+	}
+	client, server := edge.connect(t, conns)
+	asked(examAnswers) // an ordinary start
+
+	setG2RayDuration(t, returnTime, time.Second)
+	edge.down.Store(true)
+	edge.cutAll()
+	waiting := edge.dial(t)
+	writeG2RayBytes(t, waiting, "hello")
+	time.Sleep(200 * time.Millisecond)
+	edge.asked.Store(0)
+	edge.down.Store(false)
+	second := <-conns
+	readG2RayBytes(t, second, "hello")
+	exchangeG2Ray(t, client, server, []byte("down"), []byte("up"), 0)
+	time.Sleep(200 * time.Millisecond)
+	if n := edge.asked.Load(); n >= examAnswers {
+		t.Fatalf("%d questions while others waited", n)
+	}
+	asked(examAnswers) // nothing else has shown the order of the packets
+	_ = client.Close()
+	_ = waiting.Close()
+	waitG2RayClosed(t, server, 5*time.Second)
+	waitG2RayClosed(t, second, 5*time.Second)
+}
+
+// Connections that already carried enough are not asked at all.
+func TestG2RayXHTTPJudgedConnectionsNeedNoExamination(t *testing.T) {
+	setG2RayDuration(t, returnTime, 20*time.Millisecond)
+	now := time.Now()
+	outageOver.Store(&now)
+	t.Cleanup(func() { outageOver.Store(nil) })
+	for name, c := range map[string]struct{ fine, crawls, alive bool }{
+		"good path": {true, false, true}, "bad path": {false, true, true}, "closed": {false, false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := &DefaultDialerClient{httpVersion: "2", client: &http.Client{Transport: answeringTransport(func(*http.Request) *http.Response {
+				t.Error("a question was sent")
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}
+			})}}
+			if c.alive {
+				client.liveConns.Store(1)
+			}
+			conn := orderConn(new(connectRecord), "10.0.0.1", 41008)
+			conn.order.fine = c.fine
+			conn.order.crawls.Store(c.crawls)
+			now := time.Now()
+			outageOver.Store(&now)
+			client.examining.Add(1)
+			client.examine(conn)
+			if client.IsUnproven() {
+				t.Error("the examination never ends")
+			}
+		})
+	}
 }
 
 // A connection that ends during its examination must not lead to another one.

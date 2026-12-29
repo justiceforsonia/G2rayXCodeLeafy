@@ -329,7 +329,8 @@ The bundled core carries nine changes for browsing and app responsiveness:
   quiet seconds during a transfer or an unanswered request it sends a probe, and
   after three more without any reply it continues elsewhere. While the kernel
   reports that the other end still confirms data, the line is only slow and the
-  connection stays. The HTTP/2 health check alone needs 35 seconds.
+  connection stays. A dead one is reset, so that the system does not deliver its old
+  requests after the return. The HTTP/2 health check alone needs 35 seconds.
 - GitHub's edge can also freeze a single download while its connection goes on. A
   download that stops for three seconds in the middle of a transfer continues on a
   new request. That costs one small request when the website had just finished.
@@ -456,6 +457,12 @@ until it fails that check or is much slower twice in a row. A route that dies
 silently is therefore replaced after up to 25 seconds. This does not measure sustained throughput or move a running
 download between exits. Disable the switch for a single primary endpoint
 without observatory probes. Separate service recovery handles total failure.
+
+A silent route can also mean that the phone has no signal, in a lift for example.
+So the app first asks up to 12 saved gateways, outside the VPN, whether any accepts a
+connection. If none does, it keeps the core running, so that open connections
+continue when the signal is back, and waits up to 60 seconds. After that it makes
+one repair and then only watches for the return of the line.
 
 The foreground service keeps the selected profile across failures. If the live
 route stops responding, it performs bounded local recovery, then wakes and

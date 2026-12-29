@@ -142,6 +142,7 @@ func g2rayEdge(t *testing.T, backend string, idle time.Duration, stripOffer bool
 	edge.EnableHTTP2 = true
 	edge.StartTLS()
 	t.Cleanup(edge.Close)
+	resumableServers.Clear() // every test calls its server example.com
 	security := &tls.Config{ServerName: "example.com", PinnedPeerCertSha256: [][]byte{tls.GenerateCertHash(edge.Certificate())}}
 	return net.DestinationFromAddr(edge.Listener.Addr()), &internet.MemoryStreamConfig{
 		ProtocolName: "splithttp",
