@@ -936,6 +936,17 @@ function githubFailureForResponse(res, body, codespaceName) {
 
   if (res.status === 403) {
     const message = String(body && typeof body === "object" ? body.message || "" : body || "").toLowerCase();
+    // Before the limits: waiting and retrying never lifts a suspension.
+    if (message.includes("account was suspended")) {
+      return {
+        ok: false,
+        status: res.status,
+        codespace: codespaceName,
+        reason: "github_account_suspended",
+        detail: githubErrorDetail(body),
+        message: "GitHub suspended this account, so its Codespace cannot be started. A new token does not change that."
+      };
+    }
     if (rateFields.github_rate_limit_remaining === 0) {
       return {
         ok: false,
@@ -1191,6 +1202,9 @@ function nextActionForWake(status, routeProbe) {
   if (status.reason === "github_token_scope_missing") {
     return "Create a new classic GitHub token with the codespace scope, then update Worker secret GITHUB_TOKEN.";
   }
+  if (status.reason === "github_account_suspended") {
+    return "Ask GitHub Support to review the suspension. Nothing in this Worker or a new token can lift it.";
+  }
   if (status.reason === "github_forbidden") {
     return "Check GitHub policy or access for this account and Codespace. Rotate the token only if GitHub says the token is invalid or missing the codespace scope.";
   }
@@ -1216,6 +1230,9 @@ function nextActionCodeFor(status, routeProbe) {
   }
   if (status.reason === "github_token_rejected_or_missing_scope" || status.reason === "github_token_scope_missing") {
     return "rotate_github_token";
+  }
+  if (status.reason === "github_account_suspended") {
+    return "contact_github_support";
   }
   if (status.reason === "github_forbidden") {
     return "check_github_policy_or_access";

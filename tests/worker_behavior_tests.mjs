@@ -401,6 +401,30 @@ async function testGithubScopeFailureClassification() {
   console.log("PASS: Worker classifies token scope failures distinctly");
 }
 
+async function testGithubSuspendedAccountIsNamed() {
+  const limits = { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 600) };
+  for (const extra of [{}, limits]) {
+    let calls = 0;
+    globalThis.fetch = async (input) => {
+      if (!String(input).includes("api.github.com")) throw new Error(`unexpected fetch ${input}`);
+      calls += 1;
+      return new Response(JSON.stringify({ message: "Sorry. Your account was suspended" }), {
+        status: 403,
+        headers: { "content-type": "application/json", ...extra }
+      });
+    };
+    const response = await worker.fetch(makeRequest("/api/health"), baseEnv(), {});
+    const body = await responseJson(response);
+    assert.equal(response.status, 403);
+    assert.equal(body.reason, "github_account_suspended");
+    assert.equal(body.token_warning ?? null, null);
+    assert.equal(body.next_action_code, "contact_github_support");
+    assert.match(body.next_action, /GitHub Support/);
+    assert.equal(calls, 1);
+  }
+  console.log("PASS: Worker names a suspended account instead of blaming the token or a rate limit");
+}
+
 async function testGithubUnknownForbiddenClassificationIsNeutral() {
   globalThis.fetch = async (input) => {
     const url = String(input);
@@ -2693,6 +2717,7 @@ try {
   await testMissingCodespaceNameIsActionable();
   await testGithubRateLimitClassification();
   await testGithubScopeFailureClassification();
+  await testGithubSuspendedAccountIsNamed();
   await testGithubUnknownForbiddenClassificationIsNeutral();
   await testWakeSettlingIncludesRetryMetadata();
   await testHealthCanSkipRouteProbe();

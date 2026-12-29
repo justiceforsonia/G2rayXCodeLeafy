@@ -589,7 +589,10 @@ class GitHubCodespaceCoordinator(
         val bodyMessage = runCatching {
             response.errorBody()?.string()?.let(errorAdapter::fromJson)?.message
         }.getOrNull()?.takeIf { it.isNotBlank() }
-        val rateLimited = response.code() == 429 || (response.code() == 403 && (
+        // Told apart first: it can come with an empty request limit, but waiting never lifts it.
+        val suspended = response.code() == 403 &&
+            bodyMessage?.contains("account was suspended", ignoreCase = true) == true
+        val rateLimited = response.code() == 429 || (response.code() == 403 && !suspended && (
                 response.headers()["X-RateLimit-Remaining"] == "0" ||
                 bodyMessage?.contains("secondary rate limit", ignoreCase = true) == true ||
                 bodyMessage?.contains("abuse detection", ignoreCase = true) == true ||
@@ -599,7 +602,10 @@ class GitHubCodespaceCoordinator(
             400 -> "GitHub rejected the Codespace lifecycle request."
             401 -> "GitHub token is invalid or expired."
             402 -> "GitHub quota or billing blocked the Codespace."
-            403 -> if (response.headers()["X-RateLimit-Remaining"] == "0") {
+            403 -> if (suspended) {
+                "GitHub suspended this account, so its Codespace cannot be started. " +
+                    "A new token does not change that; only GitHub Support can."
+            } else if (response.headers()["X-RateLimit-Remaining"] == "0") {
                 val reset = response.headers()["X-RateLimit-Reset"]
                 "GitHub API rate limit is exhausted${reset?.let { " until Unix time $it" }.orEmpty()}."
             } else if (rateLimited) {

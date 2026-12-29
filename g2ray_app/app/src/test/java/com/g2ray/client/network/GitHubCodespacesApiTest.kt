@@ -135,6 +135,22 @@ class GitHubCodespacesApiTest {
     }
 
     @Test
+    fun suspendedAccountIsNamedAndNeverTakenForATokenOrRateProblem() = runTest {
+        // GitHub's real answer on 2026-12-29, also once the hourly requests are used up.
+        for (headers in listOf(emptyMap(), mapOf("X-RateLimit-Remaining" to "0", "X-RateLimit-Reset" to "1600"))) {
+            val api = FakeGitHubApi(ArrayDeque(listOf(error(403, "Sorry. Your account was suspended", headers))))
+            val result = GitHubCodespaceCoordinator(api, nowMs = { 0L }, nowEpochMs = { 1_000_000L })
+                .ensureAvailable("demo", "token") as GitHubCodespaceOutcome.Failed
+            assertTrue(result.message, result.message.startsWith("GitHub suspended this account"))
+            assertEquals(false, "permission" in result.message)
+            assertEquals(false, result.retryAllowed)
+            assertEquals(null, result.retryAfterMs)
+            assertEquals(1, api.getCalls)
+            assertEquals(0, api.startCalls)
+        }
+    }
+
+    @Test
     fun permissionAuthQuotaAndMissingCodespaceErrorsRemainTerminal() = runTest {
         for (code in listOf(400, 401, 402, 403, 404, 405, 410, 415, 422)) {
             val api = FakeGitHubApi(ArrayDeque(listOf(error(code, "Request rejected"))))
