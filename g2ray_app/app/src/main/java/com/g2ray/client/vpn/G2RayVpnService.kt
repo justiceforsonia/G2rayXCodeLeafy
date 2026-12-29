@@ -4156,7 +4156,8 @@ class G2RayVpnService : VpnService() {
                 var failedHandoffRetry: Long? = null
                 markTunnelUnverified("$retryReason Retrying automatically in ${(retryDelay + 999L) / 1000L}s...")
                 val lineIsBack = AtomicBoolean()
-                val lineWatch = if (currentLineSilence() == null) null else launch {
+                val silence = currentLineSilence()
+                val lineWatch = if (silence == null) null else launch {
                     val gateways = lineCheckGateways()
                     if (gateways.isNotEmpty()) lineIsBack.set(
                         lineAnswers(gateways, retryDelay + backoff, OUTAGE_LINE_CHECK_MS, OUTAGE_LINE_CHECKS_AT_ONCE)
@@ -4206,6 +4207,8 @@ class G2RayVpnService : VpnService() {
                     } catch (error: Exception) {
                         RunningRouteResult(false, error.localizedMessage ?: "Recovery temporarily unavailable")
                     }
+                    // The return of the line is a reason for one early attempt, not for a row of them.
+                    if (lineIsBack.get() && lineSilence === silence && route.error != SILENT_LINE) lineSilence = null
                     retryWaitMs = route.retryAfterMs
                     retryReason = route.error ?: retryReason
                     retryNetworkGeneration = underlyingNetworkGeneration.get()

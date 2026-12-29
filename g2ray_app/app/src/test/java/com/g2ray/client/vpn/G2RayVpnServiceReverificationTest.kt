@@ -641,10 +641,43 @@ class G2RayVpnServiceReverificationTest {
                 tick(1_000L)
             }
             assertTrue("$seconds s of patience", seconds > 60)
-            // The next attempt is due after ten seconds.
+            // The next attempt is due after ten seconds, the one after it twenty seconds later.
             signal = true
+            repeat(4) { tick(1_000L) }
+            assertEquals("the return of the line is worth an early attempt", 2, bridge.stops)
+            repeat(12) { tick(1_000L) }
+            assertEquals("but not a row of them", 2, bridge.stops)
+        }
+    }
+
+    @Test
+    fun aLineThatFallsSilentAgainIsWatchedFurther() = runTest {
+        var signal = false
+        var answersLeft = 1
+        val probe = CountingProbe().apply { onProbe = { RunningRouteResult(signal && answersLeft > 1, "Fixture silent line") } }
+        withConnectedService(probe) { service, bridge ->
+            useTwoGateways(service) { signal && answersLeft-- > 0 }
+            // The outage lasts longer than a minute already, and the one repair is over.
+            tick(90_000L)
+            val outage = Class.forName(G2RayVpnService::class.java.name + "\$LineSilence").declaredConstructors
+                .single { it.parameterCount == 4 }.apply { isAccessible = true }.newInstance(
+                    field(service, "activeLifecycleToken"),
+                    (field(service, "underlyingNetworkGeneration") as AtomicLong).get(), 0L, true
+                )
+            setField(service, "lineSilence", outage)
+            setField(service, "desiredConnected", true)
+            schedulePersistentReconnect(service)
+            tick(1_000L)
+            signal = true // for one answer only
+            repeat(8) { tick(1_000L) }
+            assertTrue(answersLeft < 1)
+            assertFalse(VpnStateRepository.state.value.tunnelVerified)
+
+            // The next attempt is due after ten seconds.
+            answersLeft = 1_000
             repeat(3) { tick(1_000L) }
-            assertEquals(2, bridge.stops)
+            assertTrue(VpnStateRepository.state.value.message, VpnStateRepository.state.value.tunnelVerified)
+            assertEquals("the running core continues by itself", 0, bridge.stops)
         }
     }
 
