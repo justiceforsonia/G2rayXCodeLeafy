@@ -95,6 +95,7 @@ jobs:
           python3 tests/xray_isolated_server_pair_check_test.py
           python3 tests/native_checkout_eol_test.py
           python3 tests/analyze_vpn_load_test.py
+          python3 tests/check_pc_leaks_test.py
           python3 tests/synthetic_integrity_endpoint_test.py
           python3 -I -B -m unittest discover -s tests -p g2ray_sync_server_test.py -v
 

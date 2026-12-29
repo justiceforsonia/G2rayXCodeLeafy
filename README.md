@@ -182,6 +182,25 @@ behavior suite includes Linux process/deadline semantics; Git Bash on Windows
 does not certify those Linux cases. Native source builds, CI, mocked checks,
 phone tests and deployed behavior are separate kinds of evidence.
 
+## Checking A PC For Leaks
+
+```bash
+python scripts/check-pc-leaks.py
+```
+
+The script sends a few small requests and compares what websites see over TCP, over
+UDP (WebRTC) and through name lookups. It ends with 0 if it saw no leak, 1 for a leak
+and 2 if it could not tell. It speaks for Python: a proxy tool can treat another
+program differently, and everything with a direct rule shows the real address.
+
+On 29 December 2026 it found a leak on a PC that uses Proxifier with the DNS server
+8.8.8.8. Pages came from the server in the USA, but Windows asked for the names outside
+the tunnel, and Google hands a part of the asker's address on to websites' DNS servers.
+In Proxifier, open **Profile > Name Resolution**, turn off **Detect DNS settings
+automatically** and turn on **Resolve hostnames through proxy**. Names in its exclusion
+list are still looked up directly. Run the script again after the change. The Android
+app does not use this path: it catches all lookups and sends them through the tunnel.
+
 ## Android Client
 
 Open [`g2ray_app`](g2ray_app/README.md) in Android Studio. Its build guide records
