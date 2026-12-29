@@ -92,7 +92,7 @@ jobs:
           cp g2ray_app/scripts/fixtures/g2ray_vless_xhttp_cancel_test.go "$tmp/Xray-core/proxy/vless/outbound/g2ray_vless_xhttp_cancel_test.go"
           cp g2ray_app/scripts/fixtures/g2ray_xhttp_dial_regression_test.go "$tmp/Xray-core/transport/internet/splithttp/g2ray_xhttp_dial_regression_test.go"
           cp g2ray_app/scripts/fixtures/g2ray_xhttp_request_lifecycle_test.go "$tmp/Xray-core/transport/internet/splithttp/g2ray_xhttp_request_lifecycle_test.go"
-          for name in frames warm resume silence stalled race order; do
+          for name in frames warm resume silence stalled race order late; do
             cp "g2ray_app/scripts/fixtures/g2ray_xhttp_${name}_test.go" "$tmp/Xray-core/transport/internet/splithttp/"
           done
           cp g2ray_app/scripts/fixtures/g2ray_route_choice_test.go "$tmp/Xray-core/app/router/"

@@ -583,6 +583,52 @@ test also waits until Android has attached the interface that is really open.
 The seventh start in the work profile met the moment in which GitHub stopped that server
 after 89 minutes. No standby was set there, so the app had to start it again (58 s).
 
+### Connections that crawl only under load, 29 December
+
+With 24 requests at once, one in ten took about 3 s on the phone and one in a hundred 7 to
+8 s, although none failed. A trace on the PC, over the same server, showed a likely cause:
+all 18 slow answers sat on one of the shared connections, none of the other 438 did. That
+connection answered a single question in 0.23 s, but as soon as several things used it,
+answers took up to 4.3 s. The test of item 33 did not notice it: the connection passed that
+test in 0.62 s, faster than some good ones.
+
+So the core now watches the answers themselves. It knows the usual time of a small answer at
+each gateway. When one is overdue, this connection and another one get the same tiny question
+at the same moment:
+
+- If this one needs more than twice as long, it is replaced. Waiting requests are repeated
+  and downloads continue on the other connection, at once.
+- If both are slow, the line or the website is the cause and nothing changes. The same
+  applies behind a running download or upload, in a dead spot, and when the gateway refuses
+  the question.
+- New requests avoid a connection that owes an answer.
+
+Old and new core ran at the same time, each on a copy of the same simulated line, on which
+some connections crawl as soon as they are used:
+
+| Local, one connection in three crawls | Before | Now |
+| --- | --- | --- |
+| 24 requests at once, 90th percentile to the first byte, three lines | 3.9, 5.2 and 6.2 s | 0.6, 1.5 and 1.7 s |
+| The same, requests finished in 13 s | 292, 203 and 161 | 570, 394 and 464 |
+| Page with 37 files, median of two lines | 44 and 27 s | 2.4 and 2.4 s |
+| Page, line on which half of the connections crawl | 22 s | 3.6 s |
+
+On lines without such connections, and over the real line from the PC, both were equally fast
+within the usual spread, and no connection was given up. A single large download on such a
+connection, with nothing else beside it, is still left to the test of item 33.
+
+### Requests that start in a dead spot, 29 December
+
+A request that had no answer yet was given up after 8 to 16 s, even when the whole line was
+silent, so a page ended with an error. While nothing at all arrives from any gateway, such a
+request now waits up to 45 s like a running download. When the line works and only the server
+is missing, the app is still told after 8 s.
+
+| Local, 8 or 24 requests at once all the time | Before | Now |
+| --- | --- | --- |
+| Eight dead spots of 25 s | 9 requests failed | none |
+| Four dead spots of 38 to 40 s | 30 requests failed | none |
+
 ## Claims from other reviews that were checked and not applied
 
 | Proposal | Result |

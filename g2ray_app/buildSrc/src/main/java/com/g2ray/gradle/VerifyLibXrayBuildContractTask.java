@@ -135,21 +135,21 @@ public abstract class VerifyLibXrayBuildContractTask extends DefaultTask {
             "The native build must apply and attest the responsiveness patch.");
         require(script.contains("g2ray_xhttp_frames_test.go") && script.contains("g2ray_xhttp_warm_test.go") &&
                 script.contains("g2ray_xhttp_resume_test.go") && script.contains("g2ray_xhttp_silence_test.go") &&
-                script.contains("g2ray_xhttp_stalled_test.go") &&
+                script.contains("g2ray_xhttp_stalled_test.go") && script.contains("g2ray_xhttp_late_test.go") &&
                 script.contains("g2ray_route_choice_test.go") && script.contains("go test ./app/router") &&
                 script.contains("g2ray_tun_quic_test.go") && script.contains("g2ray_tun_ports_test.go") &&
                 script.contains("go test ./proxy/tun") &&
                 script.contains("g2ray_socks_udp_test.go") && script.contains("g2ray_free_port_test.go") &&
                 script.contains("go test ./proxy/socks ./transport/internet"),
-            "The native build must test resumable downloads, silent connections, stalled downloads, the warm pool, " +
+            "The native build must test resumable downloads, silent, stalled and slow connections, the warm pool, " +
                 "the route choice, QUIC rejection, port reuse and the local UDP relay.");
         require(patch.contains("X-G2ray-Frames") && patch.contains("resumableDownlinkReader") &&
-                patch.contains("pathWatch") && patch.contains("getWarmClient") &&
+                patch.contains("pathWatch") && patch.contains("isSlowerThan") && patch.contains("getWarmClient") &&
                 patch.contains("slowerThanLeast") &&
                 patch.contains("xray.tun.reject.quic") &&
                 patch.contains("TCPTimeWaitTimeoutOption(0)") && patch.contains("udpFlow") &&
                 patch.contains("nameServer") && patch.contains("anyFreePort"),
-            "The responsiveness patch is missing resumable downloads, silent path checks, the warm pool, " +
+            "The responsiveness patch is missing resumable downloads, checks for silent or slow paths, the warm pool, " +
                 "the route choice, QUIC rejection, port reuse or the local UDP relay.");
     }
 

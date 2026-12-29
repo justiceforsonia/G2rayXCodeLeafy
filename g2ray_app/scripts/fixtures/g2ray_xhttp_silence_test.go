@@ -256,9 +256,11 @@ func TestG2RayXHTTPOldServerKeepsItsPatience(t *testing.T) {
 }
 
 // While the network is away, a new connection finds no line at all. The caller
-// must get it back at once, and it must work when the network returns.
+// must get it back at once, and it must work when the network returns, even after a
+// time in which a server that answers others would have been given up.
 func TestG2RayXHTTPNewConnectionWithoutANetwork(t *testing.T) {
 	setG2RayDuration(t, downlinkRetryDelay, 5*time.Millisecond)
+	setG2RayDuration(t, downlinkStartLimit, 100*time.Millisecond)
 	origin, conns := startG2RayXHTTPServer(t)
 	edge := startG2RayHostileEdge(t, origin)
 	relay := startG2RaySilentRelay(t, edge.dest.NetAddr())
@@ -301,6 +303,53 @@ func TestG2RayXHTTPNewConnectionWithoutANetwork(t *testing.T) {
 		readG2RayBytes(t, client, "world")
 	case <-time.After(10 * time.Second):
 		t.Fatal("the connection never reached the server")
+	}
+}
+
+// When the line is fine and only the server is missing, the app must know it soon.
+func TestG2RayXHTTPNewConnectionToAMissingServerEndsSoon(t *testing.T) {
+	setG2RayDuration(t, downlinkRetryDelay, 5*time.Millisecond)
+	setG2RayDuration(t, downlinkStartLimit, 300*time.Millisecond)
+	origin, conns := startG2RayXHTTPServer(t)
+	edge := startG2RayHostileEdge(t, origin)
+	first, _ := edge.connect(t, conns)
+	defer first.Close()
+	edge.badGate.Store(true)
+	client := edge.dial(t)
+	defer client.Close()
+	start := time.Now()
+	_, err := client.Read(make([]byte, 1))
+	if took := time.Since(start); err == nil || took < 200*time.Millisecond || took > 3*time.Second {
+		t.Fatalf("the app was told %v after %v", err, took)
+	}
+}
+
+func TestG2RayXHTTPLastChance(t *testing.T) {
+	setG2RayDuration(t, downlinkStartLimit, 8*time.Second)
+	setG2RayDuration(t, downlinkResumeLimit, 45*time.Second)
+	heard, back := lineHeard.Load(), lineBack.Load()
+	t.Cleanup(func() { lineHeard.Store(heard); lineBack.Store(back) })
+	start := time.Now()
+	for name, c := range map[string]struct {
+		heard []time.Duration // from the start of the request
+		limit time.Duration
+		want  time.Duration
+	}{
+		"nobody hears anything":       {[]time.Duration{-time.Second}, 8 * time.Second, 45 * time.Second},
+		"others are answered":         {[]time.Duration{-time.Second, time.Second, 7 * time.Second}, 8 * time.Second, 8 * time.Second},
+		"the line returns":            {[]time.Duration{-time.Second, 20 * time.Second, 21 * time.Second}, 8 * time.Second, 28 * time.Second},
+		"the line returns very late":  {[]time.Duration{-time.Second, 43 * time.Second}, 8 * time.Second, 45 * time.Second},
+		"a running download":          {[]time.Duration{-time.Second, time.Second}, 45 * time.Second, 45 * time.Second},
+		"a running download, silence": {[]time.Duration{-time.Second, 20 * time.Second}, 45 * time.Second, 45 * time.Second},
+	} {
+		lineHeard.Store(int64(start.Add(-2 * time.Second).Sub(processStart)))
+		lineBack.Store(0)
+		for _, at := range c.heard {
+			noteHeard(start.Add(at))
+		}
+		if got := lastChance(start, c.limit).Sub(start); got != c.want {
+			t.Errorf("%s: %v instead of %v", name, got, c.want)
+		}
 	}
 }
 

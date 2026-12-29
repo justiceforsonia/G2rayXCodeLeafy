@@ -53,6 +53,7 @@ public class VerifyLibXrayBuildContractTaskTest {
             g2ray_xhttp_resume_test.go
             g2ray_xhttp_silence_test.go
             g2ray_xhttp_stalled_test.go
+            g2ray_xhttp_late_test.go
             g2ray_route_choice_test.go
             go test ./app/router
             g2ray_tun_quic_test.go
@@ -62,7 +63,7 @@ public class VerifyLibXrayBuildContractTaskTest {
             g2ray_free_port_test.go
             go test ./proxy/socks ./transport/internet
             """;
-        String patch = "X-G2ray-Frames resumableDownlinkReader pathWatch getWarmClient slowerThanLeast xray.tun.reject.quic " +
+        String patch = "X-G2ray-Frames resumableDownlinkReader pathWatch isSlowerThan getWarmClient slowerThanLeast xray.tun.reject.quic " +
             "TCPTimeWaitTimeoutOption(0) udpFlow nameServer anyFreePort";
         VerifyLibXrayBuildContractTask.verifyResponsivenessContract(build, patch);
         for (String line : build.strip().split("\n")) {

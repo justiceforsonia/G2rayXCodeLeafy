@@ -173,7 +173,7 @@ index b60b8bd..0dbd44b 100644
  
  type EnvFlag struct {
 diff --git a/proxy/socks/server.go b/proxy/socks/server.go
-index e1d34a60..1c914869 100644
+index e1d34a6..1c91486 100644
 --- a/proxy/socks/server.go
 +++ b/proxy/socks/server.go
 @@ -185,7 +185,7 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
@@ -220,7 +220,7 @@ index e1d34a60..1c914869 100644
  		}
  	}
 diff --git a/proxy/tun/stack_gvisor.go b/proxy/tun/stack_gvisor.go
-index 8584616e..e66befaa 100644
+index 8584616..e66befa 100644
 --- a/proxy/tun/stack_gvisor.go
 +++ b/proxy/tun/stack_gvisor.go
 @@ -6,6 +6,7 @@ import (
@@ -277,7 +277,7 @@ index 8584616e..e66befaa 100644
  		Min:     tcpRXBufMinSize,
  		Default: tcpRXBufDefSize,
 diff --git a/proxy/tun/udp_fullcone.go b/proxy/tun/udp_fullcone.go
-index 1a1cb084..c258c119 100644
+index 1a1cb08..c258c11 100644
 --- a/proxy/tun/udp_fullcone.go
 +++ b/proxy/tun/udp_fullcone.go
 @@ -16,11 +16,19 @@ type packet struct {
@@ -502,7 +502,7 @@ index ec3128c..bc612bc 100644
  	} else {
  		// stringify the entire HTTP/1.1 request so it can be
 diff --git a/transport/internet/splithttp/dialer.go b/transport/internet/splithttp/dialer.go
-index 0e52a42..21b9854 100644
+index 0e52a42..fd3a5dc 100644
 --- a/transport/internet/splithttp/dialer.go
 +++ b/transport/internet/splithttp/dialer.go
 @@ -117,16 +117,17 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
@@ -569,7 +569,7 @@ index 0e52a42..21b9854 100644
  			},
  			IdleConnTimeout: net.ConnIdleTimeout,
  			ReadIdleTimeout: keepAlivePeriod,
-@@ -326,14 +347,31 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+@@ -326,14 +347,34 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
  		}
  	}
  
@@ -601,15 +601,18 @@ index 0e52a42..21b9854 100644
 +		client.path.server = serverName(dest, streamSettings)
 +		client.path.probe = client.askServer
 +		client.path.lost = func() { client.closed.Store(true) }
-+		client.path.another = func() bool {
++		client.path.record = connectRecordOf(dest)
++		client.path.another = func() *DefaultDialerClient {
 +			other, _ := getHTTPClient(context.Background(), dest, streamSettings)
-+			conn, ok := other.(*DefaultDialerClient)
-+			return ok && conn != client && conn.IsReady() && !conn.OnSlowPath()
++			if conn, ok := other.(*DefaultDialerClient); ok && conn != client && conn.IsReady() && !conn.OnSlowPath() {
++				return conn
++			}
++			return nil
 +		}
  	}
  
  	return client
-@@ -403,6 +441,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -403,6 +444,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  	requestURL2 := requestURL
  	httpClient2 := httpClient
  	xmuxClient2 := xmuxClient
@@ -617,7 +620,7 @@ index 0e52a42..21b9854 100644
  	if transportConfiguration.DownloadSettings != nil {
  		globalDialerAccess.Lock()
  		if streamSettings.DownloadSettings == nil {
-@@ -445,6 +484,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -445,6 +487,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  		requestURL2.Path = config2.GetNormalizedPath()
  		requestURL2.RawQuery = config2.GetNormalizedQuery()
  		httpClient2, xmuxClient2 = getHTTPClient(ctx, dest2, memory2)
@@ -625,7 +628,7 @@ index 0e52a42..21b9854 100644
  		errors.LogInfo(ctx, fmt.Sprintf("XHTTP is downloading from %s, mode %s, HTTP version %s, host %s", dest2, "stream-down", httpVersion2, requestURL2.Host))
  	}
  
-@@ -487,6 +527,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -487,6 +530,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  	}()
  
  	var err error
@@ -633,7 +636,7 @@ index 0e52a42..21b9854 100644
  	if mode == "stream-one" {
  		requestURL.Path = transportConfiguration.GetNormalizedPath()
  		if xmuxClient != nil {
-@@ -502,7 +543,16 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -502,7 +546,16 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  		if xmuxClient2 != nil {
  			xmuxClient2.LeftRequests.Add(-1)
  		}
@@ -651,7 +654,7 @@ index 0e52a42..21b9854 100644
  		if err != nil { // browser dialer only
  			return nil, err
  		}
-@@ -544,6 +594,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -544,6 +597,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  		defer uploadPipeReader.Interrupt()
  		var seq int64
  		var lastWrite time.Time
@@ -659,7 +662,7 @@ index 0e52a42..21b9854 100644
  
  		dynamicHTTPClient := httpClient
  		dynamicXmuxClient := xmuxClient
-@@ -587,21 +638,26 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -587,21 +641,26 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  					}
  				}
  
@@ -668,7 +671,7 @@ index 0e52a42..21b9854 100644
  
 -				if dynamicXmuxClient != nil && (dynamicXmuxClient.LeftRequests.Add(-1) <= 0 ||
 +				// A client that lost its connection would open one of its own for this stream.
-+				if dynamicXmuxClient != nil && (dynamicXmuxClient.LeftRequests.Add(-1) <= 0 || dynamicHTTPClient.IsClosed() ||
++				if dynamicXmuxClient != nil && (dynamicXmuxClient.LeftRequests.Add(-1) <= 0 || dynamicHTTPClient.IsClosed() || dynamicXmuxClient.onSlowPath() ||
  					(dynamicXmuxClient.UnreusableAt != time.Time{} && lastWrite.After(dynamicXmuxClient.UnreusableAt))) {
  					dynamicHTTPClient, dynamicXmuxClient = getHTTPClient(ctx, dest, streamSettings)
  				}
@@ -1219,7 +1222,7 @@ index 0000000..73345ad
 +}
 diff --git a/transport/internet/splithttp/g2ray_frozen.go b/transport/internet/splithttp/g2ray_frozen.go
 new file mode 100644
-index 0000000..cd6e0f8
+index 0000000..29a3181
 --- /dev/null
 +++ b/transport/internet/splithttp/g2ray_frozen.go
 @@ -0,0 +1,153 @@
@@ -1295,7 +1298,7 @@ index 0000000..cd6e0f8
 +	r.mu.Lock()
 +	defer r.mu.Unlock()
 +	r.watch = w
-+	c.path.follow(w, func() { r.moveSoon(w) })
++	c.path.follow(w, func(idle bool) bool { return r.moveSoon(w, idle) })
 +	w.beats = time.AfterFunc(frozenBeats.get(), func() { r.checkBeats(w, false) })
 +	return func() {
 +		c.path.unfollow(w)
@@ -1376,12 +1379,292 @@ index 0000000..cd6e0f8
 +	body := w.carrier.body
 +	go func() { _ = body.Close() }()
 +}
+diff --git a/transport/internet/splithttp/g2ray_late.go b/transport/internet/splithttp/g2ray_late.go
+new file mode 100644
+index 0000000..b47cbf0
+--- /dev/null
++++ b/transport/internet/splithttp/g2ray_late.go
+@@ -0,0 +1,274 @@
++package splithttp
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"time"
++
++	"github.com/xtls/xray-core/common/errors"
++)
++
++// Some connections answer a single question at once, but as soon as a page loads
++// over them every answer takes seconds, while others to the same address need half a
++// second. The order of the packets shows most of these, but not all, and not every
++// system tells it. So when an answer is overdue, this connection and another one get
++// the same small question at the same time. If this one is clearly slower, everything
++// continues elsewhere.
++var (
++	lateMargin   = tune(200 * time.Millisecond) // on top of one and a half times the usual
++	worseMargin  = tune(300 * time.Millisecond) // on top of twice the time of the other one
++	comparePause = tune(time.Second)            // between two comparisons at one address
++	leavePause   = tune(2 * time.Second)        // after a connection was left, doubles every time
++)
++
++const (
++	smallRequest   = 8 << 10 // larger ones wait for their own upload
++	quickLeaves    = 3       // a whole pool may be replaced without a pause
++	longLeavePause = time.Minute
++)
++
++// errLeft ends a request that has to be sent again on another connection.
++var errLeft = errors.New("the connection is much slower than others")
++
++// patience is the time after which an answer is overdue, 0 if unknown.
++func (r *connectRecord) patience() time.Duration {
++	if r == nil {
++		return 0
++	}
++	r.Lock()
++	defer r.Unlock()
++	if r.usual == 0 {
++		return 0
++	}
++	return r.usual + r.usual/2 + lateMargin.get()
++}
++
++// learnAnswer follows the usual time of an answer, which single slow ones hardly change.
++func (r *connectRecord) learnAnswer(took time.Duration) {
++	if r == nil {
++		return
++	}
++	r.Lock()
++	defer r.Unlock()
++	switch {
++	case r.usual == 0:
++		r.usual = took
++	case took > r.usual:
++		r.usual = min(took, r.usual+r.usual/16)
++	default:
++		r.usual -= (r.usual - took) / 8
++	}
++}
++
++// mayCompare keeps a line that is bad as a whole from questions and new connections.
++func (r *connectRecord) mayCompare() bool {
++	r.Lock()
++	defer r.Unlock()
++	now := time.Now()
++	if now.Before(r.calm) || now.Before(r.ports.paused) {
++		return false
++	}
++	r.calm = now.Add(comparePause.get())
++	return true
++}
++
++func (r *connectRecord) noteLeft() {
++	r.Lock()
++	defer r.Unlock()
++	now := time.Now()
++	if now.Sub(r.left) > 2*longLeavePause {
++		r.lefts, r.pause = 0, 0
++	}
++	if r.lefts++; r.lefts > quickLeaves {
++		r.pause = min(max(2*r.pause, leavePause.get()), longLeavePause)
++	}
++	r.left, r.calm = now, now.Add(r.pause)
++}
++
++// sentRequest is a small request without an answer.
++type sentRequest struct {
++	at       time.Time
++	patience time.Duration
++	timer    *time.Timer
++	stop     context.CancelFunc
++	left     bool
++}
++
++// overdue is called with the mu of w held. An answer to a later request shows that the
++// connection is fine and only the website takes its time.
++func (r *sentRequest) overdue(w *pathWatch) bool {
++	return r.patience > 0 && r.at.After(w.proof) && time.Since(r.at) >= r.patience
++}
++
++// expect notes a request before it is sent. It is called with mu held.
++func (w *pathWatch) expect(req *http.Request) (*http.Request, *sentRequest) {
++	if req.ContentLength > smallRequest {
++		w.large++
++		return req, nil
++	}
++	if len(w.conns) == 0 || w.record == nil {
++		return req, nil // it has to wait for the handshakes
++	}
++	ctx, stop := context.WithCancel(req.Context())
++	r := &sentRequest{at: time.Now(), patience: w.record.patience(), stop: stop}
++	if r.patience > 0 {
++		r.timer = time.AfterFunc(r.patience, func() { w.compare(r) })
++	}
++	if w.sent == nil {
++		w.sent = make(map[*sentRequest]struct{})
++	}
++	w.sent[r] = struct{}{}
++	return req.WithContext(ctx), r
++}
++
++// settle notes the end of a request. It is called with mu held.
++func (w *pathWatch) settle(req *http.Request, r *sentRequest, resp *http.Response, err error) error {
++	if r == nil {
++		if req.ContentLength > smallRequest {
++			w.large--
++		}
++		return err
++	}
++	delete(w.sent, r)
++	if r.timer != nil {
++		r.timer.Stop()
++	}
++	if err != nil {
++		r.stop()
++		if r.left && req.Context().Err() == nil {
++			return errLeft
++		}
++		return err
++	}
++	resp.Body = &releasingBody{ReadCloser: resp.Body, release: r.stop}
++	if resp.StatusCode == http.StatusOK {
++		took := time.Since(r.at)
++		if (r.patience == 0 || took < r.patience) && r.at.After(w.proof) {
++			w.proof = r.at
++		}
++		if !w.isBusy() {
++			w.record.learnAnswer(took)
++		}
++	}
++	return nil
++}
++
++type releasingBody struct {
++	io.ReadCloser
++	release context.CancelFunc
++}
++
++func (b *releasingBody) Close() error {
++	defer b.release()
++	return b.ReadCloser.Close()
++}
++
++// isBusy is true when a transfer explains why others have to wait.
++func (w *pathWatch) isBusy() bool {
++	w.countRead(0, time.Now())
++	return w.large > 0 || w.before+w.fresh >= bulkTraffic
++}
++
++// isLate reports whether the connection owes an answer for too long.
++func (w *pathWatch) isLate() bool {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	return w.owesAnswer()
++}
++
++func (w *pathWatch) owesAnswer() bool {
++	for r := range w.sent {
++		if r.overdue(w) {
++			return true
++		}
++	}
++	return false
++}
++
++// compare finds out whether the connection itself delays a request.
++func (w *pathWatch) compare(r *sentRequest) {
++	w.mu.Lock()
++	if _, waits := w.sent[r]; !waits || r.left || !r.at.After(w.proof) {
++		w.mu.Unlock()
++		return
++	}
++	_, resumable := resumableServers.Load(w.server)
++	if w.comparing || !resumable || w.isBusy() || !w.record.mayCompare() {
++		r.timer.Reset(comparePause.get())
++		w.mu.Unlock()
++		return
++	}
++	w.comparing = true
++	w.mu.Unlock()
++
++	slower := false
++	if other := w.another(); other != nil {
++		slower = w.isSlowerThan(other)
++	}
++	w.mu.Lock()
++	w.comparing = false
++	slower = slower && w.owesAnswer() && !w.isBusy()
++	if _, waits := w.sent[r]; waits && !slower {
++		r.timer.Reset(comparePause.get())
++	}
++	w.mu.Unlock()
++	if slower {
++		w.record.noteLeft()
++		w.abandon()
++	}
++}
++
++// isSlowerThan asks both connections the same at the same time. If one of them ends
++// meanwhile, the question must not open another one.
++func (w *pathWatch) isSlowerThan(other *DefaultDialerClient) bool {
++	ctx, cancel := context.WithTimeout(context.Background(), examTimeout.get())
++	defer cancel()
++	ctx = context.WithValue(ctx, examKey{}, cancel)
++	own := make(chan struct{})
++	asked := time.Now()
++	go func() {
++		if w.probe(ctx) == nil {
++			close(own)
++		}
++	}()
++	if status, err := other.askStatus(ctx); err != nil || status != http.StatusOK {
++		return false
++	}
++	select {
++	case <-own:
++		w.mu.Lock()
++		defer w.mu.Unlock()
++		if asked.After(w.proof) {
++			w.proof = asked
++		}
++		return false
++	case <-time.After(time.Since(asked) + worseMargin.get()):
++		return true
++	}
++}
++
++// abandon continues everything elsewhere that this connection still has to do.
++func (w *pathWatch) abandon() {
++	errors.LogInfo(context.Background(), "XHTTP connection answers much later than others, moving to another one")
++	w.lost()
++	w.mu.Lock()
++	for c := range w.conns {
++		c.order.crawls.Store(true)
++		c.dialed.record.learnPort(c.raw.LocalAddr(), false)
++	}
++	for r := range w.sent {
++		r.left = true
++		r.stop()
++	}
++	w.mu.Unlock()
++	w.leave()
++}
++
++// IsLate reports whether a new request should rather use another connection.
++func (c *DefaultDialerClient) IsLate() bool { return c.path.isLate() }
++
++func (c *XmuxClient) isLate() bool {
++	conn, ok := c.XmuxConn.(interface{ IsLate() bool })
++	return ok && conn.IsLate()
++}
 diff --git a/transport/internet/splithttp/g2ray_order.go b/transport/internet/splithttp/g2ray_order.go
 new file mode 100644
-index 0000000..e27930d
+index 0000000..643a64d
 --- /dev/null
 +++ b/transport/internet/splithttp/g2ray_order.go
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,284 @@
 +package splithttp
 +
 +import (
@@ -1539,42 +1822,49 @@ index 0000000..e27930d
 +	return ok && conn.IsUnproven()
 +}
 +
-+// leave continues the running downloads elsewhere as soon as another connection
-+// is ready. The pool replaces this one because it is on a slow path.
++// leave continues the downloads elsewhere as soon as another connection is ready, the
++// running ones at once and the idle ones little by little, because their websites may
++// answer at any time. The pool replaces this one because it is on a slow path.
 +func (w *pathWatch) leave() {
 +	if w.another == nil {
 +		return
 +	}
-+	for deadline := time.Now().Add(leaveLimit.get()); !w.another(); time.Sleep(leaveEvery.get()) {
++	for deadline := time.Now().Add(leaveLimit.get()); w.another() == nil; time.Sleep(leaveEvery.get()) {
 +		if time.Now().After(deadline) || !w.onSlowPath() {
 +			return
 +		}
 +	}
 +	w.mu.Lock()
-+	var move []func()
++	var move []func(idle bool) bool
 +	for _, f := range w.downloads {
 +		move = append(move, f)
 +	}
 +	w.mu.Unlock()
 +	for _, f := range move {
-+		f()
++		f(false)
++	}
++	for _, f := range move {
++		if f(true) {
++			time.Sleep(leaveEvery.get())
++		}
 +	}
 +}
 +
-+// moveSoon keeps an idle stream where it is, it ends or rotates by itself.
-+func (r *resumableDownlinkReader) moveSoon(w *frozenWatch) {
++func (r *resumableDownlinkReader) moveSoon(w *frozenWatch, idle bool) bool {
 +	r.mu.Lock()
 +	defer r.mu.Unlock()
-+	if !w.finished && r.err == nil && !r.waitsForApp() && time.Since(w.since) < recentPayload.get() {
-+		r.moveOn(w)
++	if w.finished || r.err != nil || (!idle && (r.waitsForApp() || time.Since(w.since) >= recentPayload.get())) {
++		return false
 +	}
++	r.moveOn(w)
++	return true
 +}
 +
-+func (w *pathWatch) follow(key *frozenWatch, move func()) {
++func (w *pathWatch) follow(key *frozenWatch, move func(idle bool) bool) {
 +	w.mu.Lock()
 +	defer w.mu.Unlock()
 +	if w.downloads == nil {
-+		w.downloads = make(map[*frozenWatch]func())
++		w.downloads = make(map[*frozenWatch]func(idle bool) bool)
 +	}
 +	w.downloads[key] = move
 +}
@@ -1595,7 +1885,7 @@ index 0000000..e27930d
 +
 +func (r *connectRecord) learnPort(addr net.Addr, good bool) {
 +	local, ok := addr.(*net.TCPAddr)
-+	if !ok {
++	if !ok || r == nil {
 +		return
 +	}
 +	r.Lock()
@@ -1622,6 +1912,9 @@ index 0000000..e27930d
 +
 +// lineIsBad reports whether other connections would not be any better.
 +func (r *connectRecord) lineIsBad() bool {
++	if r == nil {
++		return false
++	}
 +	r.Lock()
 +	defer r.Unlock()
 +	return time.Now().Before(r.ports.paused)
@@ -1658,10 +1951,10 @@ index 0000000..e27930d
 +}
 diff --git a/transport/internet/splithttp/g2ray_path.go b/transport/internet/splithttp/g2ray_path.go
 new file mode 100644
-index 0000000..debea3b
+index 0000000..5bc385e
 --- /dev/null
 +++ b/transport/internet/splithttp/g2ray_path.go
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,364 @@
 +package splithttp
 +
 +import (
@@ -1729,13 +2022,14 @@ index 0000000..debea3b
 +	server any // key of resumableServers
 +	probe  func(ctx context.Context) error
 +	lost   func()
-+	// another tells whether the pool has a better connection ready, and asks for one.
-+	another func() bool
++	// another returns a better connection of the pool that is ready, and asks for one.
++	another func() *DefaultDialerClient
++	record  *connectRecord
 +
 +	mu    sync.Mutex
 +	conns map[*trackedConn]struct{}
 +	// How to continue the downloads that run here on another connection.
-+	downloads map[*frozenWatch]func()
++	downloads map[*frozenWatch]func(idle bool) bool
 +	lastRead  time.Time
 +	waiting   int       // requests without an answer
 +	since     time.Time // start of the oldest wait
@@ -1745,6 +2039,11 @@ index 0000000..debea3b
 +
 +	fresh, before int64 // bytes read in this and the previous trafficWindow
 +	freshSince    time.Time
++
++	sent      map[*sentRequest]struct{}
++	large     int       // requests that carry a part of an upload
++	proof     time.Time // start of the last request that was answered in time
++	comparing bool
 +}
 +
 +// trafficWindow is long enough for a transfer that others starve for a moment.
@@ -1794,6 +2093,7 @@ index 0000000..debea3b
 +	w.mu.Lock()
 +	defer w.mu.Unlock()
 +	w.lastRead = time.Now()
++	noteHeard(w.lastRead)
 +	w.countRead(n, w.lastRead)
 +	if n >= pathDataSize && !w.asking {
 +		w.data = true
@@ -1808,10 +2108,12 @@ index 0000000..debea3b
 +		w.since = time.Now()
 +	}
 +	w.arm()
++	sending, sent := w.expect(req)
 +	w.mu.Unlock()
-+	resp, err := client.Do(req)
++	resp, err := client.Do(sending)
 +	w.mu.Lock()
 +	w.waiting--
++	err = w.settle(req, sent, resp, err)
 +	w.mu.Unlock()
 +	if err == nil && resp.StatusCode == http.StatusOK { // the edge also answers for a stopped server
 +		serverAnswered()
@@ -1965,17 +2267,22 @@ index 0000000..debea3b
 +
 +// askServer is answered before the server creates any session.
 +func (c *DefaultDialerClient) askServer(ctx context.Context) error {
++	_, err := c.askStatus(ctx)
++	return err
++}
++
++func (c *DefaultDialerClient) askStatus(ctx context.Context) (int, error) {
 +	req, err := http.NewRequestWithContext(ctx, http.MethodOptions, c.warmURL, nil)
 +	if err != nil {
-+		return err
++		return 0, err
 +	}
 +	req.Header.Set("Access-Control-Request-Method", http.MethodGet)
 +	resp, err := c.client.Do(req)
 +	if err != nil {
-+		return err
++		return 0, err
 +	}
 +	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-+	return resp.Body.Close()
++	return resp.StatusCode, resp.Body.Close()
 +}
 +
 +// trackedConn lets the pool notice an idle, reset, expired or silent connection.
@@ -2014,10 +2321,10 @@ index 0000000..debea3b
 +func G2RayAcceptedUploads() int64 { return acceptedUploads.Load() }
 diff --git a/transport/internet/splithttp/g2ray_race.go b/transport/internet/splithttp/g2ray_race.go
 new file mode 100644
-index 0000000..9361104
+index 0000000..c07540f
 --- /dev/null
 +++ b/transport/internet/splithttp/g2ray_race.go
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,202 @@
 +package splithttp
 +
 +import (
@@ -2047,6 +2354,11 @@ index 0000000..9361104
 +	sync.Mutex
 +	best  time.Duration
 +	ports portRecord
++	usual time.Duration // from a small request to its answer
++	calm  time.Time     // no connection is compared before
++	left  time.Time     // when the last one was given up
++	lefts int
++	pause time.Duration
 +}
 +
 +var connectRecords sync.Map // of address to *connectRecord
@@ -2217,10 +2529,10 @@ index 0000000..9361104
 +}
 diff --git a/transport/internet/splithttp/g2ray_resume.go b/transport/internet/splithttp/g2ray_resume.go
 new file mode 100644
-index 0000000..207e631
+index 0000000..c7c90b1
 --- /dev/null
 +++ b/transport/internet/splithttp/g2ray_resume.go
-@@ -0,0 +1,629 @@
+@@ -0,0 +1,661 @@
 +package splithttp
 +
 +import (
@@ -2245,7 +2557,7 @@ index 0000000..207e631
 +	downlinkRotateAge = tune(220 * time.Second)
 +	// How long to look for a way back before the app is told.
 +	downlinkResumeLimit = tune(45 * time.Second)
-+	// The same for a connection that never got its first answer.
++	// The same for a connection that never got its first answer although others do.
 +	downlinkStartLimit = tune(8 * time.Second)
 +	// A server without the empty first frame answers a quiet download only with
 +	// its next heartbeat, see writeDownlinkHeader. A dead path is found much sooner.
@@ -2289,9 +2601,41 @@ index 0000000..207e631
 +	return outage.Load() != nil || (over != nil && time.Since(*over) < returnTime.get())
 +}
 +
++// lineHeard is when any gateway sent something last, lineBack when that ended a long
++// silence, both since processStart.
++var lineHeard, lineBack atomic.Int64
++
++func noteHeard(now time.Time) {
++	at := int64(now.Sub(processStart))
++	if at-lineHeard.Swap(at) >= int64(downlinkStartLimit.get()) {
++		lineBack.Store(at)
++	}
++}
++
++// lastChance is when a request that keeps failing since start is given up. While nobody
++// hears anything, the line is to blame, and the request waits like a running download
++// instead of showing an error. After the return it gets its full time.
++func lastChance(start time.Time, limit time.Duration) time.Time {
++	longest := start.Add(max(limit, downlinkResumeLimit.get()))
++	begin := start.Sub(processStart)
++	if time.Duration(lineHeard.Load()) <= begin {
++		return longest
++	}
++	if back := time.Duration(lineBack.Load()); back > begin {
++		start = processStart.Add(back)
++	}
++	if end := start.Add(limit); end.Before(longest) {
++		return end
++	}
++	return longest
++}
++
 +// waitToRetry pauses for delay, or only for the shortest one once the server
 +// has answered anybody. It returns the next delay.
 +func waitToRetry(ctx context.Context, delay time.Duration, cause error) time.Duration {
++	if errors.Cause(cause) == errLeft { // another connection is ready
++		return delay
++	}
 +	if refusedByEdge(cause) { // answers to others say nothing about the request limit
 +		select {
 +		case <-ctx.Done():
@@ -2485,7 +2829,7 @@ index 0000000..207e631
 +
 +// reopen continues at the first missing byte, on a new connection if necessary.
 +func (r *resumableDownlinkReader) reopen(from string, limit time.Duration, cause error) (*downlinkCarrier, error) {
-+	deadline := time.Now().Add(limit)
++	start := time.Now()
 +	for delay := downlinkRetryDelay.get(); ; {
 +		if r.ctx.Err() != nil {
 +			return nil, io.ErrClosedPipe
@@ -2498,7 +2842,7 @@ index 0000000..207e631
 +			carrier.close()
 +			err = errDownlinkGone
 +		}
-+		if errors.Cause(err) == errDownlinkGone || time.Now().After(deadline) {
++		if errors.Cause(err) == errDownlinkGone || time.Now().After(lastChance(start, limit)) {
 +			return nil, errors.New("XHTTP download could not be resumed after ", cause).Base(err)
 +		}
 +		delay = waitToRetry(r.ctx, delay, err)
@@ -2936,10 +3280,10 @@ index 0000000..89b3a0b
 +func socketPackets(net.Conn) (packets, early uint32) { return 0, 0 }
 diff --git a/transport/internet/splithttp/g2ray_warm.go b/transport/internet/splithttp/g2ray_warm.go
 new file mode 100644
-index 0000000..39a95f7
+index 0000000..f7fd010
 --- /dev/null
 +++ b/transport/internet/splithttp/g2ray_warm.go
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,188 @@
 +package splithttp
 +
 +import (
@@ -2967,6 +3311,8 @@ index 0000000..39a95f7
 +	streamWeight = 8 << 10
 +	// bulkTraffic is what a video, a download or an upload exceeds.
 +	bulkTraffic = 128 << 10
++	// lateLoad leaves a connection that owes an answer to those who have no other.
++	lateLoad = 1 << 10
 +)
 +
 +// Traffic returns the bytes that a new request would queue behind: uploads
@@ -3063,7 +3409,7 @@ index 0000000..39a95f7
 +		m.newXmuxClient()
 +	}
 +	replaced := len(ready) >= int(m.connections)
-+	spare := 0 // connections without a transfer, now or in a moment
++	spare := 0 // connections without a transfer or late answers, now or in a moment
 +	kept := m.xmuxClients[:0]
 +	for _, c := range m.xmuxClients {
 +		drop := false
@@ -3071,7 +3417,7 @@ index 0000000..39a95f7
 +		case c.isExpiring(now):
 +			drop = replaced
 +		case c.isReady():
-+			if c.traffic() < bulkTraffic {
++			if c.traffic() < bulkTraffic && !c.isLate() {
 +				spare++
 +			}
 +		case fresh > int(m.connections) && !c.isWarming():
@@ -3107,6 +3453,9 @@ index 0000000..39a95f7
 +		load := int64(c.Running.Load()) + c.traffic()/streamWeight
 +		if c.isUnproven() {
 +			load += unprovenLoad
++		}
++		if c.isLate() {
++			load += lateLoad
 +		}
 +		switch {
 +		case best == nil || load < least:
@@ -3284,7 +3633,7 @@ index 05adc77..2163d1d 100644
  		if sockopt != nil && sockopt.TcpMptcp {
  			dialer.SetMultipathTCP(true)
 diff --git a/transport/internet/system_listener.go b/transport/internet/system_listener.go
-index 1999953e..6f53889d 100644
+index 1999953..6f53889 100644
 --- a/transport/internet/system_listener.go
 +++ b/transport/internet/system_listener.go
 @@ -35,7 +35,12 @@ func getControlFunc(ctx context.Context, sockopt *SocketConfig, controllers []fu

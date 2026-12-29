@@ -305,7 +305,7 @@ bounded wake/reverification, and Native also has a coarse physical-byte stall
 hint; neither is a guarantee of stall-free idle resume. See the
 [verification record](DEVICE_VERIFICATION_2026-10-12.md).
 
-The bundled core carries nine changes for browsing and app responsiveness:
+The bundled core carries ten changes for browsing and app responsiveness:
 
 - It connects its three shared edge connections in the background and replaces
   them before they run out, so page loads rarely wait for a new TLS handshake.
@@ -319,6 +319,13 @@ The bundled core carries nine changes for browsing and app responsiveness:
   core then tests each new connection with 16 small answers (about 27 KB). When
   the packets arrive in the wrong order, it replaces the connection, moves running
   downloads, and prefers ports next to those of a good connection from then on.
+- With a server built from the same source, a connection that only crawls while
+  several things use it is noticed as well. When a small request waits much longer
+  than usual, this connection and another one get the same tiny question at the same
+  moment. If this one needs more than twice as long, waiting requests are repeated and
+  downloads continue on the other one. When both are slow, the line or the website is
+  the cause and nothing changes. Meanwhile new requests avoid a connection that owes
+  an answer.
 - With a server built from the same source, XHTTP connections survive the edge.
   GitHub ends every response after 300 seconds, and a silent one after 100. The
   app moves each download before that, or continues at the exact byte after a
@@ -331,6 +338,8 @@ The bundled core carries nine changes for browsing and app responsiveness:
   reports that the other end still confirms data, the line is only slow and the
   connection stays. A dead one is reset, so that the system does not deliver its old
   requests after the return. The HTTP/2 health check alone needs 35 seconds.
+  While nothing at all arrives, as in a lift or tunnel, requests that just started also
+  wait up to 45 seconds for the line instead of failing after 8.
 - GitHub's edge can also freeze a single download while its connection goes on. A
   download that stops for three seconds in the middle of a transfer continues on a
   new request. That costs one small request when the website had just finished.
