@@ -114,8 +114,14 @@ func TestG2RayXHTTPEverythingLeavesAJammedConnection(t *testing.T) {
 	for _, s := range asking {
 		writeG2RayBytes(t, s.client, "question")
 	}
-	for range 6 { // a page opens more
-		if s := open(); time.Since(start) > 300*time.Millisecond && s.client.LocalAddr().String() == bad {
+	const overdue = 300 * time.Millisecond
+	for i := range 9 { // a page opens more
+		if i == 6 { // the last ones always when the answers are overdue
+			time.Sleep(overdue - time.Since(start))
+		}
+		// Its connection is chosen at the start. On a jammed one opening takes long.
+		begin := time.Since(start)
+		if s := open(); begin >= overdue && s.client.LocalAddr().String() == bad {
 			t.Error("a new stream was put on the jammed connection")
 		}
 	}
