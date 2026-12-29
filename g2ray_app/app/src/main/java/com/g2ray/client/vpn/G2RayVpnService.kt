@@ -157,8 +157,15 @@ internal data class ActiveStallWindow(
 
 class G2RayVpnService : VpnService() {
 
+    private val tunKeeper by lazy { TunKeeper(this) }
+
     @Volatile
     private var vpnInterface: ParcelFileDescriptor? = null
+        set(value) {
+            field = value
+            tunKeeper.hold(value, vpnInterfaceShape)
+        }
+    private var vpnInterfaceShape = ""
     private var vpnInterfaceIpv4Only: Boolean? = null
     private var vpnInterfaceFastDns: Boolean? = null
     private val lifecycleGuard = TunnelLifecycleGuard()
@@ -335,6 +342,8 @@ class G2RayVpnService : VpnService() {
         const val CHANNEL_ID = "g2ray_vpn_channel"
         const val ACTION_START = "com.g2ray.client.vpn.START"
         const val ACTION_STOP = "com.g2ray.client.vpn.STOP"
+        /** Sent by [TunKeeperService] after the process of a running VPN died. */
+        const val ACTION_RESTORE = "com.g2ray.client.vpn.RESTORE"
         const val ACTION_REVERIFY = "com.g2ray.client.vpn.REVERIFY"
         const val ACTION_REFRESH_POLICY = "com.g2ray.client.vpn.REFRESH_POLICY"
         const val EXTRA_RAW_PROFILE_URI = "com.g2ray.client.extra.RAW_PROFILE_URI"
@@ -1215,7 +1224,7 @@ class G2RayVpnService : VpnService() {
                 START_STICKY
             }
             ACTION_REFRESH_POLICY -> START_STICKY
-            null -> {
+            null, ACTION_RESTORE -> {
                 desiredConnected = true
                 startTunnel(null)
                 START_STICKY
@@ -1530,7 +1539,10 @@ class G2RayVpnService : VpnService() {
                         }
                     }
                     val captureExclusions = routingPolicy.excludedPackages
-                    var tun = vpnInterface ?: installTunInterface(lifecycleToken)
+                    // A start without an intent may follow the death of our process; see TunKeeper.
+                    val left = if (vpnInterface == null && intent == null) tunKeeper.takeBack(tunShape()) else null
+                    var tun = vpnInterface ?: left?.let { useTunInterface(lifecycleToken, it, tunShape()) }
+                        ?: installTunInterface(lifecycleToken)
                     registerUnderlyingNetworkMonitor()
                     val captureWasIpv4Only = vpnInterfaceIpv4Only ?: ipv4Only
                     if (intent != null) secureStore.putString(PREF_DESIRED_CONNECTED, "true")
@@ -1729,15 +1741,25 @@ class G2RayVpnService : VpnService() {
         return builder.establish()
     }
 
+    /** Everything [establishTunInterface] depends on. */
+    private fun tunShape(): String =
+        "$ipv4Only|$fastDnsEnabled|${routingPolicy.excludedPackages.sorted().joinToString(",")}"
+
     private fun installTunInterface(lifecycleToken: Long): ParcelFileDescriptor {
+        val shape = tunShape()
         val tun = establishTunInterface()
             ?: throw IllegalStateException("Android refused to create the VPN interface")
+        return useTunInterface(lifecycleToken, tun, shape)
+    }
+
+    private fun useTunInterface(lifecycleToken: Long, tun: ParcelFileDescriptor, shape: String): ParcelFileDescriptor {
         synchronized(this) {
             if (destroyed || !lifecycleGuard.isCurrent(lifecycleToken)) {
                 tun.close()
                 throw CancellationException("VPN stopped while establishing its interface")
             }
             val old = vpnInterface
+            vpnInterfaceShape = shape
             vpnInterface = tun
             vpnInterfaceIpv4Only = ipv4Only
             vpnInterfaceFastDns = fastDnsEnabled
@@ -4843,6 +4865,7 @@ class G2RayVpnService : VpnService() {
         // Dialer callbacks may still arrive while Xray stops. Never clear a newer service.
         fun releaseOwner() {
             SocketProtector.releaseService(this)
+            tunKeeper.close()
             scope.cancel()
         }
         val cleanup = cleanupJob

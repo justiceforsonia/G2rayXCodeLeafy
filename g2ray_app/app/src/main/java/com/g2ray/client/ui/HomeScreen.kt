@@ -257,7 +257,17 @@ fun HomeScreen(
                 } else if (vpnUiState.tunnelState == TunnelState.Connected) {
                     Text("Verifying the live tunnel route...", style = MaterialTheme.typography.bodySmall)
                 }
-                Text("Android outside-VPN blocking: ${vpnBlockingStatusLabel(vpnUiState.blockConnectionsWithoutVpn)}",
+                if (vpnUiState.blockConnectionsWithoutVpn == false) {
+                    Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer)) {
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Your real IP can still get out", style = MaterialTheme.typography.titleMedium)
+                            Text(BLOCKING_OFF_TEXT, style = MaterialTheme.typography.bodyMedium)
+                            Button(onClick = { openVpnProtectionSettings(context) }) { Text("Open Android VPN settings") }
+                        }
+                    }
+                } else Text("Android outside-VPN blocking: ${vpnBlockingStatusLabel(vpnUiState.blockConnectionsWithoutVpn)}",
                     style = MaterialTheme.typography.bodySmall)
                 HorizontalDivider()
             }

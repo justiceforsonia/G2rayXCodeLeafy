@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import com.g2ray.client.vpn.ConnectionCheck
+import com.g2ray.client.vpn.LeakCheck
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
@@ -47,7 +48,7 @@ internal fun SettingSwitch(title: String, checked: Boolean, enabled: Boolean, he
 }
 
 @Composable
-private fun QuickConnectionCheck(connected: Boolean, vm: G2RayViewModel) {
+private fun ConnectedCheck(connected: Boolean, title: String, copyTitle: String, check: suspend (android.content.Context) -> String) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var job by remember { mutableStateOf<Job?>(null) }
@@ -59,25 +60,24 @@ private fun QuickConnectionCheck(connected: Boolean, vm: G2RayViewModel) {
             summary = ""
             job = scope.launch {
                 try {
-                    val cm = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
-                    summary = ConnectionCheck.run(cm, vm.routingPolicy.value)
+                    summary = check(context)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
-                    summary = "Connection check unavailable."
+                    summary = "Check unavailable."
                 } finally {
                     job = null
                 }
             }
         }
     }, enabled = connected || job != null) {
-        Text(if (job == null) "Check connection (512 KiB)" else "Cancel check")
+        Text(if (job == null) title else "Cancel check")
     }
     if (summary.isNotEmpty()) {
         Text(summary, style = MaterialTheme.typography.bodySmall)
         TextButton(onClick = {
-            context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("G2Ray timings", summary))
-        }) { Text("Copy timings") }
+            context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("G2Ray check", summary))
+        }) { Text(copyTitle) }
     }
 }
 
@@ -166,7 +166,13 @@ internal fun ConnectionSettingsScreen(vm: G2RayViewModel, onBack: () -> Unit) {
                 FeatureInfoButton(FeatureHelp.Protection)
             }
             HorizontalDivider()
-            QuickConnectionCheck(vpn.tunnelVerified && vpn.tunnelState == TunnelState.Connected, vm)
+            val connected = vpn.tunnelVerified && vpn.tunnelState == TunnelState.Connected
+            ConnectedCheck(connected, "Check for IP and location leaks", "Copy result") {
+                LeakCheck.run(it, vm.routingPolicy.value)
+            }
+            ConnectedCheck(connected, "Check connection (512 KiB)", "Copy timings") {
+                ConnectionCheck.run(checkNotNull(it.getSystemService(ConnectivityManager::class.java)), vm.routingPolicy.value)
+            }
             SettingSwitch("Connection diagnostics", diagnostics, true, FeatureHelp.Diagnostics, vm::setDiagnosticsEnabled)
             OutlinedButton(onClick = {
                 context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {

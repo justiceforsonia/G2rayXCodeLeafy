@@ -19,6 +19,10 @@ internal fun openVpnProtectionSettings(context: Context): Boolean {
     return false
 }
 
+internal const val BLOCKING_OFF_TEXT = "An app that avoids the VPN, or an update of G2Ray, can use your normal " +
+    "connection. Tap the gear beside G2Ray, then turn on Always-on VPN and Block connections without VPN. " +
+    "A work profile has its own switches."
+
 internal fun vpnBlockingStatusLabel(enabled: Boolean?): String = when (enabled) {
     true -> "Enabled"
     false -> "Not enabled"

@@ -57,6 +57,10 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
         <service
+            android:name=".vpn.TunKeeperService"
+            android:exported="false"
+            android:process=":keeper" />
+        <service
             android:name=".vpn.G2RayVpnService"
             android:permission="android.permission.BIND_VPN_SERVICE"
             android:exported="false"

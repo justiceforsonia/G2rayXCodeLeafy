@@ -202,16 +202,28 @@ Start VPN hands connection ownership to the service immediately, without a
 UI-side ping/wake preflight. Capture is installed before settings/native/wake
 waits. Repairs retain the capture interface; terminal errors stop forwarding
 and show **Blocked** with **Retry VPN** and **Disconnect VPN** controls. They
-must not silently restore the phone's direct Internet exit. OS blocking remains
-necessary if the process dies or Android cannot create/retain the interface.
+must not silently restore the phone's direct Internet exit.
+
+A small second process (`:keeper`, `vpn/TunKeeper.kt`) holds another handle on
+the VPN interface. If the app's main process dies, the interface therefore stays,
+traffic waits in it, and the service starts again and goes on with the same
+interface. Before, Android removed the interface at once and did not restart the
+service, so every app used the real address until G2Ray was opened again.
+OS blocking remains necessary: it alone covers an update or force stop of G2Ray,
+the seconds before the VPN is up after a reboot, and apps that choose the network
+card themselves. `scripts/leak-lab` shows each of these cases with packets.
 
 Open **Settings > Connection settings > Android VPN protection**, select G2Ray in Android's VPN settings,
 then enable **Always-on VPN** and **Block connections without VPN**. Both are
-system-controlled settings: the app cannot silently enable them. Without OS
-blocking, traffic may use the normal network after the VPN stops or its process
-dies. On Android 10+, Home displays the OS-reported blocking state while the
-service is running or retaining a Blocked guard; older versions show **Check Android settings**, not an
-unverified protection claim.
+system-controlled settings: the app cannot silently enable them. A work profile
+has its own two switches. On Android 10+, Home shows a warning with a button to
+these settings while the VPN runs without blocking; older versions show
+**Check Android settings**, not an unverified protection claim.
+
+**Settings > Connection settings > Check for IP and location leaks** asks through
+the VPN, like any other app, which address and country websites and calls see. It
+also lists what no VPN hides: the phone's time zone and language, the country of
+the SIM card and mobile network, and location that is switched on.
 
 A successful manual Codespace wake does not start VPN or verify its data path.
 While Blocked, wake updates preserve the service warning until an actual VPN retry.

@@ -1,6 +1,7 @@
 package com.g2ray.client
 
 import android.app.Application
+import android.os.Build
 import com.g2ray.client.data.AccountRepository
 import com.g2ray.client.data.DirectSender
 import com.g2ray.client.data.EncryptedPrefsStore
@@ -23,9 +24,16 @@ class G2RayApplication : Application() {
     private val diagnosticScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     override fun onCreate() {
         super.onCreate()
+        // The keeper process only holds the VPN interface. Saved data has one reader and writer.
+        if (isKeeperProcess()) return
         diagnosticScope.launch {
             DiagnosticEvents.setEnabled(runCatching { VpnEnginePreferences(secureStore).isDiagnosticsEnabled() }.getOrDefault(false))
         }
+    }
+    private fun isKeeperProcess(): Boolean {
+        val name = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) getProcessName()
+            else runCatching { File("/proc/self/cmdline").readText().trimEnd('\u0000') }.getOrDefault("")
+        return name.endsWith(":keeper")
     }
     internal val secureStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { EncryptedPrefsStore(this) }
     internal val quotaEstimates by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { QuotaEstimateStore(secureStore) }

@@ -49,6 +49,16 @@ class G2RayVpnServiceAlwaysOnTest {
     }
 
     @Test
+    fun theKeepersRestartAfterACrashQueuesTheVpn() = runTest {
+        withService { service, _ ->
+            assertEquals(VpnService.START_STICKY,
+                service.onStartCommand(Intent(G2RayVpnService.ACTION_RESTORE), 0, 1))
+            assertTrue(field(service, "desiredConnected") as Boolean)
+            assertNotNull("Traffic would wait in the interface for ever", field(service, "startJob"))
+        }
+    }
+
+    @Test
     fun duplicateSystemStartDoesNotReplaceAnAlreadyQueuedStartup() = runTest {
         withService { service, _ ->
             service.onStartCommand(Intent(VpnService.SERVICE_INTERFACE), 0, 1)
