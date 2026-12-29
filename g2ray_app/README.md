@@ -356,6 +356,15 @@ The bundled core carries ten changes for browsing and app responsiveness:
   YouTube and similar apps switch to TCP without a timeout. This is off only while
   a custom rule asks for UDP 443 itself, and HEV mode does not have it.
 
+It also fixes two faults of Xray itself that `scripts/leak-lab` brought up:
+
+- After a stop, Xray still wrote late answers to the number of the closed VPN handle.
+  Android gives that number to the next file, so a packet could land in the app's
+  settings file. Android then reads that file as empty, and all accounts are gone. The
+  core now has a handle of its own and writes nothing once it is closed.
+- In HEV mode the whole app crashed when a program hung up before the answer to its
+  UDP request. Without Android's blocking that also exposed the real address.
+
 Both engines use a 1500-byte Android VPN MTU. The physical network and the
 Codespaces edge still determine the final latency and throughput, so compare
 them on the same phone, network, and VLESS profile before choosing one.

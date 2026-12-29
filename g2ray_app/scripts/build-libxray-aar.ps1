@@ -28,6 +28,7 @@ $XrayXhttpLateTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_late_test.go
 $XrayRouteChoiceTests = Join-Path $PSScriptRoot "fixtures\g2ray_route_choice_test.go"
 $XrayTunQuicTests = Join-Path $PSScriptRoot "fixtures\g2ray_tun_quic_test.go"
 $XrayTunPortTests = Join-Path $PSScriptRoot "fixtures\g2ray_tun_ports_test.go"
+$XrayTunCloseTests = Join-Path $PSScriptRoot "fixtures\g2ray_tun_close_test.go"
 $XraySocksUdpTests = Join-Path $PSScriptRoot "fixtures\g2ray_socks_udp_test.go"
 $XrayFreePortTests = Join-Path $PSScriptRoot "fixtures\g2ray_free_port_test.go"
 $XrayFakeDnsTests = Join-Path $PSScriptRoot "fixtures\g2ray_fakedns_restart_test.go"
@@ -91,7 +92,7 @@ foreach ($inputFile in @($XrayXhttpPatch, $XrayXhttpClosePatch, $XrayXhttpTests,
         throw "A required XHTTP patch or regression fixture is missing: '$inputFile'."
     }
 }
-foreach ($inputFile in @($XrayResponsivenessPatch, $XrayXhttpFramesTests, $XrayXhttpWarmTests, $XrayXhttpResumeTests, $XrayXhttpSilenceTests, $XrayXhttpStalledTests, $XrayXhttpRaceTests, $XrayXhttpOrderTests, $XrayXhttpLateTests, $XrayTunQuicTests, $XrayTunPortTests, $XraySocksUdpTests, $XrayFreePortTests, $XrayFakeDnsTests)) {
+foreach ($inputFile in @($XrayResponsivenessPatch, $XrayXhttpFramesTests, $XrayXhttpWarmTests, $XrayXhttpResumeTests, $XrayXhttpSilenceTests, $XrayXhttpStalledTests, $XrayXhttpRaceTests, $XrayXhttpOrderTests, $XrayXhttpLateTests, $XrayTunQuicTests, $XrayTunPortTests, $XrayTunCloseTests, $XraySocksUdpTests, $XrayFreePortTests, $XrayFakeDnsTests)) {
     if (-not (Test-Path -LiteralPath $inputFile -PathType Leaf)) {
         throw "A required responsiveness patch or regression fixture is missing: '$inputFile'."
     }
@@ -240,6 +241,7 @@ Copy-Item -LiteralPath $XrayXhttpLateTests -Destination (Join-Path $xrayCoreDir 
 Copy-Item -LiteralPath $XrayRouteChoiceTests -Destination (Join-Path $xrayCoreDir "app\router\g2ray_route_choice_test.go")
 Copy-Item -LiteralPath $XrayTunQuicTests -Destination (Join-Path $xrayCoreDir "proxy\tun\g2ray_tun_quic_test.go")
 Copy-Item -LiteralPath $XrayTunPortTests -Destination (Join-Path $xrayCoreDir "proxy\tun\g2ray_tun_ports_test.go")
+Copy-Item -LiteralPath $XrayTunCloseTests -Destination (Join-Path $xrayCoreDir "proxy\tun\g2ray_tun_close_test.go")
 Copy-Item -LiteralPath $XraySocksUdpTests -Destination (Join-Path $xrayCoreDir "proxy\socks\g2ray_socks_udp_test.go")
 Copy-Item -LiteralPath $XrayFreePortTests -Destination (Join-Path $xrayCoreDir "transport\internet\g2ray_free_port_test.go")
 Copy-Item -LiteralPath $XrayFakeDnsTests -Destination (Join-Path $xrayCoreDir "app\dns\fakedns\g2ray_fakedns_restart_test.go")
@@ -254,7 +256,7 @@ try {
     go test ./app/router -run '^TestG2RayRouteChoice' -count=1 -timeout=60s
     if ($LASTEXITCODE -ne 0) { throw "The patched route choice fixture failed." }
     go test ./proxy/tun -count=1 -timeout=60s
-    if ($LASTEXITCODE -ne 0) { throw "The patched TUN QUIC rejection or port reuse fixtures failed." }
+    if ($LASTEXITCODE -ne 0) { throw "The patched TUN QUIC rejection, port reuse or close fixtures failed." }
     # Only Linux can show the shared ports of the second one; CI runs it there.
     go test ./proxy/socks ./transport/internet -run '^TestG2Ray' -count=1 -timeout=60s
     if ($LASTEXITCODE -ne 0) { throw "The patched local UDP relay fixtures failed." }

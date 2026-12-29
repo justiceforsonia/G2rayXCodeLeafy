@@ -96,7 +96,7 @@ jobs:
             cp "g2ray_app/scripts/fixtures/g2ray_xhttp_${name}_test.go" "$tmp/Xray-core/transport/internet/splithttp/"
           done
           cp g2ray_app/scripts/fixtures/g2ray_route_choice_test.go "$tmp/Xray-core/app/router/"
-          cp g2ray_app/scripts/fixtures/g2ray_tun_quic_test.go g2ray_app/scripts/fixtures/g2ray_tun_ports_test.go "$tmp/Xray-core/proxy/tun/"
+          cp g2ray_app/scripts/fixtures/g2ray_tun_quic_test.go g2ray_app/scripts/fixtures/g2ray_tun_ports_test.go g2ray_app/scripts/fixtures/g2ray_tun_close_test.go "$tmp/Xray-core/proxy/tun/"
           cp g2ray_app/scripts/fixtures/g2ray_socks_udp_test.go "$tmp/Xray-core/proxy/socks/"
           cp g2ray_app/scripts/fixtures/g2ray_free_port_test.go "$tmp/Xray-core/transport/internet/"
           cp g2ray_app/scripts/fixtures/g2ray_fakedns_restart_test.go "$tmp/Xray-core/app/dns/fakedns/"

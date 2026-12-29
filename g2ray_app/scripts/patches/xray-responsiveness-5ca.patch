@@ -219,6 +219,65 @@ index e1d34a6..1c91486 100644
  			udpServer.Dispatch(currentPacketCtx, *dest, payload)
  		}
  	}
+diff --git a/proxy/socks/temp_udp_listen.go b/proxy/socks/temp_udp_listen.go
+index 5e0dab0..c99bfb5 100644
+--- a/proxy/socks/temp_udp_listen.go
++++ b/proxy/socks/temp_udp_listen.go
+@@ -66,7 +66,10 @@ func (c *TempUDPConn) SetTimeout(d time.Duration) {
+ }
+ 
+ func (c *TempUDPConn) Close() error {
+-	c.Timer.SetTimeout(0)
++	// The timer starts only after the answer. A program that hangs up before it ends the relay here.
++	if c.Timer != nil {
++		c.Timer.SetTimeout(0)
++	}
+ 	c.AssociatedTCPConn.Close()
+ 	return c.PacketConn.Close()
+ }
+diff --git a/proxy/tun/g2ray_guard.go b/proxy/tun/g2ray_guard.go
+new file mode 100644
+index 0000000..7d076c9
+--- /dev/null
++++ b/proxy/tun/g2ray_guard.go
+@@ -0,0 +1,37 @@
++package tun
++
++import (
++	"sync"
++
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++)
++
++// guardedEndpoint lets nothing through to the TUN once its handle is given back.
++// Closing the gVisor stack ends only the reading side: a late answer is still written
++// to the same handle number, which by then may belong to another file of the app.
++type guardedEndpoint struct {
++	stack.LinkEndpoint
++	mu       sync.RWMutex
++	released bool
++}
++
++func (e *guardedEndpoint) WritePackets(packets stack.PacketBufferList) (int, tcpip.Error) {
++	e.mu.RLock()
++	defer e.mu.RUnlock()
++	if e.released {
++		return 0, &tcpip.ErrClosedForSend{}
++	}
++	return e.LinkEndpoint.WritePackets(packets)
++}
++
++// release waits for writes under way, then calls closeHandle, once.
++func (e *guardedEndpoint) release(closeHandle func() error) error {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	if e.released {
++		return nil
++	}
++	e.released = true
++	return closeHandle()
++}
 diff --git a/proxy/tun/stack_gvisor.go b/proxy/tun/stack_gvisor.go
 index 8584616..e66befa 100644
 --- a/proxy/tun/stack_gvisor.go
@@ -276,6 +335,60 @@ index 8584616..e66befa 100644
  	tcpRXBufOpt := tcpip.TCPReceiveBufferSizeRangeOption{
  		Min:     tcpRXBufMinSize,
  		Default: tcpRXBufDefSize,
+diff --git a/proxy/tun/tun_android.go b/proxy/tun/tun_android.go
+index f287bb1..5b82c1f 100644
+--- a/proxy/tun/tun_android.go
++++ b/proxy/tun/tun_android.go
+@@ -17,6 +17,8 @@ import (
+ type AndroidTun struct {
+ 	tunFd   int
+ 	options *Config
++	// guard also stands for the handle itself, before there is an endpoint.
++	guard guardedEndpoint
+ }
+ 
+ // DefaultTun implements Tun
+@@ -27,6 +29,13 @@ func NewTun(options *Config) (Tun, error) {
+ 	fd, err := strconv.Atoi(platform.NewEnvFlag(platform.TunFdKey).GetValue(func() string { return "0" }))
+ 	errors.LogInfo(context.Background(), "read Android Tun Fd ", fd, err)
+ 
++	// The app closes its handle when it wants to, and Android then gives the number to
++	// the next file. A handle of our own cannot become somebody else's.
++	fd, err = unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
++	if err != nil {
++		return nil, err
++	}
++
+ 	err = unix.SetNonblock(fd, true)
+ 	if err != nil {
+ 		_ = unix.Close(fd)
+@@ -44,7 +53,7 @@ func (t *AndroidTun) Start() error {
+ }
+ 
+ func (t *AndroidTun) Close() error {
+-	return nil
++	return t.guard.release(func() error { return unix.Close(t.tunFd) })
+ }
+ 
+ func (t *AndroidTun) Name() (string, error) {
+@@ -71,11 +80,16 @@ func (t *AndroidTun) Index() (int, error) {
+ }
+ 
+ func (t *AndroidTun) newEndpoint() (stack.LinkEndpoint, error) {
+-	return fdbased.New(&fdbased.Options{
++	endpoint, err := fdbased.New(&fdbased.Options{
+ 		FDs:               []int{t.tunFd},
+ 		MTU:               t.options.MTU,
+ 		RXChecksumOffload: true,
+ 	})
++	if err != nil {
++		return nil, err
++	}
++	t.guard.LinkEndpoint = endpoint
++	return &t.guard, nil
+ }
+ 
+ func setinterface(network, address string, fd uintptr, iface *net.Interface) error {
 diff --git a/proxy/tun/udp_fullcone.go b/proxy/tun/udp_fullcone.go
 index 1a1cb08..c258c11 100644
 --- a/proxy/tun/udp_fullcone.go

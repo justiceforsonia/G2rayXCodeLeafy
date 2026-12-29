@@ -1,0 +1,16 @@
+--- a/g2ray_app/app/src/main/java/com/g2ray/client/G2RayApplication.kt
++++ b/g2ray_app/app/src/main/java/com/g2ray/client/G2RayApplication.kt
+@@ -26,6 +26,13 @@
+         super.onCreate()
+         // The keeper process only holds the VPN interface. Saved data has one reader and writer.
+         if (isKeeperProcess()) return
++        // LAB ONLY, never in a package for a phone: trust the lab certificate in every process of the app.
++        val labCa = File(filesDir, "leak-lab-ca.pem")
++        if (labCa.exists()) com.g2ray.client.vpn.ReflectionXrayBridge().run {
++            runFromJson(newRunFromJsonRequest(filesDir.absolutePath,
++                """{"log":{"loglevel":"none"},"env":{"SSL_CERT_FILE":"${labCa.absolutePath}"},"outbounds":[{"protocol":"blackhole"}]}"""))
++            stop()
++        }
+         diagnosticScope.launch {
+             DiagnosticEvents.setEnabled(runCatching { VpnEnginePreferences(secureStore).isDiagnosticsEnabled() }.getOrDefault(false))
+         }

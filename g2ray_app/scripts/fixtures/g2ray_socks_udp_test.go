@@ -124,3 +124,48 @@ func TestG2RaySocksKeepsNameQuestionsApart(t *testing.T) {
 		}
 	}
 }
+
+// hangsUp is a program that asks for a UDP relay and is gone before the answer.
+type hangsUp struct {
+	gonet.Conn
+	writes int
+}
+
+func (c *hangsUp) Write(b []byte) (int, error) {
+	if c.writes++; c.writes > 1 { // The first one answers the greeting.
+		return 0, io.ErrClosedPipe
+	}
+	return c.Conn.Write(b)
+}
+
+// This used to end the whole app, and with it the VPN.
+func TestG2RaySocksSurvivesAHangUpBeforeTheUDPAnswer(t *testing.T) {
+	listener, err := gonet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	control, err := gonet.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer control.Close()
+	accepted, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer accepted.Close()
+	if _, err := control.Write([]byte{5, 1, 0, 5, 3, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{
+		Source:  net.DestinationFromAddr(accepted.RemoteAddr()),
+		Local:   net.DestinationFromAddr(accepted.LocalAddr()),
+		Gateway: net.DestinationFromAddr(listener.Addr()),
+	})
+	server := &Server{config: &ServerConfig{UdpEnabled: true}, policyManager: policy.DefaultManager{}, cone: true}
+	conn := &hangsUp{Conn: accepted}
+	if err := server.Process(ctx, net.Network_TCP, conn, &echoDispatcher{}); err == nil || conn.writes != 2 {
+		t.Fatalf("The relay request must fail at its answer: %v after %d writes", err, conn.writes)
+	}
+}
