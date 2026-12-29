@@ -163,6 +163,57 @@ class GitHubCodespacesApiTest {
         }
     }
 
+    // Two profiles of one phone wake the same Codespace at the same moment. GitHub tells one of
+    // them this with a 400, and that profile stayed without internet until someone tapped Retry.
+    @Test
+    fun startRefusedBecauseAnotherOneIsUnderwayWaitsForTheCodespace() = runTest {
+        var elapsed = 0L
+        val busy = "You may have too many codespaces starting at the same time. Please stop some and try again."
+        val api = FakeGitHubApi(
+            getResponses = ArrayDeque(listOf("Shutdown", "Starting", "Available").map {
+                Response.success(GitHubCodespaceResponse(name = "demo", state = it))
+            }),
+            startResponses = ArrayDeque(listOf(error(400, busy)))
+        )
+        val result = GitHubCodespaceCoordinator(api, nowMs = { elapsed }, sleep = { elapsed += it })
+            .ensureAvailable("demo", "token") as GitHubCodespaceOutcome.Ready
+        assertEquals(GitHubStartProvenance.START_OUTCOME_AMBIGUOUS, result.startProvenance)
+        assertEquals(1, api.startCalls)
+        assertEquals(4_500L, elapsed)
+    }
+
+    @Test
+    fun startRefusedBecauseOthersStartIsRepeatedEverMoreSlowlyWhileItStaysStopped() = runTest {
+        var elapsed = 0L
+        val starts = mutableListOf<Long>()
+        val refused = List(5) { error(400, "You may have too many codespaces starting at the same time.") }
+        val api = FakeGitHubApi(
+            getResponses = ArrayDeque(List(6) {
+                Response.success(GitHubCodespaceResponse(name = "demo", state = "Shutdown"))
+            } + Response.success(GitHubCodespaceResponse(name = "demo", state = "Available"))),
+            startResponses = ArrayDeque(refused +
+                Response.success(202, GitHubCodespaceResponse(name = "demo", state = "Starting")))
+        )
+        val result = GitHubCodespaceCoordinator(api, nowMs = { elapsed }, sleep = { elapsed += it }).ensureAvailable(
+            "demo", "token",
+            onProgress = { if (it.phase == GitHubCodespacePhase.STARTING) starts += elapsed }
+        ) as GitHubCodespaceOutcome.Ready
+        assertEquals(GitHubStartProvenance.START_SENT_ACKNOWLEDGED, result.startProvenance)
+        assertEquals(listOf(0L, 3_000L, 9_000L, 21_000L, 45_000L, 69_000L), starts)
+    }
+
+    @Test
+    fun anyOtherRejectedStartRemainsTerminal() = runTest {
+        val api = FakeGitHubApi(
+            getResponses = ArrayDeque(listOf(Response.success(GitHubCodespaceResponse(name = "demo", state = "Shutdown")))),
+            startResponses = ArrayDeque(listOf(error(400, "Problems parsing JSON")))
+        )
+        val result = GitHubCodespaceCoordinator(api, nowMs = { 0L }, sleep = {})
+            .ensureAvailable("demo", "token") as GitHubCodespaceOutcome.Failed
+        assertEquals(false, result.retryAllowed)
+        assertTrue(result.message, result.message.endsWith("GitHub: Problems parsing JSON"))
+    }
+
     private class FakeGitHubApi(
         private val getResponses: ArrayDeque<Response<GitHubCodespaceResponse>>,
         private val startResponses: ArrayDeque<Response<GitHubCodespaceResponse>> = ArrayDeque()

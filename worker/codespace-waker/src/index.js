@@ -761,7 +761,9 @@ async function startCodespaceData(name, token, env, priorStatus = null, routePor
     return githubFailure;
   }
 
-  if (res.status === 304 || res.status === 409 || (res.ok && !validCodespaceDocument(body, name))) {
+  // GitHub answers 400 when several starts meet, usually two devices waking this very Codespace.
+  const othersStart = res.status === 400 && /starting at the same time/i.test(body?.message || "");
+  if (res.status === 304 || res.status === 409 || othersStart || (res.ok && !validCodespaceDocument(body, name))) {
     return {
       ok: true, status: res.status, codespace: name, start_accepted: false,
       route_checked: false, route_ready: false, reason: "codespace_transition_pending",

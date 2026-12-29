@@ -321,6 +321,7 @@ class GitHubCodespaceCoordinator(
         var uncertainStartFailure: String? = if (reconcileUncertainWorkerWake) "Worker wake response was lost" else null
         var uncertainStoppedChecks = 0
         var consecutiveServerErrors = 0
+        var busyStartDelayMs = POLL_INTERVAL_MS
         var firstRegularPollAtMs: Long? = null
         var pendingSession: String? = null
         suspend fun sleepBeforePoll(requestedMs: Long) {
@@ -545,6 +546,13 @@ class GitHubCodespaceCoordinator(
                             }
                             sleepBeforePoll(POLL_INTERVAL_MS)
                             continue
+                        } else if (refusedBecauseOthersStart(startResponse)) {
+                            // Nothing was started, so asking again later is safe. Usually this very
+                            // Codespace is starting: every profile of a phone wakes it when it stops.
+                            recordStartProvenance(GitHubStartProvenance.START_OUTCOME_AMBIGUOUS)
+                            sleepBeforePoll(maxOf(busyStartDelayMs, retryAfterMs ?: 0L))
+                            busyStartDelayMs = (2 * busyStartDelayMs).coerceAtMost(MAX_BUSY_START_DELAY_MS)
+                            continue
                         } else {
                             return failureFrom(startResponse, credential).copy(startProvenance = startProvenance)
                         }
@@ -580,6 +588,12 @@ class GitHubCodespaceCoordinator(
 
     private fun identifiesCodespace(response: GitHubCodespaceResponse, expectedName: String): Boolean =
         !response.state.isNullOrBlank() && (response.name == null || response.name == expectedName)
+
+    /** GitHub sends this as a 400, like a request that can never succeed. */
+    private fun refusedBecauseOthersStart(response: Response<GitHubCodespaceResponse>): Boolean =
+        response.code() == 400 && runCatching {
+            response.errorBody()?.source()?.peek()?.readUtf8()
+        }.getOrNull()?.contains("starting at the same time", ignoreCase = true) == true
 
     private fun failureFrom(
         response: Response<GitHubCodespaceResponse>,
@@ -646,6 +660,7 @@ class GitHubCodespaceCoordinator(
         const val IDLE_STATUS_TIMEOUT_MS = 3_000L
         const val FIRST_CONFIRMED_START_POLL_MS = 1_000L
         const val POLL_INTERVAL_MS = 3_000L
+        const val MAX_BUSY_START_DELAY_MS = 24_000L
         const val TRANSITION_POLL_INTERVAL_MS = 1_500L // while it is known to stop or start
         val TRANSITION_STATES = setOf("shuttingdown", "queued", "starting") // one can also be started elsewhere
     }

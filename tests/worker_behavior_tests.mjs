@@ -2591,7 +2591,8 @@ async function testWakeUsesConfirmedCodespaceState() {
 }
 
 async function testAmbiguousStartOnlyReportsPolling() {
-  for (const [status, payload] of [[304, null], [409, "{}"], [200, "<html>Maintenance</html>"]]) {
+  for (const [status, payload] of [[304, null], [409, "{}"], [200, "<html>Maintenance</html>"],
+    [400, JSON.stringify({ message: "You may have too many codespaces starting at the same time. Please stop some and try again." })]]) {
     const kv = makeKv();
     globalThis.fetch = async (_url, init) => init.method === "POST"
       ? new Response(payload, { status })
