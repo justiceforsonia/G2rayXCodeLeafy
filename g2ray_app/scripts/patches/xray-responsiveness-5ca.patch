@@ -278,6 +278,42 @@ index 0000000..7d076c9
 +	e.released = true
 +	return closeHandle()
 +}
+diff --git a/proxy/tun/handler.go b/proxy/tun/handler.go
+index 56fe565..eedfffb 100644
+--- a/proxy/tun/handler.go
++++ b/proxy/tun/handler.go
+@@ -26,6 +26,7 @@ import (
+ // Handler is managing object that tie together tun interface, ip stack and dispatch connections to the routing
+ type Handler struct {
+ 	ctx             context.Context
++	cancel          context.CancelFunc
+ 	config          *Config
+ 	stack           Stack
+ 	tun             Tun
+@@ -58,7 +59,7 @@ func (t *Handler) Init(ctx context.Context, pm policy.Manager, dispatcher routin
+ 		t.sniffingRequest = content.SniffingRequest
+ 	}
+ 
+-	t.ctx = core.ToBackgroundDetachedContext(ctx)
++	t.ctx, t.cancel = context.WithCancel(core.ToBackgroundDetachedContext(ctx))
+ 	t.policyManager = pm
+ 	t.dispatcher = dispatcher
+ 
+@@ -214,7 +215,13 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
+ 
+ // Close implements common.Closable.
+ func (t *Handler) Close() error {
+-	return errors.Combine(common.CloseIfExists(t.stack), common.CloseIfExists(t.tun))
++	err := common.CloseIfExists(t.stack)
++	// Apps have seen their connections break. What still waits for the server must not
++	// go on for them, a UDP flow for minutes.
++	if t.cancel != nil {
++		t.cancel()
++	}
++	return errors.Combine(err, common.CloseIfExists(t.tun))
+ }
+ 
+ // Network implements proxy.Inbound
 diff --git a/proxy/tun/stack_gvisor.go b/proxy/tun/stack_gvisor.go
 index 8584616..e66befa 100644
 --- a/proxy/tun/stack_gvisor.go
@@ -615,15 +651,37 @@ index ec3128c..bc612bc 100644
  	} else {
  		// stringify the entire HTTP/1.1 request so it can be
 diff --git a/transport/internet/splithttp/dialer.go b/transport/internet/splithttp/dialer.go
-index 0e52a42..fd3a5dc 100644
+index 0e52a42..67ad528 100644
 --- a/transport/internet/splithttp/dialer.go
 +++ b/transport/internet/splithttp/dialer.go
-@@ -117,16 +117,17 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+@@ -71,8 +71,9 @@ func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *in
+ 			xmuxConfig = *transportConfig.Xmux
+ 		}
+ 
++		refused := new(refusals)
+ 		xmuxManager = NewXmuxManager(xmuxConfig, func() XmuxConn {
+-			return createHTTPClient(dest, streamSettings)
++			return createPooledClient(dest, streamSettings, refused)
+ 		})
+ 		globalDialerMap[key] = xmuxManager
+ 	}
+@@ -101,6 +102,10 @@ func decideHTTPVersion(tlsConfig *tls.Config, realityConfig *reality.Config) str
+ }
+ 
+ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStreamConfig) DialerClient {
++	return createPooledClient(dest, streamSettings, new(refusals))
++}
++
++func createPooledClient(dest net.Destination, streamSettings *internet.MemoryStreamConfig, refused *refusals) DialerClient {
+ 	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
+ 	realityConfig := reality.ConfigFromStreamSettings(streamSettings)
+ 
+@@ -117,16 +122,17 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
  
  	transportConfig := streamSettings.ProtocolSettings.(*Config)
  
 -	dialContext := func(ctxInner context.Context) (net.Conn, error) {
-+	dialSocket := func(ctxInner context.Context, socket *dialedSocket) (net.Conn, error) {
++	connect := func(ctxInner context.Context, socket *dialedSocket) (net.Conn, error) {
  		// HTTP/2 can share a physical dial between requests. Bound that dial
  		// independently; an individual stream must never close a shared socket.
  		ctxInner, cancel := context.WithTimeout(ctxInner, 8*time.Second)
@@ -639,17 +697,20 @@ index 0e52a42..fd3a5dc 100644
  		ready := false
  		defer func() {
  			if !ready {
-@@ -172,6 +173,9 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+@@ -172,6 +178,12 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
  
  		return conn, nil
  	}
++	dialSocket := func(ctxInner context.Context, socket *dialedSocket) (net.Conn, error) {
++		return refused.connect(ctxInner, func() (net.Conn, error) { return connect(ctxInner, socket) })
++	}
 +	dialContext := func(ctxInner context.Context) (net.Conn, error) {
 +		return dialSocket(ctxInner, new(dialedSocket))
 +	}
  
  	var keepAlivePeriod time.Duration
  	if streamSettings.ProtocolSettings.(*Config).Xmux != nil {
-@@ -179,6 +183,7 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+@@ -179,6 +191,7 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
  	}
  
  	var transport http.RoundTripper
@@ -657,7 +718,7 @@ index 0e52a42..fd3a5dc 100644
  
  	if httpVersion == "3" {
  		quicParams := streamSettings.QuicParams
-@@ -306,7 +311,23 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+@@ -306,7 +319,23 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
  		}
  		transport = &http2.Transport{
  			DialTLSContext: func(ctxInner context.Context, network string, addr string, cfg *gotls.Config) (net.Conn, error) {
@@ -682,7 +743,7 @@ index 0e52a42..fd3a5dc 100644
  			},
  			IdleConnTimeout: net.ConnIdleTimeout,
  			ReadIdleTimeout: keepAlivePeriod,
-@@ -326,14 +347,34 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+@@ -326,14 +355,34 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
  		}
  	}
  
@@ -725,7 +786,7 @@ index 0e52a42..fd3a5dc 100644
  	}
  
  	return client
-@@ -403,6 +444,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -403,6 +452,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  	requestURL2 := requestURL
  	httpClient2 := httpClient
  	xmuxClient2 := xmuxClient
@@ -733,7 +794,7 @@ index 0e52a42..fd3a5dc 100644
  	if transportConfiguration.DownloadSettings != nil {
  		globalDialerAccess.Lock()
  		if streamSettings.DownloadSettings == nil {
-@@ -445,6 +487,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -445,6 +495,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  		requestURL2.Path = config2.GetNormalizedPath()
  		requestURL2.RawQuery = config2.GetNormalizedQuery()
  		httpClient2, xmuxClient2 = getHTTPClient(ctx, dest2, memory2)
@@ -741,7 +802,7 @@ index 0e52a42..fd3a5dc 100644
  		errors.LogInfo(ctx, fmt.Sprintf("XHTTP is downloading from %s, mode %s, HTTP version %s, host %s", dest2, "stream-down", httpVersion2, requestURL2.Host))
  	}
  
-@@ -487,6 +530,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -487,6 +538,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  	}()
  
  	var err error
@@ -749,7 +810,7 @@ index 0e52a42..fd3a5dc 100644
  	if mode == "stream-one" {
  		requestURL.Path = transportConfiguration.GetNormalizedPath()
  		if xmuxClient != nil {
-@@ -502,7 +546,16 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -502,7 +554,16 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  		if xmuxClient2 != nil {
  			xmuxClient2.LeftRequests.Add(-1)
  		}
@@ -767,7 +828,7 @@ index 0e52a42..fd3a5dc 100644
  		if err != nil { // browser dialer only
  			return nil, err
  		}
-@@ -544,6 +597,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -544,6 +605,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  		defer uploadPipeReader.Interrupt()
  		var seq int64
  		var lastWrite time.Time
@@ -775,7 +836,7 @@ index 0e52a42..fd3a5dc 100644
  
  		dynamicHTTPClient := httpClient
  		dynamicXmuxClient := xmuxClient
-@@ -587,21 +641,26 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+@@ -587,21 +649,26 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
  					}
  				}
  
@@ -2639,6 +2700,72 @@ index 0000000..c07540f
 +			start(1)
 +		}
 +	}
++}
+diff --git a/transport/internet/splithttp/g2ray_refused.go b/transport/internet/splithttp/g2ray_refused.go
+new file mode 100644
+index 0000000..1c27ac0
+--- /dev/null
++++ b/transport/internet/splithttp/g2ray_refused.go
+@@ -0,0 +1,60 @@
++package splithttp
++
++import (
++	"context"
++	"sync"
++	"time"
++
++	"github.com/xtls/xray-core/common/net"
++)
++
++// While a server refuses or breaks connections at once, or the phone has no network at
++// all, the connections of a pool together get one attempt in this time, which doubles up
++// to refusedLimit. A request finds the returned server that much later at most.
++var refusedPause = tune(250 * time.Millisecond)
++
++const refusedLimit = time.Second
++
++// refusals is what a pool knows about the last attempt to connect. Every waiting request
++// used to open its own set of sockets again and again, a hundred per second.
++type refusals struct {
++	sync.Mutex
++	last  error // nil unless the last attempt was refused
++	again time.Time
++	pause time.Duration
++}
++
++// connect passes the last refusal on instead of connecting, if it is that recent. An attempt
++// that just gets no answer is something else: it goes on by itself, see dialQuickest.
++func (r *refusals) connect(ctx context.Context, connect func() (net.Conn, error)) (net.Conn, error) {
++	began := time.Now()
++	r.Lock()
++	repeated := r.last != nil
++	if repeated {
++		if began.Before(r.again) {
++			defer r.Unlock()
++			return nil, r.last
++		}
++		r.again = began.Add(r.pause) // the others wait for this attempt
++	}
++	r.Unlock()
++
++	conn, err := connect()
++	if err != nil && ctx.Err() != nil {
++		return nil, err // the caller gave up, which says nothing about the server
++	}
++	r.Lock()
++	defer r.Unlock()
++	now := time.Now()
++	if err == nil || now.Sub(began) >= redialEvery.get() {
++		r.last, r.pause = nil, 0
++		return conn, err
++	}
++	if repeated {
++		r.pause = min(2*r.pause, refusedLimit)
++	} else { // or one of several that began together
++		r.pause = refusedPause.get()
++	}
++	r.last, r.again = err, now.Add(r.pause)
++	return conn, err
 +}
 diff --git a/transport/internet/splithttp/g2ray_resume.go b/transport/internet/splithttp/g2ray_resume.go
 new file mode 100644

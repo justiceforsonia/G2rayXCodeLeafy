@@ -331,6 +331,9 @@ The bundled core carries ten changes for browsing and app responsiveness:
   core then tests each new connection with 16 small answers (about 27 KB). When
   the packets arrive in the wrong order, it replaces the connection, moves running
   downloads, and prefers ports next to those of a good connection from then on.
+- While the server or the carrier refuses or breaks connections at once, all waiting
+  requests share one attempt, at most one second apart, instead of opening six
+  sockets each again and again. Disconnect also ends requests that still wait.
 - With a server built from the same source, a connection that only crawls while
   several things use it is noticed as well. When a small request waits much longer
   than usual, this connection and another one get the same tiny question at the same
