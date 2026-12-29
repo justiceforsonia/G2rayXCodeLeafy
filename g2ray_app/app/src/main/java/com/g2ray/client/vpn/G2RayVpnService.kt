@@ -280,8 +280,9 @@ class G2RayVpnService : VpnService() {
     }
     private val fullVpnDataPathProbe: VpnDataPathProbe = OkHttpVpnDataPathProbe {
         val connectivity = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager
-        connectivity?.getNetworkCapabilities(connectivity.activeNetwork)
-            ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        val network = connectivity?.activeNetwork
+        val isVpn = connectivity?.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        if (isVpn == true) vpnInterfaceIsAttached(connectivity?.getLinkProperties(network)?.interfaceName) else isVpn
     }
     private val secureStore by lazy { (application as G2RayApplication).secureStore }
     private val vpnPreferences by lazy { VpnEnginePreferences(secureStore) }
@@ -1515,9 +1516,19 @@ class G2RayVpnService : VpnService() {
                         withContext(Dispatchers.Main) { stopTunnel() }
                         return@withLock
                     }
-                    // Hold capture before settings, native ownership or wake
-                    // waits; a failed connection must not select a direct exit.
-                    if (vpnInterface == null) routingPolicy = RoutingPolicy()
+                    // Hold capture before native ownership or wake waits; a failed
+                    // connection must not select a direct exit. Only the settings that
+                    // shape the interface come first: a second interface right after the
+                    // first takes a busy Android up to a second to attach, and what apps
+                    // look up meanwhile is lost for five seconds.
+                    if (vpnInterface == null) {
+                        routingPolicy = RoutingPolicy()
+                        runCatching {
+                            ipv4Only = vpnPreferences.isIpv4OnlyEnabled()
+                            fastDnsEnabled = vpnPreferences.isFastDnsEnabled()
+                            routingPolicy = vpnPreferences.getRoutingPolicy()
+                        }
+                    }
                     val captureExclusions = routingPolicy.excludedPackages
                     var tun = vpnInterface ?: installTunInterface(lifecycleToken)
                     registerUnderlyingNetworkMonitor()
@@ -1697,7 +1708,7 @@ class G2RayVpnService : VpnService() {
         val builder = Builder()
             .setSession("G2Ray")
             .setMtu(XrayConfigBuilder.VPN_TUN_MTU)
-            .addAddress("198.18.0.1", 15)
+            .addAddress(TUN_IPV4_ADDRESS, 15)
             .addRoute("0.0.0.0", 0)
             .setBlocking(false)
         XrayConfigBuilder.tunDnsServers(fastDnsEnabled).forEach { builder.addDnsServer(it) }

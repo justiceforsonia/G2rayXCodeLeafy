@@ -11,6 +11,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RouteProbePolicyTest {
+    @Test
+    fun theFirstTestWaitsForTheInterfaceThatIsReallyOpen() {
+        assertFalse("Android still names the interface that is gone", vpnInterfaceIsAttached("tun0") { listOf("tun1") })
+        assertTrue(vpnInterfaceIsAttached("tun1") { listOf("tun1") })
+        // The work profile has a tunnel with the same address.
+        assertFalse(vpnInterfaceIsAttached("tun0") { listOf("tun1", "tun2") })
+        assertTrue(vpnInterfaceIsAttached("tun2") { listOf("tun1", "tun2") })
+        // Nothing to compare with must never hold up a start.
+        assertTrue(vpnInterfaceIsAttached(null) { listOf("tun1") })
+        assertTrue(vpnInterfaceIsAttached("tun0") { emptyList() })
+        assertTrue(vpnInterfaceIsAttached("tun0") { throw java.net.SocketException("Fixture") })
+    }
+
     private fun outcome(url: String, code: Int, body: String = "", finalUrl: String = url) =
         evaluateRouteProbeResponse(url, Response.Builder().request(Request.Builder().url(finalUrl).build())
             .protocol(Protocol.HTTP_2).code(code).message("Fixture").body(body.toResponseBody()).build())

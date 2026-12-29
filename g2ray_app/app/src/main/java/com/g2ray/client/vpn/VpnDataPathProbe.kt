@@ -16,7 +16,28 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
+import java.net.NetworkInterface
 import java.util.concurrent.TimeUnit
+
+internal const val TUN_IPV4_ADDRESS = "198.18.0.1"
+
+/**
+ * Android names the previous interface of a VPN until the new one has its routes. A name question
+ * sent before that leaves through the physical network and is only repeated after five seconds.
+ */
+internal fun vpnInterfaceIsAttached(
+    interfaceName: String?, tunnelInterfaces: () -> Collection<String> = ::interfacesWithTunnelAddress
+): Boolean {
+    if (interfaceName == null) return true
+    val present = runCatching(tunnelInterfaces).getOrDefault(emptyList())
+    // Without any interface to see there is nothing to wait for.
+    return present.isEmpty() || interfaceName in present
+}
+
+private fun interfacesWithTunnelAddress(): List<String> =
+    NetworkInterface.getNetworkInterfaces()?.asSequence().orEmpty()
+        .filter { link -> link.inetAddresses.asSequence().any { it.hostAddress == TUN_IPV4_ADDRESS } }
+        .map { it.name }.toList()
 
 interface VpnDataPathProbe {
     suspend fun probe(): RunningRouteResult

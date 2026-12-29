@@ -359,6 +359,38 @@ class VpnCaptureLifecycleTest {
         }
     }
 
+    @Test fun savedSettingsShapeTheFirstInterfaceSoThatOneIsEnough() = runTest {
+        withService { service ->
+            VpnEnginePreferences(fixtureStore(service)).apply {
+                setIpv4OnlyEnabled(true)
+                setFastDnsEnabled(false)
+                setRoutingPolicy(RoutingPolicy(excludedPackages = setOf("com.example.direct")))
+            }
+            service.onStartCommand(Intent(G2RayVpnService.ACTION_START)
+                .putExtra(G2RayVpnService.EXTRA_RAW_PROFILE_URI, "invalid-profile"), 0, 1)
+            finishCleanup(service)
+
+            val config = configs.single()
+            assertFalse(ReflectionHelpers.getField(config, "allowIPv6"))
+            assertEquals(listOf("1.1.1.1", "8.8.8.8"), ReflectionHelpers.getField<List<String>>(config, "dnsServers"))
+            assertEquals(listOf("com.example.direct"),
+                ReflectionHelpers.getField<List<String>>(config, "disallowedApplications"))
+        }
+    }
+
+    @Test fun settingsChangedSinceTheLastStartStillReplaceAHeldInterface() = runTest {
+        withService { service ->
+            val request = Intent(G2RayVpnService.ACTION_START)
+                .putExtra(G2RayVpnService.EXTRA_RAW_PROFILE_URI, "invalid-profile")
+            service.onStartCommand(request, 0, 1)
+            finishCleanup(service)
+            VpnEnginePreferences(fixtureStore(service)).setIpv4OnlyEnabled(true)
+            service.onStartCommand(request, 0, 2)
+            finishCleanup(service)
+            assertEquals(listOf(true, false), configs.map { ReflectionHelpers.getField<Boolean>(it, "allowIPv6") })
+        }
+    }
+
     @Test fun newSystemStartOverridesAnEarlierUserStop() = runTest {
         withService { service ->
             val store = fixtureStore(service).apply { putString("vpn_desired_connected", "false") }
@@ -707,6 +739,11 @@ class VpnCaptureLifecycleTest {
         }
         @Implementation fun addDnsServer(address: String): VpnService.Builder =
             builder.addDnsServer(java.net.InetAddress.getByName(address))
+        // The real one asks the package service, which this fixture does not have.
+        @Implementation fun addDisallowedApplication(app: String): VpnService.Builder = builder.also {
+            ReflectionHelpers.setField(ReflectionHelpers.getField<Any>(builder, "mConfig"),
+                "disallowedApplications", mutableListOf(app))
+        }
         @Implementation fun establish(): ParcelFileDescriptor? {
             onEstablish?.invoke()
             val config = ReflectionHelpers.getField<Any>(builder, "mConfig")

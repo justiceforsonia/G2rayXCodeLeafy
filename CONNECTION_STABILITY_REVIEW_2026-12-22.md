@@ -563,6 +563,26 @@ A stopped server on a working line is not taken for a gap, because the phone's o
 then answers within 0.3 s. The repair began 21 and 25 s after the first failed request,
 before it was 35 s.
 
+### Slow start on a busy phone, 29 December
+
+The first start after an installation took 19.5 s on the Galaxy A52s and ended with the
+substitute engine (HEV). The app opened the VPN interface with default settings and, about
+0.1 s later, again with the saved ones. A busy Android had attached the second one only
+0.3 to 0.6 s after the app's first test. Name questions sent in between hung for 5 s, most
+likely because they left through the mobile network instead.
+
+The app now reads the settings that shape the interface first and opens it once. Its first
+test also waits until Android has attached the interface that is really open.
+
+| App started from scratch on the phone | Before | Now |
+| --- | --- | --- |
+| Main profile, phone under heavy load | 4 of 4 hung: 8.9 to 9.2 s, substitute engine | 8 of 8 in 2.5 to 3.6 s, normal engine |
+| Main profile, no extra load | 2.5 to 3.1 s | 2.2 to 2.4 s |
+| Work profile (HEV), phone under heavy load | not measured | 6 of 7 in 2.9 to 3.5 s |
+
+The seventh start in the work profile met the moment in which GitHub stopped that server
+after 89 minutes. No standby was set there, so the app had to start it again (58 s).
+
 ## Claims from other reviews that were checked and not applied
 
 | Proposal | Result |
