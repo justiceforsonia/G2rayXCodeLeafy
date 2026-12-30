@@ -75,6 +75,29 @@ Two places matter, and they are independent:
   with a European gateway in them first, such as `20.103.221.187` (Western Europe),
   `20.90.66.7` (UK) or `48.209.130.140` (Northern Europe).
 
+### A second exit through Cloudflare
+
+Some websites refuse the address of a Codespace although it is in the US. Meta AI, for
+example, says that it "isn't available yet in your country". The address changes with
+every restart of the Codespace and cannot be chosen, so a restart may help or not.
+Cloudflare WARP on the server does not depend on that:
+
+```bash
+bash ./g2ray.sh --warp enable    # register this server with Cloudflare and use it for meta.ai
+bash ./g2ray.sh --warp status    # does it answer, and which address do websites see
+bash ./g2ray.sh --warp renew     # ask for another Cloudflare address
+bash ./g2ray.sh --warp disable   # remove the registration and the exit
+```
+
+- It is off until you enable it. Enabling accepts
+  [Cloudflare's terms](https://www.cloudflare.com/application/terms/) and lets Cloudflare
+  see which websites are opened through it.
+- Only `meta.ai` uses it by default. The Android app can send everything there: it puts
+  `0001` into the third group of the user ID, which Xray offers to the routing rules as
+  `vlessRoute`. Other clients can use a link changed in the same way.
+- If WARP stops answering, the server uses its own address again within about a minute.
+- The key is kept in `data/warp.json`, which Git ignores.
+
 ## Hosting Boundary
 
 This is intended for genuine project development and testing, not a full-time

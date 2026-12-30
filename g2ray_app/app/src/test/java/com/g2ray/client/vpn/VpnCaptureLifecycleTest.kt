@@ -652,6 +652,29 @@ class VpnCaptureLifecycleTest {
         }
     }
 
+    @Test fun changingTheExitKeepsTheInterfaceWhileTheEngineRestarts() = runTest {
+        withService { service ->
+            val pipe = ParcelFileDescriptor.createPipe()
+            try {
+                // Without a running VPN there is nothing to restart, and none may be started.
+                assertEquals(Service.START_STICKY, service.onStartCommand(Intent(G2RayVpnService.ACTION_APPLY_EXIT), 0, 1))
+                assertNull(field(service, "vpnInterface"))
+                assertNull(field(service, "startJob"))
+
+                setField(service, "vpnInterface", pipe[0])
+                setField(service, "desiredConnected", true)
+                assertEquals(Service.START_STICKY, service.onStartCommand(Intent(G2RayVpnService.ACTION_APPLY_EXIT), 0, 2))
+                assertTrue(field(service, "pendingStartAfterCleanup") as Boolean)
+                assertSame(pipe[0], field(service, "vpnInterface"))
+                assertTrue(pipe[0].fileDescriptor.valid())
+            } finally {
+                setField(service, "pendingStartAfterCleanup", false)
+                setField(service, "vpnInterface", null)
+                pipe.forEach { it.close() }
+            }
+        }
+    }
+
     private suspend fun TestScope.withService(block: suspend (G2RayVpnService) -> Unit) {
         val service = Robolectric.buildService(G2RayVpnService::class.java).create().get()
         setField(service, "scope", CoroutineScope(backgroundScope.coroutineContext +

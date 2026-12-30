@@ -50,6 +50,7 @@ reset_runtime_paths() {
     QR_DIR="$DATA_DIR/qr"
     CONFIG_FILE="$DATA_DIR/config.json"
     UUID_FILE="$DATA_DIR/uuid.txt"
+    WARP_FILE="$DATA_DIR/warp.json"
     ROUTE_HEALTH_FILE="$DATA_DIR/route_candidate_health.tsv"
     ROUTE_STATS_FILE="$DATA_DIR/route_candidate_stats.tsv"
     ROUTE_LATENCY_BASELINE_FILE="$DATA_DIR/route_latency_baseline"
@@ -262,6 +263,89 @@ test_existing_config_upgrade_disables_unrequested_origin_tfo() {
         pass 'IPv4 DNS and TFO migration preserves UUID, keepalive, custom outbounds, and explicit overrides'
     )
 }
+
+write_test_warp_identity() {
+    jq -n '{secretKey:("A" * 43 + "="), publicKey:("B" * 43 + "="), address:"172.16.0.2", reserved:[1,2,3],
+            endpoint:"162.159.192.1:2408", id:"t.device-1", token:"device-token"}' > "$WARP_FILE"
+}
+
+test_warp_exit_is_added_once_removed_cleanly_and_never_blocks_a_start() (
+    reset_runtime_paths
+    xray_validate_config_file() { return 0; }
+    write_test_vless_config
+    jq '.outbounds = [{"tag":"direct","protocol":"freedom"},{"tag":"block","protocol":"blackhole"}]
+        | .routing = {"domainStrategy":"AsIs","rules":[
+            {"type":"field","ip":["geoip:private"],"outboundTag":"block"},
+            {"type":"field","domain":["domain:own.example"],"outboundTag":"direct"}]}' "$CONFIG_FILE" > "$CONFIG_FILE.new"
+    mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+    cp "$CONFIG_FILE" "$TMP_ROOT/plain.json"
+    refresh_warp_exit
+    cmp -s "$CONFIG_FILE" "$TMP_ROOT/plain.json" || fail 'a server without WARP got a changed config'
+
+    write_test_warp_identity
+    refresh_warp_exit
+    jq -e '.outbounds[0].tag == "direct" and ([.outbounds[] | select(.tag == "warp")] | length) == 1 and
+        (.outbounds[-1].settings | .address == ["172.16.0.2/32"] and .noKernelTun and .reserved == [1,2,3]) and
+        .routing.rules[0].outboundTag == "block" and .routing.rules[1].domain == ["domain:own.example"] and
+        .routing.rules[2] == {"type":"field","domain":["domain:meta.ai"],"balancerTag":"warp-or-direct"} and
+        .routing.rules[3] == {"type":"field","vlessRoute":"1","balancerTag":"warp-or-direct"} and
+        .routing.balancers[0].fallbackTag == "direct" and .observatory.subjectSelector == ["warp"]' \
+        "$CONFIG_FILE" >/dev/null || fail 'the WARP exit is incomplete or comes before the blocking rules'
+    [[ "$(stat -c %a "$CONFIG_FILE")" == 600 || "$OSTYPE" == msys* ]] || fail 'the config with the WARP key is readable by others'
+    cp "$CONFIG_FILE" "$TMP_ROOT/with-warp.json"
+    refresh_warp_exit
+    upgrade_config_dns && upgrade_config_dns
+    refresh_warp_exit
+    jq -e '([.outbounds[] | select(.tag == "warp")] | length) == 1 and (.routing.balancers | length) == 1 and
+        ([.routing.rules[] | select(.balancerTag == "warp-or-direct")] | length) == 2' \
+        "$CONFIG_FILE" >/dev/null || fail 'a second start changed the WARP exit'
+
+    # An Xray that does not know these fields refuses the file; the server must start without them.
+    cp "$TMP_ROOT/plain.json" "$CONFIG_FILE"
+    xray_validate_config_file() { return 1; }
+    refresh_warp_exit || fail 'a refused WARP config would stop the engine start'
+    cmp -s "$CONFIG_FILE" "$TMP_ROOT/plain.json" || fail 'a refused WARP config was kept'
+
+    cp "$TMP_ROOT/with-warp.json" "$CONFIG_FILE"
+    printf '{"secretKey":"broken"}\n' > "$WARP_FILE"
+    refresh_warp_exit
+    jq -e --slurpfile plain "$TMP_ROOT/plain.json" '. == $plain[0]' "$CONFIG_FILE" >/dev/null ||
+        fail 'a damaged identity left parts of the WARP exit behind'
+    pass 'the WARP exit is added once, removed cleanly and never blocks a start'
+)
+
+test_warp_command_keeps_the_working_identity_until_a_new_one_answers() (
+    reset_runtime_paths
+    local output started="$TMP_ROOT/warp-started" removed="$TMP_ROOT/warp-removed"
+    rm -f "$started" "$removed"
+    write_test_vless_config
+    xray_validate_config_file() { return 0; }
+    start_xray() { : > "$started"; refresh_warp_exit; }
+    wait_for_port() { return 0; }
+    warp_register() { write_test_warp_identity; jq '.id="t.device-2"' "$WARP_FILE" > "$1.x"; jq '.id="t.device-1"' "$WARP_FILE" > "$WARP_FILE.x"
+        mv "$1.x" "$1"; mv "$WARP_FILE.x" "$WARP_FILE"; }
+    warp_unregister() { jq -r .id "$1" >> "$removed"; }
+
+    warp_try() { return 1; }
+    write_test_warp_identity
+    if output=$(warp_command renew); then fail 'an identity that does not answer was accepted'; fi
+    [[ "$output" == 'error=Cloudflare WARP does not answer from this server' ]] || fail "unclear answer: $output"
+    [[ "$(jq -r .id "$WARP_FILE")" == t.device-1 && ! -e "$started" ]] || fail 'a failed renewal touched the running exit'
+    [[ "$(cat "$removed")" == t.device-2 ]] || fail 'the unused registration was left at Cloudflare'
+
+    warp_try() { printf '104.28.0.9 US\n'; }
+    output=$(warp_command renew) || fail 'renewal failed'
+    [[ "$output" == $'warp=ready\naddress=104.28.0.9\ncountry=US' && -e "$started" ]] || fail "unexpected answer: $output"
+    [[ "$(jq -r .id "$WARP_FILE")" == t.device-2 ]] || fail 'the new identity was not kept'
+    rm -f "$started"
+    output=$(warp_command enable) || fail 'enable failed'
+    [[ "$output" == warp=ready* && ! -e "$started" ]] || fail 'enable restarted a server that was ready'
+    output=$(warp_command disable) || fail 'disable failed'
+    [[ "$output" == warp=off && -e "$started" && ! -e "$WARP_FILE" ]] || fail 'disable was not complete'
+    ! warp_running || fail 'the config still has the WARP exit'
+    [[ "$(warp_command status)" == warp=off ]] || fail 'status does not say that WARP is off'
+    pass 'the WARP command keeps a working identity until a new one answers'
+)
 
 test_probe_variation_tracks_successes_and_preserves_legacy_rows() {
     reset_runtime_paths
@@ -6267,6 +6351,8 @@ test_updater_failed_replace_never_reports_applied
 test_updater_preserves_edits_made_during_download
 test_updater_success_stages_locally_and_preserves_permissions
 test_updater_refuses_downgrade_end_to_end
+test_warp_exit_is_added_once_removed_cleanly_and_never_blocks_a_start
+test_warp_command_keeps_the_working_identity_until_a_new_one_answers
 test_updater_rejects_failed_download_even_if_candidate_is_valid_bash
 test_updater_audits_failed_staging
 test_xhttp_upload_tuning_is_reversible_and_bundle_compatible

@@ -327,6 +327,7 @@ class G2RayVpnService : VpnService() {
     private var requestedEngineMode = VpnEngineMode.Auto
     // The usual setting, so that the first interface does not have to be replaced at once.
     private var fastDnsEnabled = true
+    private var cloudflareCodespaces = emptySet<String>()
     private var ipv4Only = false
     private var dpiCompatibilityEnabled = false
     private var seamlessFailoverEnabled = true
@@ -346,6 +347,7 @@ class G2RayVpnService : VpnService() {
         const val ACTION_RESTORE = "com.g2ray.client.vpn.RESTORE"
         const val ACTION_REVERIFY = "com.g2ray.client.vpn.REVERIFY"
         const val ACTION_REFRESH_POLICY = "com.g2ray.client.vpn.REFRESH_POLICY"
+        const val ACTION_APPLY_EXIT = "com.g2ray.client.vpn.APPLY_EXIT"
         const val EXTRA_RAW_PROFILE_URI = "com.g2ray.client.extra.RAW_PROFILE_URI"
         const val EXTRA_ACCOUNT_ID = "com.g2ray.client.extra.ACCOUNT_ID"
         const val EXTRA_SINGLE_EDGE = "com.g2ray.client.extra.SINGLE_EDGE"
@@ -1224,6 +1226,11 @@ class G2RayVpnService : VpnService() {
                 START_STICKY
             }
             ACTION_REFRESH_POLICY -> START_STICKY
+            ACTION_APPLY_EXIT -> {
+                // The interface stays, so nothing can pass by the VPN while its engine restarts.
+                if (vpnInterface != null) restartTunnel("Changing the exit address...")
+                START_STICKY
+            }
             null, ACTION_RESTORE -> {
                 desiredConnected = true
                 startTunnel(null)
@@ -1447,7 +1454,9 @@ class G2RayVpnService : VpnService() {
         ), generation)
     }
 
-    private fun restartTunnelAfterAppResume() {
+    private fun restartTunnelAfterAppResume() = restartTunnel("Restoring VPN after app resume...")
+
+    private fun restartTunnel(message: String) {
         if (destroyed || !desiredConnected) return
         if (cleanupJob?.isActive == true) {
             pendingStartAfterCleanup = true
@@ -1467,7 +1476,7 @@ class G2RayVpnService : VpnService() {
         pendingStartIntent = null
         cleanupTunnel(
             finalState = TunnelState.Starting,
-            finalMessage = "Restoring VPN after app resume...",
+            finalMessage = message,
             publishStopping = false,
             stopService = false,
             retainInterface = true
@@ -1550,6 +1559,8 @@ class G2RayVpnService : VpnService() {
                     fastDnsEnabled = vpnPreferences.isFastDnsEnabled()
                     ipv4Only = vpnPreferences.isIpv4OnlyEnabled()
                     dpiCompatibilityEnabled = vpnPreferences.isDpiCompatibilityEnabled()
+                    cloudflareCodespaces = if (vpnPreferences.getExitRoute() == ExitRoute.Cloudflare)
+                        vpnPreferences.getCloudflareReady() else emptySet()
                     // A controlled diagnostic compares one edge, never a pool of sibling profiles.
                     val singleEdge = diagnosticLifecycleToken == lifecycleToken &&
                         intent?.getBooleanExtra(EXTRA_SINGLE_EDGE, false) == true
@@ -2476,8 +2487,9 @@ class G2RayVpnService : VpnService() {
                 XrayConfigBuilder.standbyRoutes(peer.profile, candidates).drop(1)
             }.getOrDefault(emptyList())
         } else emptyList()
+        fun G2RayProfile.withExit() = CloudflareExit.markIfReady(this, cloudflareCodespaces)
         suspend fun launchCore(standby: G2RayProfile?) = core.start(
-            profile = runtimeProfile,
+            profile = runtimeProfile.withExit(),
             tunFd = tun.fd,
             datDir = datDir,
             protectSocket = SocketProtector::protectAndBindDialer,
@@ -2486,9 +2498,9 @@ class G2RayVpnService : VpnService() {
             fakeDnsEnabled = fastDnsEnabled,
             ipv4Only = ipv4Only,
             dpiCompatibilityEnabled = dpiCompatibilityEnabled,
-            fallbackProfiles = runtimeProfiles.drop(1),
-            standbyProfile = standby,
-            standbyAlternatives = if (standby == null) emptyList() else peerAlternatives,
+            fallbackProfiles = runtimeProfiles.drop(1).map { it.withExit() },
+            standbyProfile = standby?.withExit(),
+            standbyAlternatives = if (standby == null) emptyList() else peerAlternatives.map { it.withExit() },
             routingPolicy = routingPolicy,
             localProxyPort = localProxyPort
         )

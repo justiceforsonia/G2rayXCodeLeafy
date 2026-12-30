@@ -73,6 +73,8 @@ class LeakCheckTest {
         assertEquals(SeenAddress("203.0.113.7", "US"), LeakCheck.parseTrace("fl=1\nip=203.0.113.7\nloc=US\nts=1\n"))
         assertEquals("Tor and unknown places have no country", SeenAddress("203.0.113.7", null),
             LeakCheck.parseTrace("ip=203.0.113.7\nloc=XX"))
+        assertEquals(SeenAddress("104.28.0.9", "US", cloudflare = true),
+            LeakCheck.parseTrace("ip=104.28.0.9\nloc=US\nwarp=on\n"))
         assertNull(LeakCheck.parseTrace("<html>blocked</html>"))
     }
 

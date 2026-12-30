@@ -1,0 +1,260 @@
+package com.g2ray.client.vpn
+
+import android.content.Context
+import android.net.ConnectivityManager
+import com.g2ray.client.model.G2RayProfile
+import com.g2ray.client.parser.CodespaceProfileIdentity
+import com.g2ray.client.update.CodespaceRemote
+import java.net.Proxy
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
+
+/** Whose address websites see. The way to the server is the same for both. */
+internal enum class ExitRoute(val storageValue: String, val label: String) {
+    Codespace("codespace", "Codespace"),
+    Cloudflare("cloudflare", "Cloudflare");
+
+    companion object {
+        fun fromStorage(value: String?) = entries.firstOrNull { it.storageValue == value } ?: Codespace
+    }
+}
+
+internal object CloudflareExit {
+    private val USER_ID = Regex("([0-9a-fA-F]{8}-[0-9a-fA-F]{4})-[0-9a-fA-F]{4}-([0-9a-fA-F]{4}-[0-9a-fA-F]{12})")
+
+    /**
+     * Xray leaves the third group out when it checks a user and offers it to the server's
+     * routing rules (`vlessRoute`). The server sends the value 1 through Cloudflare.
+     */
+    fun mark(profile: G2RayProfile): G2RayProfile =
+        USER_ID.matchEntire(profile.uuid)?.let { profile.copy(uuid = "${it.groupValues[1]}-0001-${it.groupValues[2]}") } ?: profile
+
+    /** Only for servers that were set up for it: an old Xray would refuse the changed ID. */
+    fun markIfReady(profile: G2RayProfile, readyCodespaces: Set<String>): G2RayProfile =
+        if (readyCodespaces.any { CodespaceProfileIdentity.matches(profile, it) }) mark(profile) else profile
+}
+
+internal data class ExitTarget(val codespace: String, val token: String)
+
+internal data class ExitStatus(
+    val route: ExitRoute,
+    val seen: SeenAddress? = null,
+    val busy: Boolean = false,
+    val message: String = ""
+)
+
+internal enum class MetaAiAnswer { Accepted, Refused, Unclear }
+
+/** Changes the address that websites see, and says what they really see afterwards. */
+internal class ExitManager(
+    private val preferences: VpnEnginePreferences,
+    private val target: () -> ExitTarget?,
+    private val remote: CodespaceRemote,
+    private val stopServer: suspend (codespace: String, token: String) -> Boolean,
+    private val readAddress: suspend () -> SeenAddress?,
+    private val askMetaAi: suspend () -> MetaAiAnswer,
+    private val connected: Flow<Boolean>,
+    /** False if no VPN is running, so there is nothing to reconnect. */
+    private val reconnect: () -> Boolean,
+    private val scope: CoroutineScope,
+    private val pause: suspend (Long) -> Unit = { delay(it) },
+    private val newId: () -> String = { UUID.randomUUID().toString().take(8) }
+) {
+    private val _state = MutableStateFlow(ExitStatus(savedRoute()))
+    val state: StateFlow<ExitStatus> = _state.asStateFlow()
+    private var job: Job? = null
+
+    private class Refused(message: String) : Exception(message)
+
+    private fun savedRoute() = runCatching { preferences.getExitRoute() }.getOrDefault(ExitRoute.Codespace)
+
+    private fun say(message: String) = _state.update { it.copy(message = message) }
+
+    fun needsSetup(): Boolean = target()?.codespace?.lowercase()?.let { it !in preferences.getCloudflareReady() } ?: true
+
+    @Synchronized
+    private fun run(work: suspend () -> Unit) {
+        if (job?.isActive == true) return
+        _state.update { it.copy(busy = true, message = "") }
+        job = scope.launch {
+            try {
+                work()
+            } catch (cancelled: CancellationException) {
+                say("Cancelled.")
+                throw cancelled
+            } catch (refused: Refused) {
+                say(refused.message.orEmpty())
+            } catch (error: Exception) {
+                say("Failed: ${error.message ?: error.javaClass.simpleName}")
+            } finally {
+                _state.update { it.copy(busy = false, route = savedRoute()) }
+            }
+        }
+    }
+
+    @Synchronized
+    fun cancel() { job?.cancel() }
+
+    /** Only looks, so the last result stays on the screen. */
+    fun refresh() {
+        scope.launch {
+            val seen = readAddress()
+            _state.update { if (it.busy) it else it.copy(seen = seen, route = savedRoute()) }
+        }
+    }
+
+    fun choose(route: ExitRoute) = run {
+        if (route == ExitRoute.Cloudflare && needsSetup()) {
+            say("Setting up Cloudflare on the server. This takes about 30 seconds")
+            val server = requireTarget()
+            command(server, "enable")
+            preferences.addCloudflareReady(server.codespace)
+        }
+        preferences.setExitRoute(route)
+        _state.update { it.copy(route = route) }
+        if (!reconnect()) return@run say("Saved for the next connection.")
+        say("Reconnecting")
+        // A start that is refused at once has nothing to wait for.
+        withTimeoutOrNull(5_000L) { connected.first { !it } }
+        val seen = waitForAddress()
+        say(when {
+            seen == null -> "Saved. The VPN is not connected yet."
+            seen.cloudflare == (route == ExitRoute.Cloudflare) -> "All websites now see ${describe(seen)}."
+            route == ExitRoute.Cloudflare -> "Cloudflare does not answer, so the server uses its own address: ${describe(seen)}."
+            else -> "Websites still see ${describe(seen)}."
+        })
+    }
+
+    fun checkMetaAi() = run {
+        say("Opening meta.ai")
+        val answer = askMetaAi()
+        val seen = readAddress()
+        _state.update { it.copy(seen = seen ?: it.seen) }
+        say(describe(answer))
+    }
+
+    fun newAddress() = run { changeAddress() }
+
+    /** Restarts are slow and count as activity on the GitHub account, so there are only a few of them. */
+    fun findForMetaAi() = run {
+        for (attempt in 0..MAX_CHANGES) {
+            say("Opening meta.ai")
+            var answer = askMetaAi()
+            if (answer == MetaAiAnswer.Unclear) { pause(3_000L); answer = askMetaAi() }
+            if (answer != MetaAiAnswer.Refused) return@run say(describe(answer))
+            if (attempt == MAX_CHANGES) break
+            changeAddress("Meta AI refuses this address. New address ${attempt + 1} of $MAX_CHANGES: ")
+        }
+        say("Meta AI refused $MAX_CHANGES new addresses as well. Set up Cloudflare instead: it does not depend on luck.")
+    }
+
+    private suspend fun changeAddress(prefix: String = "") {
+        val server = requireTarget()
+        val before = readAddress()
+        if (savedRoute() == ExitRoute.Cloudflare && !needsSetup()) {
+            say("${prefix}asking Cloudflare".replaceFirstChar(Char::uppercase))
+            command(server, "renew")
+        } else {
+            say("${prefix}restarting the server. This takes about two minutes".replaceFirstChar(Char::uppercase))
+            if (!stopServer(server.codespace, server.token)) throw Refused("GitHub did not accept the restart. Try again later.")
+            // The VPN notices the stopped server by itself, starts it and connects again.
+            withTimeoutOrNull(90_000L) { connected.first { !it } }
+        }
+        val after = waitForAddress() ?: throw Refused("The server is not back yet. The VPN keeps trying.")
+        say(if (before != null && before.ip == after.ip) "The address stayed ${describe(after)}."
+            else "New address: ${describe(after)}.")
+    }
+
+    private suspend fun waitForAddress(): SeenAddress? {
+        withTimeoutOrNull(RETURN_LIMIT_MS) { connected.first { it } } ?: return null
+        var seen: SeenAddress? = null
+        for (attempt in 1..5) {
+            seen = readAddress()
+            if (seen != null) break
+            pause(2_000L)
+        }
+        _state.update { it.copy(seen = seen) }
+        return seen
+    }
+
+    private fun requireTarget() =
+        target() ?: throw Refused("This needs a GitHub token for the active Codespace. Add it in Settings.")
+
+    private suspend fun command(server: ExitTarget, action: String) {
+        val script = serverScript(action, newId())
+        var error = "The server did not answer."
+        // The server's Xray restarts, and this connection may run through it. Asking again only reads the result.
+        for (attempt in 1..4) {
+            val result = remote.run(server.token, server.codespace, script, 120) {}
+            result.values["error"]?.let { throw Refused("$it.") }
+            if (result.values["warp"] == "ready") return
+            if (result.exitCode == 2) throw Refused("The server is too old for this. Update it first: Settings, Update all Codespaces.")
+            error = result.error ?: error
+            if (result.httpCode in 400..499) break
+            pause(attempt * 3_000L)
+        }
+        throw Refused(error)
+    }
+
+    companion object {
+        const val MAX_CHANGES = 3
+        private const val RETURN_LIMIT_MS = 240_000L
+
+        internal fun describe(seen: SeenAddress) =
+            "${seen.ip} (${listOfNotNull(seen.country, if (seen.cloudflare) "Cloudflare" else "Codespace").joinToString(", ")})"
+
+        internal fun describe(answer: MetaAiAnswer) = when (answer) {
+            MetaAiAnswer.Accepted -> "Meta AI opens."
+            MetaAiAnswer.Refused -> "Meta AI refuses this address."
+            MetaAiAnswer.Unclear -> "Meta AI gave no clear answer. Try again."
+        }
+
+        /** Runs once per [id], detached, so a lost connection neither stops nor repeats it. */
+        internal fun serverScript(action: String, id: String): String {
+            require(action in setOf("enable", "renew") && id.matches(Regex("[0-9a-f]{8}")))
+            return """
+                cd "/workspaces/${'$'}(basename "${'$'}{GITHUB_REPOSITORY:-G2rayXCodeLeafy}")" || { echo "error=This Codespace does not contain the G2Ray project"; exit 1; }
+                # An older version would open its menu instead.
+                grep -q -- '"--warp"' g2ray.sh || exit 2
+                out=data/warp-command.$id
+                if [ ! -e "${'$'}out" ] && [ ! -e "${'$'}out.done" ]; then
+                    rm -f data/warp-command.*
+                    : > "${'$'}out"
+                    setsid nohup bash -c 'bash g2ray.sh --warp $action > "${'$'}1" 2>/dev/null </dev/null; echo "code=${'$'}?" >> "${'$'}1"; mv "${'$'}1" "${'$'}1.done"' _ "${'$'}out" >/dev/null 2>&1 </dev/null &
+                fi
+                for i in ${'$'}(seq 1 100); do [ -e "${'$'}out.done" ] && break; sleep 1; done
+                [ -e "${'$'}out.done" ] || { echo "error=The server is still working on it. Try again in a minute"; exit 1; }
+                cat "${'$'}out.done"
+                exit "${'$'}(sed -n 's/^code=//p' "${'$'}out.done")"
+            """.trimIndent() + "\n"
+        }
+
+        /** Asked like any website: neither tied to the VPN nor let past it. */
+        suspend fun readAddress(context: Context): SeenAddress? = withContext(Dispatchers.IO) {
+            if (context.getSystemService(ConnectivityManager::class.java)?.activeNetwork == null) return@withContext null
+            val client = OkHttpClient.Builder().proxy(Proxy.NO_PROXY).followRedirects(false)
+                .callTimeout(8, TimeUnit.SECONDS).connectTimeout(4, TimeUnit.SECONDS).build()
+            try {
+                LeakCheck.trace(client)
+            } finally {
+                client.connectionPool.evictAll()
+                client.dispatcher.executorService.shutdown()
+            }
+        }
+    }
+}

@@ -3485,6 +3485,176 @@ upgrade_config_dns() {
     fi
 }
 
+# A second way out: Cloudflare WARP, spoken by Xray itself as an ordinary outbound.
+# Meta AI refuses this server's own address, so it always uses WARP once it is set up.
+# An app sends everything there by writing 0001 into the third group of its user ID:
+# Xray ignores that group when it checks the user and offers it to the routing rules.
+WARP_FILE="$DATA_DIR/warp.json"
+WARP_API="https://api.cloudflareclient.com/v0a4005/reg"
+WARP_ENDPOINTS="${G2RAY_WARP_ENDPOINTS:-162.159.192.1:2408 162.159.193.10:2408 162.159.192.1:500 162.159.193.10:4500}"
+
+warp_identity_valid() {
+    [[ -f "${1:-$WARP_FILE}" ]] && jq -e '
+        (.secretKey | type == "string" and length == 44) and (.publicKey | type == "string" and length == 44) and
+        (.address | type == "string" and test("^[0-9]{1,3}([.][0-9]{1,3}){3}$")) and
+        (.reserved | type == "array" and length == 3 and all(type == "number")) and
+        (.endpoint | type == "string" and test("^[0-9.]+:[0-9]+$"))' "${1:-$WARP_FILE}" >/dev/null 2>&1
+}
+
+warp_outbound_json() {
+    jq -c '{tag:"warp", protocol:"wireguard", settings:{
+        secretKey, address:[.address + "/32"], reserved, mtu:1280, noKernelTun:true, domainStrategy:"ForceIPv4",
+        peers:[{publicKey, endpoint, allowedIPs:["0.0.0.0/0"], keepAlive:25}]}}' "$1"
+}
+
+# Runs before every engine start. WARP is an extra: whatever is wrong with it, the
+# config without it stays as it was and the engine starts.
+refresh_warp_exit() {
+    [[ -f "$CONFIG_FILE" ]] || return 0
+    command -v jq >/dev/null 2>&1 || return 0
+    local outbound=null tmp
+    if warp_identity_valid; then outbound=$(warp_outbound_json "$WARP_FILE") || outbound=null; fi
+    # Not set up and never was: leave the file alone.
+    [[ "$outbound" != null ]] || grep -qE '"warp(-or-direct)?"' "$CONFIG_FILE" || return 0
+    tmp=$(mktemp "${CONFIG_FILE}.warp.XXXXXX.json") || return 0
+    if ! jq --argjson warp "$outbound" '
+        .outbounds = ((.outbounds // []) | map(select(.tag != "warp")))
+        | .routing.rules = ((.routing.rules // []) | map(select(.balancerTag != "warp-or-direct" and .outboundTag != "warp")))
+        | .routing.balancers = ((.routing.balancers // []) | map(select(.tag != "warp-or-direct")))
+        | if (.observatory.subjectSelector // []) == ["warp"] then del(.observatory) else . end
+        | if $warp == null or .observatory != null then . else
+            .outbounds += [$warp]
+            # Whenever WARP does not answer, the server itself takes over.
+            | .observatory = {subjectSelector:["warp"], probeURL:"https://www.gstatic.com/generate_204", probeInterval:"1m"}
+            | .routing.balancers += [{tag:"warp-or-direct", selector:["warp"], strategy:{type:"random"}, fallbackTag:"direct"}]
+            | .routing.rules += [
+                {type:"field", domain:["domain:meta.ai"], balancerTag:"warp-or-direct"},
+                {type:"field", vlessRoute:"1", balancerTag:"warp-or-direct"}]
+          end
+        | if .routing.balancers == [] then del(.routing.balancers) else . end
+      ' "$CONFIG_FILE" > "$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        log_event WARN "warp_exit refresh_failed"
+        return 0
+    fi
+    if cmp -s "$CONFIG_FILE" "$tmp"; then rm -f "$tmp"; return 0; fi
+    chmod 600 "$tmp" 2>/dev/null || true
+    if [[ "$outbound" != null ]] && ! xray_validate_config_file "$tmp" >/dev/null 2>&1; then
+        rm -f "$tmp"
+        log_event WARN "warp_exit config_refused action=keep_config"
+        return 0
+    fi
+    if mv -f "$tmp" "$CONFIG_FILE"; then log_event INFO "warp_exit refreshed"; else rm -f "$tmp"; fi
+    return 0
+}
+
+# Asks Cloudflare for a new anonymous device. Nothing about the user or this workspace is sent.
+warp_register() {
+    local target="$1" pair secret public answer
+    pair=$("$XRAY_BIN" wg 2>/dev/null) || return 1
+    secret=$(sed -nE 's/^Private ?[Kk]ey: *//p' <<< "$pair" | head -n 1)
+    public=$(sed -nE 's/^(Public ?[Kk]ey|Password[^:]*): *//p' <<< "$pair" | head -n 1)
+    [[ ${#secret} == 44 && ${#public} == 44 ]] || return 1
+    answer=$(jq -nc --arg key "$public" --arg now "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
+        '{key:$key, install_id:"", fcm_token:"", tos:$now, type:"Android", model:"PC", locale:"en_US"}' |
+        curl -fsS -m 20 -H 'Content-Type: application/json' -H 'CF-Client-Version: a-6.30-3596' \
+            -A 'okhttp/3.12.1' --data-binary @- "$WARP_API" 2>/dev/null) || return 1
+    local reserved
+    reserved=$(jq -r '(.result // .).config.client_id' <<< "$answer" 2>/dev/null | base64 -d 2>/dev/null |
+        od -An -v -tu1 | jq -Rsc '[scan("[0-9]+") | tonumber]') || return 1
+    ( umask 077; jq --arg secret "$secret" --argjson reserved "$reserved" --arg endpoint "${WARP_ENDPOINTS%% *}" '(.result // .) | {
+        secretKey:$secret, publicKey:.config.peers[0].public_key, address:.config.interface.addresses.v4,
+        reserved:$reserved, endpoint:$endpoint, id, token}' <<< "$answer" > "$target" 2>/dev/null ) || return 1
+    warp_identity_valid "$target"
+}
+
+warp_unregister() {
+    local id token
+    id=$(jq -r '.id // empty' "$1" 2>/dev/null) && token=$(jq -r '.token // empty' "$1" 2>/dev/null) || return 0
+    [[ "$id" =~ ^[A-Za-z0-9.-]+$ && "$token" =~ ^[A-Za-z0-9-]+$ ]] || return 0
+    printf 'header = "Authorization: Bearer %s"\n' "$token" |
+        curl -fsS -m 10 -o /dev/null -X DELETE -H 'CF-Client-Version: a-6.30-3596' -A 'okhttp/3.12.1' \
+            --config - "$WARP_API/$id" 2>/dev/null || true
+}
+
+# Tries the identity in an engine of its own, so the running one is not touched.
+# Prints "address country" and keeps the first Cloudflare entrance that works.
+warp_try() {
+    local file="$1" dir port endpoint pid trace result="" known
+    known=$(jq -r '.endpoint' "$file") || return 1
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/g2ray-warp.XXXXXX") || return 1
+    for endpoint in "$known" $WARP_ENDPOINTS; do
+        port=$(( 20000 + RANDOM % 10000 ))
+        jq --arg endpoint "$endpoint" '.endpoint = $endpoint' "$file" > "$dir/identity.json" || break
+        ( umask 077; jq -n --argjson warp "$(warp_outbound_json "$dir/identity.json")" --argjson port "$port" '{
+            log:{loglevel:"none"}, inbounds:[{listen:"127.0.0.1", port:$port, protocol:"socks"}], outbounds:[$warp]}' > "$dir/config.json" ) || break
+        "$XRAY_BIN" run -c "$dir/config.json" >/dev/null 2>&1 &
+        pid=$!
+        trace=$(curl -fsS -m 8 --retry 4 --retry-delay 1 --retry-connrefused --socks5-hostname "127.0.0.1:$port" \
+            https://1.1.1.1/cdn-cgi/trace 2>/dev/null) || trace=""
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        if grep -qx 'warp=on' <<< "$trace"; then
+            result="$(sed -n 's/^ip=//p' <<< "$trace") $(sed -n 's/^loc=//p' <<< "$trace")"
+            ( umask 077; cat "$dir/identity.json" > "$file" )
+            break
+        fi
+    done
+    rm -f "$dir/identity.json" "$dir/config.json"; rmdir "$dir" 2>/dev/null || true
+    [[ "$result" =~ ^[0-9.]+\ [A-Z]{2}$ ]] || return 1
+    printf '%s\n' "$result"
+}
+
+warp_running() { jq -e 'any(.outbounds[]?; .tag == "warp")' "$CONFIG_FILE" >/dev/null 2>&1; }
+
+# The lines "word=value" are read by the app.
+warp_command() {
+    local action="$1" seen candidate
+    command -v jq >/dev/null 2>&1 || { echo "error=jq is missing on the server"; return 1; }
+    case "$action" in
+        status)
+            if ! warp_identity_valid; then echo "warp=off"; return 0; fi
+            seen=$(warp_try "$WARP_FILE") || { echo "warp=unreachable"; return 1; }
+            echo "warp=$(warp_running && echo ready || echo waiting)"
+            printf 'address=%s\ncountry=%s\n' "${seen% *}" "${seen#* }" ;;
+        enable|renew)
+            [[ -f "$CONFIG_FILE" ]] || { echo "error=Generate a config first"; return 1; }
+            if [[ "$action" == enable ]] && warp_identity_valid && seen=$(warp_try "$WARP_FILE"); then :
+            else
+                candidate=$(mktemp "${WARP_FILE}.new.XXXXXX") || return 1
+                if ! warp_register "$candidate"; then
+                    rm -f "$candidate"; echo "error=Cloudflare did not register this server"; return 1
+                fi
+                if ! seen=$(warp_try "$candidate"); then
+                    warp_unregister "$candidate"; rm -f "$candidate"
+                    echo "error=Cloudflare WARP does not answer from this server"; return 1
+                fi
+                [[ ! -f "$WARP_FILE" ]] || warp_unregister "$WARP_FILE"
+                mv -f "$candidate" "$WARP_FILE" || return 1
+                chmod 600 "$WARP_FILE" 2>/dev/null || true
+            fi
+            log_event INFO "warp_exit ${action} country=${seen#* }"
+            # Only a changed identity needs a new engine; this interrupts connections for a moment.
+            if ! jq -e --argjson warp "$(warp_outbound_json "$WARP_FILE")" 'any(.outbounds[]?; . == $warp) and
+                    any(.routing.rules[]?; .vlessRoute == "1")' "$CONFIG_FILE" >/dev/null 2>&1; then
+                start_xray >/dev/null 2>&1 && wait_for_port >/dev/null 2>&1 || { echo "error=The server did not restart"; return 1; }
+            fi
+            warp_running || { echo "error=This server's Xray is too old. Update the Codespace first"; return 1; }
+            printf 'warp=ready\naddress=%s\ncountry=%s\n' "${seen% *}" "${seen#* }" ;;
+        disable)
+            if [[ -f "$WARP_FILE" ]]; then
+                warp_unregister "$WARP_FILE"
+                rm -f "$WARP_FILE" || return 1
+            fi
+            if warp_running; then
+                start_xray >/dev/null 2>&1 && wait_for_port >/dev/null 2>&1 || { echo "error=The server did not restart"; return 1; }
+            fi
+            log_event INFO "warp_exit disable"
+            echo "warp=off" ;;
+        *) return 2 ;;
+    esac
+}
+
 prune_xray_configtest_logs() {
     local dir age="$XRAY_CONFIGTEST_LOG_MAX_AGE_MIN" tmp_dir="${TMPDIR:-/tmp}"
     [[ "$age" =~ ^[0-9]+$ && "$age" -ge 60 ]] || age=1440
@@ -3589,6 +3759,7 @@ _start_xray_impl() {
         echo -e "  ${RED}Could not migrate Xray config. Current engine was not stopped.${NC}"
         return 1
     fi
+    refresh_warp_exit
     if ! xray_validate_config; then
         restore_prestart_config_backup "$config_backup" "migration_validation_failed" || true
         return 1
@@ -7700,6 +7871,13 @@ if [[ "${1:-}" == "--exit-location" ]]; then
         *) printf 'Usage: bash ./g2ray.sh --exit-location [--json | --strict]\n' >&2; exit 2 ;;
     esac
     exit $?
+fi
+
+if [[ "${1:-}" == "--warp" ]]; then
+    case "${2:-}" in
+        enable|renew|disable|status) with_file_lock "$DATA_DIR/warp.lock" 60 warp_command "$2"; exit $? ;;
+        *) printf '%s\n' 'Usage: bash g2ray.sh --warp {enable|status|renew|disable}' >&2; exit 2 ;;
+    esac
 fi
 
 reset_logs_on_code_change

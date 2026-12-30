@@ -1,11 +1,13 @@
 package com.g2ray.client
 
 import android.app.Application
+import android.content.Intent
 import android.os.Build
 import com.g2ray.client.data.AccountRepository
 import com.g2ray.client.data.DirectSender
 import com.g2ray.client.data.EncryptedPrefsStore
 import com.g2ray.client.data.QuotaEstimateStore
+import com.g2ray.client.model.ApiKeyKind
 import com.g2ray.client.model.TunnelState
 import com.g2ray.client.model.VpnStateRepository
 import com.g2ray.client.network.GitHubCodespaceCoordinator
@@ -14,11 +16,17 @@ import com.g2ray.client.network.RouteMeasurementContext
 import com.g2ray.client.update.CodespaceRemoteProcess
 import com.g2ray.client.update.CodespaceUpdater
 import com.g2ray.client.update.NewestVersion
+import com.g2ray.client.vpn.ExitManager
+import com.g2ray.client.vpn.ExitTarget
+import com.g2ray.client.vpn.G2RayVpnService
+import com.g2ray.client.vpn.MetaAiCheck
 import com.g2ray.client.vpn.SocketProtector
 import com.g2ray.client.vpn.DiagnosticEvents
 import com.g2ray.client.vpn.VpnEnginePreferences
 import java.io.File
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 class G2RayApplication : Application() {
     private val diagnosticScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -47,21 +55,54 @@ class G2RayApplication : Application() {
         DirectSender(CoroutineScope(SupervisorJob() + Dispatchers.IO))
     }
 
+    private val stopper by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        GitHubNetwork.createStopApiService(false, SocketProtector::protectControlPlane, SocketProtector::lookupControlPlane)
+    }
+
+    private suspend fun stopCodespace(name: String, token: String): Boolean =
+        stopper.stopCodespace(name, "Bearer ${token.trim()}").let { it.errorBody()?.close(); it.isSuccessful }
+
+    private fun codespaceRemote() =
+        CodespaceRemoteProcess(File(applicationInfo.nativeLibraryDir, "libg2ray_remote.so"), cacheDir)
+
+    // Like an update, a change of the exit address goes on when its screen is closed.
+    internal val exitManager by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        ExitManager(
+            preferences = VpnEnginePreferences(secureStore),
+            target = {
+                val id = VpnStateRepository.state.value.activeAccountId ?: accountRepository.activeSelection.value.accountId
+                val name = accountRepository.accounts.value.firstOrNull { it.id == id }?.codespaceName?.takeIf(String::isNotBlank)
+                val token = id?.let { accountRepository.enabledApiKey(it, ApiKeyKind.GITHUB_TOKEN) }
+                    ?.encryptedValue?.takeIf(String::isNotBlank)
+                if (name != null && token != null) ExitTarget(name, token) else null
+            },
+            remote = codespaceRemote(),
+            stopServer = ::stopCodespace,
+            readAddress = { ExitManager.readAddress(this) },
+            askMetaAi = { MetaAiCheck.run(this) },
+            connected = VpnStateRepository.state.map { it.tunnelVerified && it.tunnelState == TunnelState.Connected }
+                .distinctUntilChanged(),
+            reconnect = {
+                val running = VpnStateRepository.state.value.tunnelState !in
+                    setOf(TunnelState.Disabled, TunnelState.Disconnected, TunnelState.Error)
+                if (running) startService(Intent(this, G2RayVpnService::class.java).setAction(G2RayVpnService.ACTION_APPLY_EXIT))
+                running
+            },
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        )
+    }
+
     // It lives here, because an update goes on when the screen that started it is closed.
     internal val codespaceUpdater by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         val versions = GitHubNetwork.createProjectVersionsApi(
-            SocketProtector::protectControlPlane, SocketProtector::lookupControlPlane)
-        val stopper = GitHubNetwork.createStopApiService(false,
             SocketProtector::protectControlPlane, SocketProtector::lookupControlPlane)
         CodespaceUpdater(
             api = versions,
             newestVersion = NewestVersion(versions, BuildConfig.PROJECT_RELEASE_REPOSITORY, BuildConfig.PROJECT_SOURCE_REVISION),
             coordinator = GitHubCodespaceCoordinator(GitHubNetwork.createApiService(false,
                 SocketProtector::protectControlPlane, SocketProtector::lookupControlPlane)),
-            remote = CodespaceRemoteProcess(File(applicationInfo.nativeLibraryDir, "libg2ray_remote.so"), cacheDir),
-            stop = { name, token ->
-                stopper.stopCodespace(name, "Bearer ${token.trim()}").let { it.errorBody()?.close(); it.isSuccessful }
-            },
+            remote = codespaceRemote(),
+            stop = ::stopCodespace,
             script = { assets.open("codespace-update.sh").bufferedReader().use { it.readText() } },
             inUse = ::codespacesInUse,
             store = secureStore,

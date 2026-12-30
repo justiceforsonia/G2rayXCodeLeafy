@@ -27,7 +27,7 @@ import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 
 /** The address and country that a website sees. */
-internal data class SeenAddress(val ip: String, val country: String?)
+internal data class SeenAddress(val ip: String, val country: String?, val cloudflare: Boolean = false)
 
 internal data class LeakFindings(
     val website: SeenAddress?,
@@ -147,7 +147,7 @@ internal object LeakCheck {
             line.split('=', limit = 2).takeIf { it.size == 2 }?.let { it[0] to it[1].trim() }
         }.toMap()
         return fields["ip"]?.takeIf(String::isNotEmpty)?.let { ip ->
-            SeenAddress(ip, fields["loc"]?.takeIf { it.length == 2 && it != "XX" })
+            SeenAddress(ip, fields["loc"]?.takeIf { it.length == 2 && it != "XX" }, fields["warp"] in setOf("on", "plus"))
         }
     }
 
@@ -176,7 +176,7 @@ internal object LeakCheck {
         return null
     }
 
-    private suspend fun trace(client: OkHttpClient, url: String): SeenAddress? = answered {
+    internal suspend fun trace(client: OkHttpClient, url: String = TRACE): SeenAddress? = answered {
         SocksRoutePerformanceProbe.executeCancellable(client.newCall(Request.Builder().url(url).build())) { response ->
             if (response.code != 200) null else response.body?.source()?.let { source ->
                 source.request(4_096)

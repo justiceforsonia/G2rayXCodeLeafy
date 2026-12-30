@@ -269,6 +269,7 @@ fun HomeScreen(
                     }
                 } else Text("Android outside-VPN blocking: ${vpnBlockingStatusLabel(vpnUiState.blockConnectionsWithoutVpn)}",
                     style = MaterialTheme.typography.bodySmall)
+                ExitAddressCard(connected = vpnUiState.tunnelState == TunnelState.Connected && vpnUiState.tunnelVerified)
                 HorizontalDivider()
             }
 

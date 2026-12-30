@@ -1,0 +1,225 @@
+package com.g2ray.client.vpn
+
+import com.g2ray.client.data.AccountRepositoryTest.InMemorySecureStore
+import com.g2ray.client.parser.VlessUriParser
+import com.g2ray.client.update.CodespaceRemote
+import com.g2ray.client.update.RemoteResult
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+class ExitRouteTest {
+    private val host = "test-space-abc123-443.app.github.dev"
+    private val profile = VlessUriParser.parse(
+        "vless://11111111-2222-4333-8444-555555555555@203.0.113.10:443?encryption=none&security=tls&sni=$host" +
+            "&type=xhttp&host=$host&path=%2F&mode=auto&alpn=h2#Test"
+    ).getOrThrow()
+
+    @Test
+    fun onlyTheGroupThatXrayLeavesOutIsChangedAndOnlyForAServerThatIsSetUp() {
+        assertEquals("11111111-2222-0001-8444-555555555555", CloudflareExit.mark(profile).uuid)
+        assertEquals(profile.copy(uuid = "11111111-2222-0001-8444-555555555555"), CloudflareExit.mark(profile))
+        // Xray also takes short names as IDs. They have no such group.
+        assertEquals("my-name", CloudflareExit.mark(profile.copy(uuid = "my-name")).uuid)
+
+        assertSame(profile, CloudflareExit.markIfReady(profile, emptySet()))
+        assertSame(profile, CloudflareExit.markIfReady(profile, setOf("other-space-xyz789")))
+        assertEquals("11111111-2222-0001-8444-555555555555",
+            CloudflareExit.markIfReady(profile, setOf("other-space-xyz789", "test-space-abc123")).uuid)
+    }
+
+    @Test
+    fun theMarkedIdReachesEveryRouteOfTheRunningConfig() {
+        val marked = CloudflareExit.mark(profile)
+        val config = JSONObject(XrayConfigBuilder.buildVpnConfig(
+            marked, fallbackProfiles = listOf(CloudflareExit.mark(profile.copy(address = "203.0.113.11")))))
+        val outbounds = config.getJSONArray("outbounds")
+        val ids = (0 until outbounds.length()).map(outbounds::getJSONObject).filter { it.getString("protocol") == "vless" }
+            .map { it.getJSONObject("settings").getJSONArray("vnext").getJSONObject(0).getJSONArray("users").getJSONObject(0).getString("id") }
+        assertEquals(List(2) { "11111111-2222-0001-8444-555555555555" }, ids)
+    }
+
+    @Test
+    fun theChoiceAndTheReadyServersAreSaved() {
+        val store = InMemorySecureStore()
+        val preferences = VpnEnginePreferences(store)
+        assertEquals(ExitRoute.Codespace, preferences.getExitRoute())
+        assertEquals(emptySet<String>(), preferences.getCloudflareReady())
+        preferences.setExitRoute(ExitRoute.Cloudflare)
+        preferences.addCloudflareReady("Test-Space-abc123")
+        preferences.addCloudflareReady("test-space-abc123")
+        preferences.addCloudflareReady("other-space-xyz789")
+        val saved = VpnEnginePreferences(store).readSettings()
+        assertEquals(ExitRoute.Cloudflare, saved.exitRoute)
+        assertEquals(setOf("test-space-abc123", "other-space-xyz789"), saved.cloudflareReady)
+        val moved = InMemorySecureStore().also { it.putStrings(preferences.transferValues(saved)) }
+        assertEquals(saved, VpnEnginePreferences(moved).readSettings())
+    }
+
+    @Test
+    fun aPageCountsAsAcceptedOnlyWhenItIsCompleteAndNotRefused() {
+        assertEquals(MetaAiAnswer.Accepted, MetaAiCheck.read("\"true,false,true,false\""))
+        // Meta says "allowed" first and refuses in a later part of the same page.
+        assertEquals(MetaAiAnswer.Refused, MetaAiCheck.read("\"true,true,true,false\""))
+        assertEquals(MetaAiAnswer.Refused, MetaAiCheck.read("\"false,true,true,false\""))
+        assertEquals(MetaAiAnswer.Refused, MetaAiCheck.read("\"true,false,false,true\""))
+        assertNull(MetaAiCheck.read("\"false,false,true,false\""))
+        // A browser check or an error page says nothing about the address.
+        assertNull(MetaAiCheck.read("\"true,false,false,false\""))
+        assertNull(MetaAiCheck.read("null"))
+        assertNull(MetaAiCheck.read(null))
+        assertTrue(MetaAiCheck.staysOnPage("www.meta.ai"))
+        assertFalse(MetaAiCheck.staysOnPage("meta.ai.example.com"))
+        assertFalse(MetaAiCheck.staysOnPage(null))
+    }
+
+    @Test
+    fun theServerCommandRunsOncePerIdAndRefusesAnythingElse() {
+        val script = ExitManager.serverScript("renew", "0a1b2c3d")
+        assertTrue("bash g2ray.sh --warp renew" in script)
+        assertTrue("out=data/warp-command.0a1b2c3d" in script)
+        assertTrue("grep -q -- '\"--warp\"' g2ray.sh || exit 2" in script)
+        for ((action, id) in listOf("disable; id" to "0a1b2c3d", "enable" to "x; id")) {
+            org.junit.Assert.assertThrows(IllegalArgumentException::class.java) { ExitManager.serverScript(action, id) }
+        }
+    }
+
+    /** A server whose address changes with every restart, and a VPN that follows it. */
+    private inner class Lab(private val scope: TestScope, val accepted: Set<String>, val running: Boolean = true) {
+        val preferences = VpnEnginePreferences(InMemorySecureStore())
+        val connected = MutableStateFlow(running)
+        val actions = mutableListOf<String>()
+        var address = 1
+        var cloudflareAnswers = true
+        var remoteAnswers = ArrayDeque<RemoteResult>()
+        val ready = RemoteResult(0, mapOf("warp" to "ready"))
+        private fun seen() = if (preferences.getExitRoute() == ExitRoute.Cloudflare && cloudflareAnswers)
+            SeenAddress("104.28.0.$address", "US", cloudflare = true) else SeenAddress("20.0.0.$address", "US")
+
+        private fun drop() {
+            connected.value = false
+            scope.launchLater { connected.value = true }
+        }
+
+        val manager = ExitManager(
+            preferences = preferences,
+            target = { ExitTarget("test-space-abc123", "token") },
+            remote = CodespaceRemote { _, _, script, _, _ ->
+                actions += Regex("--warp (\\w+) >").find(script)!!.groupValues[1] + Regex("command\\.(\\w+)").find(script)!!.groupValues[1]
+                (remoteAnswers.removeFirstOrNull() ?: ready)
+            },
+            stopServer = { _, _ -> actions += "stop"; address++; drop(); true },
+            readAddress = { if (connected.value) seen() else null },
+            askMetaAi = { if (seen().ip in accepted) MetaAiAnswer.Accepted else MetaAiAnswer.Refused },
+            connected = connected,
+            reconnect = { actions += "reconnect"; if (running) drop(); running },
+            scope = scope,
+            newId = { "0a1b2c3d" }
+        )
+    }
+
+    private fun TestScope.launchLater(block: () -> Unit) {
+        backgroundScope.launch { delay(60_000L); block() }
+    }
+
+    @Test
+    fun cloudflareIsSetUpOnceAndTheResultSaysWhatWebsitesReallySee() = runTest {
+        val lab = Lab(this, emptySet())
+        // The server restarts while it answers, so the first connection is lost. The same command is asked again.
+        lab.remoteAnswers += RemoteResult(null, error = "The connection to the Codespace was lost.")
+        assertTrue(lab.manager.needsSetup())
+        lab.manager.choose(ExitRoute.Cloudflare)
+        advanceUntilIdle()
+        assertEquals(listOf("enable0a1b2c3d", "enable0a1b2c3d", "reconnect"), lab.actions)
+        assertEquals("All websites now see 104.28.0.1 (US, Cloudflare).", lab.manager.state.value.message)
+        assertEquals(ExitRoute.Cloudflare, lab.manager.state.value.route)
+        assertFalse(lab.manager.needsSetup())
+        assertFalse(lab.manager.state.value.busy)
+
+        lab.cloudflareAnswers = false
+        lab.actions.clear()
+        lab.manager.choose(ExitRoute.Cloudflare)
+        advanceUntilIdle()
+        assertEquals(listOf("reconnect"), lab.actions)
+        assertEquals("Cloudflare does not answer, so the server uses its own address: 20.0.0.1 (US, Codespace).",
+            lab.manager.state.value.message)
+    }
+
+    @Test
+    fun aServerThatCannotDoItChangesNothing() = runTest {
+        for ((answer, message) in listOf(
+            RemoteResult(2) to "The server is too old for this. Update it first: Settings, Update all Codespaces.",
+            RemoteResult(1, mapOf("error" to "Cloudflare did not register this server")) to "Cloudflare did not register this server."
+        )) {
+            val lab = Lab(this, emptySet())
+            lab.remoteAnswers += answer
+            lab.manager.choose(ExitRoute.Cloudflare)
+            advanceUntilIdle()
+            assertEquals(message, lab.manager.state.value.message)
+            assertEquals(listOf("enable0a1b2c3d"), lab.actions)
+            assertEquals(ExitRoute.Codespace, lab.preferences.getExitRoute())
+            assertTrue(lab.manager.needsSetup())
+        }
+    }
+
+    @Test
+    fun aChoiceWithoutARunningVpnIsOnlySaved() = runTest {
+        val lab = Lab(this, emptySet(), running = false)
+        lab.preferences.setExitRoute(ExitRoute.Cloudflare)
+        lab.manager.choose(ExitRoute.Codespace)
+        advanceUntilIdle()
+        assertEquals("Saved for the next connection.", lab.manager.state.value.message)
+        assertEquals(ExitRoute.Codespace, lab.preferences.getExitRoute())
+    }
+
+    @Test
+    fun theSearchStopsAtTheFirstAcceptedAddress() = runTest {
+        val lab = Lab(this, setOf("20.0.0.3"))
+        lab.manager.findForMetaAi()
+        advanceUntilIdle()
+        assertEquals(listOf("stop", "stop"), lab.actions)
+        assertEquals("Meta AI opens.", lab.manager.state.value.message)
+        assertEquals("20.0.0.3", lab.manager.state.value.seen?.ip)
+        // Coming back to the screen reads the address again and keeps the result.
+        lab.address = 4
+        lab.manager.refresh()
+        advanceUntilIdle()
+        assertEquals("20.0.0.4", lab.manager.state.value.seen?.ip)
+        assertEquals("Meta AI opens.", lab.manager.state.value.message)
+    }
+
+    @Test
+    fun theSearchNeverRestartsTheServerMoreThanThreeTimes() = runTest {
+        val lab = Lab(this, emptySet())
+        lab.manager.findForMetaAi()
+        advanceUntilIdle()
+        assertEquals(listOf("stop", "stop", "stop"), lab.actions)
+        assertTrue(lab.manager.state.value.message.startsWith("Meta AI refused 3 new addresses"))
+    }
+
+    @Test
+    fun withCloudflareANewAddressNeedsNoRestart() = runTest {
+        val lab = Lab(this, emptySet())
+        lab.preferences.setExitRoute(ExitRoute.Cloudflare)
+        lab.preferences.addCloudflareReady("test-space-abc123")
+        lab.manager.newAddress()
+        advanceUntilIdle()
+        assertEquals(listOf("renew0a1b2c3d"), lab.actions)
+        assertEquals("The address stayed 104.28.0.1 (US, Cloudflare).", lab.manager.state.value.message)
+    }
+}

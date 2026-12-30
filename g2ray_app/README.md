@@ -186,6 +186,24 @@ diagnostics and Android settings are not included. Android VPN permission,
 Always-on and lockdown must be set on the new device. Android 17 can block
 connections between profiles; use the file there.
 
+### Exit address
+
+The card "Exit address" on the first screen shows the address websites see.
+
+- **Codespace** is the server's own address. It changes only with a restart of the server.
+- **Cloudflare** sends everything on from the server through Cloudflare WARP. The first
+  choice sets it up on the server (about 30 seconds) and needs a saved GitHub token. From
+  then on Meta AI always uses it, in both settings. Changing it does not need a disconnect
+  and works with Always-on VPN and blocking.
+- **Check Meta AI** opens meta.ai in a browser component inside the app and says whether
+  Meta refuses the address. Cookies of the check are deleted afterwards.
+- **New address** restarts the server (about two minutes without Internet) or, with
+  Cloudflare, asks for another Cloudflare address (a few seconds).
+- **Find an address Meta AI accepts** repeats both, at most three times, because restarts
+  count as activity on the GitHub account.
+
+An address cannot be chosen freely; neither GitHub nor Cloudflare offers that.
+
 ### Local proxy for other apps
 
 **Settings > Connection settings > Local proxy for other apps** is off by

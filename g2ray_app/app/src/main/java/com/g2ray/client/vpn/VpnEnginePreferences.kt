@@ -22,7 +22,9 @@ internal data class VpnSettingsSnapshot(
     val diagnosticsEnabled: Boolean = false,
     val standbyAccountId: String? = null,
     val localProxyEnabled: Boolean = false,
-    val localProxyPort: Int = DEFAULT_LOCAL_PROXY_PORT
+    val localProxyPort: Int = DEFAULT_LOCAL_PROXY_PORT,
+    val exitRoute: ExitRoute = ExitRoute.Codespace,
+    val cloudflareReady: Set<String> = emptySet()
 )
 
 // Below the range from which Android takes ports for ordinary connections, and used by no known app.
@@ -46,7 +48,9 @@ class VpnEnginePreferences internal constructor(
         diagnosticsEnabled = isDiagnosticsEnabled(),
         standbyAccountId = getStandbyAccountId(),
         localProxyEnabled = isLocalProxyEnabled(),
-        localProxyPort = getLocalProxyPort()
+        localProxyPort = getLocalProxyPort(),
+        exitRoute = getExitRoute(),
+        cloudflareReady = getCloudflareReady()
     )
 
     fun getMode(): VpnEngineMode = VpnEngineMode.fromStorage(store.getString(PREF_VPN_ENGINE_MODE, null))
@@ -101,6 +105,19 @@ class VpnEnginePreferences internal constructor(
         store.putStrings(mapOf(PREF_LOCAL_PROXY_ENABLED to enabled.toString(), PREF_LOCAL_PROXY_PORT to port.toString()))
     }
 
+    internal fun getExitRoute(): ExitRoute = ExitRoute.fromStorage(store.getString(PREF_EXIT_ROUTE, null))
+
+    internal fun setExitRoute(route: ExitRoute) = store.putString(PREF_EXIT_ROUTE, route.storageValue)
+
+    /** Codespaces whose server is set up to send traffic on through Cloudflare. */
+    internal fun getCloudflareReady(): Set<String> =
+        store.getString(PREF_CLOUDFLARE_READY, null).orEmpty().split(' ').filterTo(linkedSetOf(), String::isNotEmpty)
+
+    internal fun addCloudflareReady(codespace: String) = synchronized(store) {
+        require(codespace.isNotBlank() && codespace.none(Char::isWhitespace)) { "Invalid Codespace name" }
+        store.putString(PREF_CLOUDFLARE_READY, (getCloudflareReady() + codespace.lowercase()).joinToString(" "))
+    }
+
     internal fun getStandbyAccountId(): String? =
         store.getString(PREF_STANDBY_ACCOUNT_ID, null)?.takeIf { it.isNotBlank() }
 
@@ -140,7 +157,9 @@ class VpnEnginePreferences internal constructor(
             PREF_SEAMLESS_FAILOVER_ENABLED to settings.seamlessFailoverEnabled.toString(),
             PREF_STANDBY_ACCOUNT_ID to settings.standbyAccountId,
             PREF_LOCAL_PROXY_ENABLED to settings.localProxyEnabled.toString(),
-            PREF_LOCAL_PROXY_PORT to settings.localProxyPort.toString()
+            PREF_LOCAL_PROXY_PORT to settings.localProxyPort.toString(),
+            PREF_EXIT_ROUTE to settings.exitRoute.storageValue,
+            PREF_CLOUDFLARE_READY to settings.cloudflareReady.joinToString(" ")
         )
     }
 
@@ -274,6 +293,8 @@ class VpnEnginePreferences internal constructor(
         private const val PREF_SEAMLESS_FAILOVER_ENABLED = "vpn_seamless_failover_enabled"
         private const val PREF_LOCAL_PROXY_ENABLED = "vpn_local_proxy_enabled"
         private const val PREF_LOCAL_PROXY_PORT = "vpn_local_proxy_port"
+        private const val PREF_EXIT_ROUTE = "vpn_exit_route"
+        private const val PREF_CLOUDFLARE_READY = "vpn_cloudflare_ready_codespaces"
         private const val PREF_STANDBY_ACCOUNT_ID = "vpn_standby_account_id"
         private const val PREF_ROUTE_OPTIMIZATION_ATTEMPT_PREFIX = "vpn_route_optimization_attempt_"
     }
