@@ -184,8 +184,10 @@ class ExitRouteTest {
         val connected = MutableStateFlow(running)
         val actions = mutableListOf<String>()
         var address = 1
+        var cloudflareAddress = 1
         var cloudflareAnswers = true
         var metaAnswer: MetaAiAnswer? = null
+        var cloudflareOnServer = false
         var remoteAnswers = ArrayDeque<RemoteResult>()
         val ready = RemoteResult(0, mapOf("warp" to "ready"))
         private fun seen() = if (preferences.getExitRoute() == ExitRoute.Cloudflare && cloudflareAnswers)
@@ -201,11 +203,12 @@ class ExitRouteTest {
             target = { ExitTarget("test-space-abc123", "token") },
             remote = CodespaceRemote { _, _, script, _, _ ->
                 actions += Regex("--warp (\\w+) >").find(script)!!.groupValues[1] + Regex("command\\.(\\w+)").find(script)!!.groupValues[1]
-                (remoteAnswers.removeFirstOrNull() ?: ready)
+                if (actions.last().startsWith("status")) RemoteResult(0, mapOf("warp" to if (cloudflareOnServer) "ready" else "off"))
+                else { if (actions.last().startsWith("renew")) cloudflareAddress++; remoteAnswers.removeFirstOrNull() ?: ready }
             },
             stopServer = { _, _ -> actions += "stop"; address++; drop(); true },
             readAddress = { if (connected.value) seen() else null },
-            askMetaAi = { metaAnswer ?: if (seen().ip in accepted) MetaAiAnswer.Accepted else MetaAiAnswer.Refused },
+            askMetaAi = { metaAnswer ?: if ((if (cloudflareOnServer) "104.28.0.$cloudflareAddress" else seen().ip) in accepted) MetaAiAnswer.Accepted else MetaAiAnswer.Refused },
             connected = connected,
             reconnect = { actions += "reconnect"; if (running) drop(); running },
             scope = scope,
@@ -272,7 +275,7 @@ class ExitRouteTest {
         val lab = Lab(this, setOf("20.0.0.3"))
         lab.manager.findForMetaAi()
         advanceUntilIdle()
-        assertEquals(listOf("stop", "stop"), lab.actions)
+        assertEquals(listOf("status0a1b2c3d", "stop", "stop"), lab.actions)
         assertEquals("Meta AI opens.", lab.manager.state.value.message)
         assertEquals("20.0.0.3", lab.manager.state.value.seen?.ip)
         // Coming back to the screen reads the address again and keeps the result.
@@ -288,8 +291,30 @@ class ExitRouteTest {
         val lab = Lab(this, emptySet())
         lab.manager.findForMetaAi()
         advanceUntilIdle()
-        assertEquals(listOf("stop", "stop", "stop"), lab.actions)
-        assertTrue(lab.manager.state.value.message.startsWith("Meta AI refused 3 new addresses"))
+        assertEquals(listOf("status0a1b2c3d", "stop", "stop", "stop"), lab.actions)
+        assertEquals("Meta AI refused 3 new addresses as well. Set up Cloudflare instead: it does not depend on luck.",
+            lab.manager.state.value.message)
+    }
+
+    @Test
+    fun theSearchAsksCloudflareWhenTheServerOpensMetaAiThroughIt() = runTest {
+        // Set up by another device: this one still shows the server's own address and knows nothing of it.
+        val lab = Lab(this, setOf("104.28.0.3"))
+        lab.cloudflareOnServer = true
+        assertTrue(lab.manager.needsSetup())
+        lab.manager.findForMetaAi()
+        advanceUntilIdle()
+        assertEquals(listOf("status0a1b2c3d", "renew0a1b2c3d", "renew0a1b2c3d"), lab.actions)
+        assertEquals("Meta AI opens.", lab.manager.state.value.message)
+        assertEquals(ExitRoute.Codespace, lab.manager.state.value.route)
+        assertFalse(lab.manager.needsSetup())
+
+        val unlucky = Lab(this, emptySet())
+        unlucky.cloudflareOnServer = true
+        unlucky.manager.findForMetaAi()
+        advanceUntilIdle()
+        assertEquals(listOf("status0a1b2c3d") + List(3) { "renew0a1b2c3d" }, unlucky.actions)
+        assertEquals("Meta AI refused 3 new addresses as well. Try again later.", unlucky.manager.state.value.message)
     }
 
     @Test

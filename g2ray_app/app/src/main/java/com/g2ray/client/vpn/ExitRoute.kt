@@ -155,21 +155,38 @@ internal class ExitManager(
 
     /** Restarts are slow and count as activity on the GitHub account, so there are only a few of them. */
     fun findForMetaAi() = run {
+        var cloudflare = false
         for (attempt in 0..MAX_CHANGES) {
             say("Opening meta.ai")
             var answer = askMetaAi()
             if (answer == MetaAiAnswer.Unclear) { pause(3_000L); answer = askMetaAi() }
             if (answer != MetaAiAnswer.Refused) return@run say(describe(answer))
             if (attempt == MAX_CHANGES) break
-            changeAddress("Meta AI refuses this address. New address ${attempt + 1} of $MAX_CHANGES: ")
+            if (attempt == 0) {
+                say("Meta AI refuses this address. Asking the server")
+                cloudflare = opensMetaAiThroughCloudflare(requireTarget())
+            }
+            changeAddress("Meta AI refuses this address. New address ${attempt + 1} of $MAX_CHANGES: ", cloudflare)
         }
-        say("Meta AI refused $MAX_CHANGES new addresses as well. Set up Cloudflare instead: it does not depend on luck.")
+        say("Meta AI refused $MAX_CHANGES new addresses as well. " +
+            if (cloudflare) "Try again later." else "Set up Cloudflare instead: it does not depend on luck.")
     }
 
-    private suspend fun changeAddress(prefix: String = "") {
+    /** Once it is set up, also by another device, the server does so whatever is chosen here. A restart would not help. */
+    private suspend fun opensMetaAiThroughCloudflare(server: ExitTarget): Boolean {
+        val answer = remote.run(server.token, server.codespace, serverScript("status", newId()), COMMAND_LIMIT_SECONDS) {}
+            .values["warp"] ?: return !needsSetup()
+        if (answer == "ready") preferences.addCloudflareReady(server.codespace)
+        return answer == "ready"
+    }
+
+    private suspend fun changeAddress(
+        prefix: String = "",
+        cloudflare: Boolean = savedRoute() == ExitRoute.Cloudflare && !needsSetup()
+    ) {
         val server = requireTarget()
         val before = readAddress()
-        if (savedRoute() == ExitRoute.Cloudflare && !needsSetup()) {
+        if (cloudflare) {
             say("${prefix}asking Cloudflare".replaceFirstChar(Char::uppercase))
             command(server, "renew")
         } else {
@@ -235,7 +252,7 @@ internal class ExitManager(
 
         /** Runs once per [id], detached, so a lost connection neither stops nor repeats it. */
         internal fun serverScript(action: String, id: String): String {
-            require(action in setOf("enable", "renew") && id.matches(Regex("[0-9a-f]{8}")))
+            require(action in setOf("enable", "renew", "status") && id.matches(Regex("[0-9a-f]{8}")))
             return """
                 cd "/workspaces/${'$'}(basename "${'$'}{GITHUB_REPOSITORY:-G2rayXCodeLeafy}")" || { echo "error=This Codespace does not contain the G2Ray project"; exit 1; }
                 # An older version would open its menu instead.

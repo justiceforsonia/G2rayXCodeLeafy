@@ -200,8 +200,9 @@ The card "Exit address" on the first screen shows the address websites see.
   the VPN app itself, so the page only loads through the VPN and stops when the VPN ends.
 - **New address** restarts the server (about two minutes without Internet) or, with
   Cloudflare, asks for another Cloudflare address (about 40 seconds).
-- **Find an address Meta AI accepts** repeats both, at most three times, because restarts
-  count as activity on the GitHub account.
+- **Find an address Meta AI accepts** repeats check and new address, at most three times,
+  because restarts count as activity on the GitHub account. It asks the server first: with
+  Cloudflare set up, by any device, it takes a new Cloudflare address and restarts nothing.
 
 An address cannot be chosen freely; neither GitHub nor Cloudflare offers that.
 

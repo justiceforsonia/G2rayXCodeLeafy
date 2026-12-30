@@ -83,7 +83,7 @@ internal fun ExitAddressCard(connected: Boolean) {
                     ExitQuestion.Restart -> "It then gets a new address. The Internet stops for about two minutes, " +
                         "also for other devices that use this server."
                     ExitQuestion.Find -> "The app opens meta.ai. While Meta refuses the address, it gets a new one, " +
-                        "at most ${ExitManager.MAX_CHANGES} times. Each server restart stops the Internet for about two minutes, " +
+                        "at most ${ExitManager.MAX_CHANGES} times. Without Cloudflare, each change restarts the server and stops the Internet for about two minutes, " +
                         "also for other devices that use this server."
                 })
                 if (asked == ExitQuestion.SetUpCloudflare) TextButton(onClick = { uris.openUri(CLOUDFLARE_TERMS) }) { Text("Cloudflare's terms") }
