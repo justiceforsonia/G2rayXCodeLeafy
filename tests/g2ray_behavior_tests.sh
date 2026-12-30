@@ -364,6 +364,7 @@ test_warp_command_keeps_the_working_identity_until_a_new_one_answers() (
     xray_validate_config_file() { return 0; }
 
     rm -f "$removed"
+    warp_seen() { printf '104.28.0.9 US\n'; }
     output=$(warp_command renew) || fail 'renewal failed'
     [[ "$output" == $'restarting=yes\nwarp=ready\naddress=104.28.0.9\ncountry=US' && -e "$started" ]] || fail "unexpected answer: $output"
     [[ "$(jq -r .id "$WARP_FILE")" == t.device-2 ]] || fail 'the new identity was not kept'
@@ -374,12 +375,13 @@ test_warp_command_keeps_the_working_identity_until_a_new_one_answers() (
     warp_own_country() { return 1; }
     [[ "$(warp_command enable)" == warp=ready* && ! -e "$started" ]] || fail 'a working exit was given up for want of an answer'
 
-    # "ready" means that websites see it, not that a file mentions it.
-    xray_listener_ready() { return 0; }
+    # "ready" means that websites see it, not that a file mentions it or that another engine gets through.
     [[ "$(warp_command status)" == warp=ready* ]] || fail 'status does not say that WARP is ready'
-    xray_listener_ready() { return 1; }
+    warp_seen() { return 2; }
     [[ "$(warp_command status)" == warp=waiting* ]] || fail 'status says ready while the engine is down'
-    xray_listener_ready() { return 0; }
+    warp_seen() { return 1; }
+    [[ "$(warp_command status)" == $'warp=waiting\naddress=104.28.0.9\ncountry=US' ]] || fail 'status says ready while websites see the server'
+    warp_seen() { printf '104.28.0.9 US\n'; }
     jq '(.outbounds[] | select(.tag == "warp") | .settings.reserved) = [9,9,9]' "$CONFIG_FILE" > "$TMP_ROOT/other.json"
     cp "$CONFIG_FILE" "$TMP_ROOT/current.json"; cp "$TMP_ROOT/other.json" "$CONFIG_FILE"
     [[ "$(warp_command status)" == warp=waiting* ]] || fail 'status says ready for another identity'
@@ -387,7 +389,8 @@ test_warp_command_keeps_the_working_identity_until_a_new_one_answers() (
 
     # Moved to another country meanwhile: that needs a new registration.
     warp_own_country() { echo US; }
-    warp_try() { [[ "$(jq -r .id "$1")" == t.device-1 ]] && echo '104.28.0.8 CA' || echo '104.28.0.9 US'; }
+    warp_try() { [[ "$(jq -r .id "$1")" == t.device-1* ]] && echo '104.28.0.8 CA' || echo '104.28.0.9 US'; }
+    warp_seen() { warp_try "$WARP_FILE"; }
     jq '.id="t.device-1"' "$WARP_FILE" > "$WARP_FILE.x" && mv "$WARP_FILE.x" "$WARP_FILE"
     output=$(warp_command enable) || fail "enable failed: $output"
     [[ "$output" == *$'warp=ready\naddress=104.28.0.9\ncountry=US' && "$(jq -r .id "$WARP_FILE")" == t.device-2 ]] ||
@@ -440,6 +443,117 @@ test_warp_change_that_does_not_start_is_taken_back() (
     if output=$(warp_command enable); then fail 'a first start that failed counted as success'; fi
     [[ ! -e "$WARP_FILE" && "$(warp_command status)" == warp=off ]] || fail 'a set-up that failed looks complete'
     pass 'a WARP change that does not start is taken back'
+)
+
+test_warp_is_judged_by_what_the_running_engine_does() (
+    reset_runtime_paths
+    local page url_file="$TMP_ROOT/asked-url" outbound_file="$TMP_ROOT/asked-outbound" result
+    write_test_vless_config
+    jq '.inbounds[0].port = 8443 | .inbounds[0].streamSettings.xhttpSettings.path = "/own"' "$CONFIG_FILE" > "$CONFIG_FILE.new"
+    mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+    warp_trace() { printf '%s' "$1" > "$outbound_file"; printf '%s' "$2" > "$url_file"; printf '%s' "$page"; }
+    page=$'ip=104.28.0.9\nloc=US\nwarp=on'
+    [[ "$(warp_seen)" == '104.28.0.9 US' ]] || fail 'a working exit was not recognised'
+    # The way of the app: its user ID with the mark of the route, and an address the server does send through WARP.
+    jq -e '.settings.vnext[0] | .address == "127.0.0.1" and .port == 8443 and .users[0].id == "11111111-2222-0001-8444-555555555555"' \
+        "$outbound_file" >/dev/null || fail 'the question does not take the way of the app'
+    jq -e '.streamSettings.xhttpSettings.path == "/own"' "$outbound_file" >/dev/null || fail 'the path of the server was ignored'
+    [[ "$(cat "$url_file")" != *1.1.1.1* ]] || fail 'asked an address that never goes through WARP'
+    page=$'ip=20.0.0.1\nloc=US\nwarp=off' result=0
+    warp_seen >/dev/null || result=$?
+    [[ "$result" == 1 ]] || fail "the server's own address counted as WARP: $result"
+    for page in '' 'error code: 1015' $'ip=2606:4700::1\nloc=US\nwarp=on'; do
+        result=0
+        warp_seen >/dev/null || result=$?
+        [[ "$result" == 2 ]] || fail "no usable answer counted as an answer: $result"
+    done
+    pass 'WARP is judged by what the running engine does'
+)
+
+test_warp_change_goes_on_until_the_new_engine_gets_through() (
+    reset_runtime_paths
+    local output starts="$TMP_ROOT/warp-starts" removed="$TMP_ROOT/warp-removed" good=3 G2RAY_WARP_ANSWER_SEC=0
+    write_test_vless_config
+    xray_validate_config_file() { return 0; }
+    start_xray() { echo start >> "$starts"; refresh_warp_exit; }
+    wait_for_port() { return 0; }
+    warp_register() { jq '.id="t.device-2" | .reserved=[4,5,6]' "$TMP_ROOT/first.json" > "$1"; }
+    warp_unregister() { jq -r .id <<< "$1" | tr -d '\r' >> "$removed"; }
+    warp_own_country() { echo US; }
+    warp_try() { printf '104.28.0.9 US\n'; }
+    # Another engine gets through at once, the running one only from the third port on.
+    warp_seen() { (( $(wc -l < "$starts") >= good )) && printf '104.28.0.7 US\n'; }
+    write_test_warp_identity
+    refresh_warp_exit
+    cp "$WARP_FILE" "$TMP_ROOT/first.json"
+    : > "$starts"; rm -f "$removed"
+    output=$(warp_command renew) || fail "renewal failed: $output"
+    [[ "$output" == $'restarting=yes\nwarp=ready\naddress=104.28.0.7\ncountry=US' && "$(wc -l < "$starts")" -eq 3 ]] ||
+        fail "an engine without WARP counted as success: $output"
+
+    # Set up and tried, but the engine is stuck: choosing Cloudflare again must help.
+    : > "$starts"; good=1
+    output=$(warp_command enable) || fail "enable failed: $output"
+    [[ "$output" == *warp=ready* && "$(wc -l < "$starts")" -eq 1 ]] || fail "enable left the engine stuck: $output"
+
+    : > "$starts"; good=99
+    if output=$(warp_command renew); then fail 'an exit that websites never see counted as success'; fi
+    [[ "$output" == $'restarting=yes\nerror=Cloudflare does not answer the server right now, so it uses its own address and keeps trying' ]] ||
+        fail "unclear answer: $output"
+    [[ "$(wc -l < "$starts")" -eq 3 ]] || fail 'the engine was started without end'
+    warp_in_config && warp_identity_valid || fail 'nothing is left that could go on trying'
+
+    # No answer to the question is no reason to interrupt everybody again.
+    : > "$starts"
+    warp_seen() { return 2; }
+    output=$(warp_command renew) || fail "renewal failed: $output"
+    [[ "$output" == *warp=ready* && "$(wc -l < "$starts")" -eq 1 ]] || fail "started again without a reason: $output"
+    pass 'a WARP change goes on until the new engine gets through'
+)
+
+test_warp_that_went_silent_gets_a_new_engine_but_rarely() (
+    reset_runtime_paths
+    local starts="$TMP_ROOT/warp-starts" tries="$TMP_ROOT/warp-tries" seen=1
+    write_test_vless_config
+    xray_validate_config_file() { return 0; }
+    xray_listener_ready() { return 0; }
+    start_xray() { echo start >> "$starts"; }
+    wait_for_port() { return 0; }
+    warp_seen() { return "$seen"; }
+    warp_try() { echo try >> "$tries"; echo '104.28.0.9 US'; }
+    count() { wc -l < "$1" | tr -d ' '; }
+    : > "$starts"; : > "$tries"
+    warp_keep_alive; warp_keep_alive
+    [[ "$(count "$starts")" == 0 && ! -e "$DATA_DIR/warp-silent" ]] || fail 'a server without WARP was restarted'
+    write_test_warp_identity
+    refresh_warp_exit
+
+    warp_keep_alive
+    [[ "$(count "$starts")" == 0 && -e "$DATA_DIR/warp-silent" ]] || fail 'one bad look interrupted everybody'
+    seen=0; warp_keep_alive
+    [[ "$(count "$starts")" == 0 && ! -e "$DATA_DIR/warp-silent" ]] || fail 'WARP came back, but the bad look was kept'
+    seen=1; warp_keep_alive; seen=2; warp_keep_alive
+    [[ "$(count "$starts")" == 0 && ! -e "$DATA_DIR/warp-silent" ]] || fail 'no answer at all counted against WARP'
+
+    seen=1; warp_keep_alive; warp_keep_alive
+    [[ "$(count "$starts")" == 1 && "$(count "$tries")" == 1 ]] || fail 'an engine that is stuck was not replaced'
+    for _ in 1 2 3 4 5; do warp_keep_alive; done
+    [[ "$(count "$starts")" == 1 && "$(count "$tries")" == 1 ]] || fail 'the engine was replaced again within ten minutes'
+    echo $(( $(date +%s) - 601 )) > "$DATA_DIR/warp-tried"
+    warp_keep_alive
+    [[ "$(count "$starts")" == 2 ]] || fail 'nobody tried again after ten minutes'
+
+    # Cloudflare is down for everybody: a new engine would not help.
+    warp_try() { echo try >> "$tries"; return 1; }
+    rm -f "$DATA_DIR/warp-tried"; : > "$tries"
+    for _ in 1 2 3 4 5; do warp_keep_alive; done
+    [[ "$(count "$starts")" == 2 && "$(count "$tries")" == 1 ]] || fail 'an outage at Cloudflare interrupted everybody'
+    # The engine itself is down: that is not about WARP.
+    xray_listener_ready() { return 1; }
+    rm -f "$DATA_DIR/warp-tried"
+    warp_keep_alive
+    [[ "$(count "$starts")" == 2 && ! -e "$DATA_DIR/warp-silent" ]] || fail 'WARP was blamed for an engine that is down'
+    pass 'WARP that went silent gets a new engine, but rarely'
 )
 
 test_warp_exit_leaves_the_users_own_rules_alone() (
@@ -6562,6 +6676,9 @@ test_updater_refuses_downgrade_end_to_end
 test_warp_exit_is_added_once_removed_cleanly_and_never_blocks_a_start
 test_warp_command_keeps_the_working_identity_until_a_new_one_answers
 test_warp_change_that_does_not_start_is_taken_back
+test_warp_is_judged_by_what_the_running_engine_does
+test_warp_change_goes_on_until_the_new_engine_gets_through
+test_warp_that_went_silent_gets_a_new_engine_but_rarely
 test_warp_exit_leaves_the_users_own_rules_alone
 test_warp_own_country_has_a_second_source
 test_warp_registration_accepts_only_complete_identities

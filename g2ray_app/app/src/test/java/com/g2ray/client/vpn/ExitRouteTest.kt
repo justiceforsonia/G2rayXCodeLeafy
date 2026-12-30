@@ -496,6 +496,19 @@ class ExitRouteTest {
     }
 
     @Test
+    fun theServersOwnAddressIsNoNewCloudflareAddress() = runTest {
+        val lab = Lab(this, emptySet())
+        lab.preferences.setExitRoute(ExitRoute.Cloudflare)
+        lab.preferences.addCloudflareReady("test-space-abc123")
+        lab.cloudflareAnswers = false
+        lab.manager.newAddress()
+        advanceUntilIdle()
+        assertEquals(listOf("renew0a1b2c3d"), lab.actions)
+        assertEquals("Cloudflare does not answer, so the server uses its own address: 20.0.0.1 (US, Codespace).",
+            lab.manager.state.value.message)
+    }
+
+    @Test
     fun withCloudflareANewAddressNeedsNoRestart() = runTest {
         val lab = Lab(this, emptySet())
         lab.preferences.setExitRoute(ExitRoute.Cloudflare)

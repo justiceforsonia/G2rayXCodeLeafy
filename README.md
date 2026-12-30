@@ -96,6 +96,11 @@ bash ./g2ray.sh --warp disable   # remove the registration and the exit
   `0001` into the third group of the user ID, which Xray offers to the routing rules as
   `vlessRoute`. Other clients can use a link changed in the same way.
 - If WARP stops answering, the server uses its own address again within about a minute.
+  An engine keeps one port towards Cloudflare, and sometimes nothing ever comes back to it.
+  The server notices that within about seven minutes and starts its engine again, which
+  interrupts connections for a moment. It does so only if Cloudflare answers another
+  engine at the same time, and at most every ten minutes.
+- `status` says `ready` only if websites really see the Cloudflare address.
 - Website names are looked up by the server itself, not at the far end of WARP. A server set
   up before 2026-12-31 takes this over at the next start of its engine.
 - The new address has to be in the server's own country. If that country cannot be found out,

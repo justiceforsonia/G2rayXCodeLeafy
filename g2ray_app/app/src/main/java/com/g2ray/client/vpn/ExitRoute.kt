@@ -146,7 +146,7 @@ internal class ExitManager(
         say(when {
             seen == null -> "Saved. The VPN is not connected yet."
             seen.cloudflare == (route == ExitRoute.Cloudflare) -> "All websites now see ${describe(seen)}."
-            route == ExitRoute.Cloudflare -> "Cloudflare does not answer, so the server uses its own address: ${describe(seen)}."
+            route == ExitRoute.Cloudflare -> withoutCloudflare(seen)
             else -> "Websites still see ${describe(seen)}."
         })
     }
@@ -227,8 +227,11 @@ internal class ExitManager(
             }
         }
         val after = waitForAddress() ?: throw Refused("The server is not back yet. The VPN keeps trying.")
-        say(if (before != null && before.ip == after.ip) "The address stayed ${describe(after)}."
-            else "New address: ${describe(after)}.")
+        say(when {
+            savedRoute() == ExitRoute.Cloudflare && !after.cloudflare -> withoutCloudflare(after)
+            before != null && before.ip == after.ip -> "The address stayed ${describe(after)}."
+            else -> "New address: ${describe(after)}."
+        })
     }
 
     private suspend fun waitForAddress(): SeenAddress? {
@@ -271,7 +274,7 @@ internal class ExitManager(
     companion object {
         const val MAX_CHANGES = 3
         private const val RETURN_LIMIT_MS = 240_000L
-        private const val RESTART_MS = 5_000L
+        private const val RESTART_MS = 8_000L
         // GitHub needs 40-50 s to stop a server, and the VPN up to a minute more to be sure of it.
         private const val STOP_LIMIT_MS = 150_000L
         private const val UNCONFIRMED = "The server restarts, but has not confirmed it yet. Try again in a minute."
@@ -279,6 +282,9 @@ internal class ExitManager(
         private const val TOO_OLD = 2
         // Connecting takes about 20 seconds, the command itself less than 10.
         private const val COMMAND_LIMIT_SECONDS = 60
+
+        private fun withoutCloudflare(seen: SeenAddress) =
+            "Cloudflare does not answer, so the server uses its own address: ${describe(seen)}."
 
         internal fun describe(seen: SeenAddress) =
             "${seen.ip} (${listOfNotNull(seen.country, if (seen.cloudflare) "Cloudflare" else "Codespace").joinToString(", ")})"

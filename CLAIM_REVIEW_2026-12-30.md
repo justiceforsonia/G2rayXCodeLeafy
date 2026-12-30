@@ -264,3 +264,18 @@ shows the phone's address, as the review says itself. How likely each one is, is
 - Server: behaviour 244 of 244, static 67. The old code fails all four new or changed WARP cases. Those and the lock
   and clean-up cases also passed on the Codespace's own Linux. Two parts of the suite had to be continued on
   the busy Windows PC in these two rounds, each time for a reason outside the project's code.
+
+## Found on the phone afterwards, by no review
+
+"New address" with Cloudflare ended with the server's own address, and it stayed so. The server said "ready".
+
+- Cause: Xray keeps one UDP port towards Cloudflare as long as it runs. That one got no answer at all: 12
+  handshakes in a minute, none answered, still so after 15 minutes. A second engine with the same
+  identity, on another port, got through at once. "ready" was judged by that second engine.
+- What it meant: nobody saw the phone's address. The server's own address in the US took over, which is the one
+  Meta may refuse.
+- Fix: the server asks through its running engine, the way the app does. `renew` and `enable` start the engine
+  again, up to three times, until websites see Cloudflare, and otherwise say that they do not. The supervisor looks
+  every five minutes. The app no longer calls the server's own address a "new address".
+- Tests: 3 new ones for the server (247) and 1 for the app (1,181). On the real server the new question
+  recognised the fault while it lasted.
