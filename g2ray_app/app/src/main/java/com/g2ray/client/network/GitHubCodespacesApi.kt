@@ -227,6 +227,9 @@ class GitHubCodespaceCoordinator(
         .adapter(GitHubErrorResponse::class.java)
     private val retryBoundaries = mutableMapOf<ByteString, WakeRetryCooldown>()
 
+    /** When GitHub accepted the start of a Codespace that was not seen running since. */
+    private val acceptedStarts = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
     @Synchronized
     private fun rememberRetryBoundary(credential: ByteString, delayMs: Long?) {
         if (delayMs == null || delayMs <= 0L) return
@@ -411,6 +414,12 @@ class GitHubCodespaceCoordinator(
             if (uncertainStartFailure != null &&
                 (codespace.pending_operation == true || state !in setOf("shutdown", "stopped"))
             ) uncertainStoppedChecks = 0
+            if (state !in setOf("shutdown", "stopped")) {
+                acceptedStarts.remove(normalizedName)
+            } else if (!startRequested && acceptedStarts[normalizedName]?.let { nowMs() - it < OLD_STATE_MS } == true) {
+                // The recovery follows the early start at once, and GitHub still shows the old state.
+                startRequested = true
+            }
             when (state) {
                 "available" -> if (codespace.pending_operation != true) {
                     return GitHubCodespaceOutcome.Ready(
@@ -498,6 +507,7 @@ class GitHubCodespaceCoordinator(
                         val startRetryAfter = startResponse.headers()["Retry-After"]
                         val retryAfterMs = retryAfterDelayMs(startRetryAfter, nowEpochMs())
                         if (startResponse.isSuccessful) {
+                            acceptedStarts[normalizedName] = nowMs()
                             rememberPrimaryLimit(credential, startResponse)
                             startRequested = true
                             val started = startResponse.body()
@@ -668,6 +678,7 @@ class GitHubCodespaceCoordinator(
         const val FIRST_CONFIRMED_START_POLL_MS = 1_000L
         const val POLL_INTERVAL_MS = 3_000L
         const val MAX_BUSY_START_DELAY_MS = 24_000L
+        const val OLD_STATE_MS = 10_000L
         const val TRANSITION_POLL_INTERVAL_MS = 1_500L // while it is known to stop or start
         val TRANSITION_STATES = setOf("shuttingdown", "queued", "starting") // one can also be started elsewhere
     }

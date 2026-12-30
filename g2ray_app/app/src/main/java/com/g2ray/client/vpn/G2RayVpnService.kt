@@ -858,7 +858,7 @@ class G2RayVpnService : VpnService() {
             if (!persistedRouteHistoryFresh(profile, nowMs, networkKey)) return Long.MAX_VALUE
             val median = profile.lastDelayMs?.takeIf { it in 1..9_999 } ?: return Long.MAX_VALUE
             return ProfileHealth.responseCost(median, profile.lastDelayP95Ms, profile.lastDelayJitterMs,
-                successes = 0, samples = 0, profile.lastEdgeMs, profile.lastWarmMs)
+                profile.lastDelaySuccessfulSamples, profile.lastDelaySampleCount, profile.lastEdgeMs, profile.lastWarmMs)
         }
 
         internal fun persistedRouteMeasurementFresh(

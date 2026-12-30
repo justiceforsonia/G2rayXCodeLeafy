@@ -14,6 +14,56 @@ import org.junit.Test
 import retrofit2.Response
 
 class GitHubCodespacesApiTest {
+    /** One early request like at the start of the VPN, then the recovery that follows it. */
+    private suspend fun startsTwice(firstAnswer: Any, waitMs: Long, vararg later: String): Pair<Int, GitHubCodespaceOutcome> {
+        var elapsed = 0L
+        var starts = 0
+        val states = ArrayDeque(listOf("Shutdown") + later)
+        val api = object : GitHubCodespacesApiService {
+            override suspend fun getCodespace(codespaceName: String, authorization: String) =
+                Response.success(GitHubCodespaceResponse("demo", states.removeFirst(), false))
+            override suspend fun startCodespace(codespaceName: String, authorization: String): Response<GitHubCodespaceResponse> {
+                if (++starts == 1 && firstAnswer is java.io.IOException) throw firstAnswer
+                // GitHub's answer to an accepted start still calls it stopped.
+                return Response.success(GitHubCodespaceResponse("demo", "Shutdown", false))
+            }
+        }
+        val github = GitHubCodespaceCoordinator(api, nowMs = { elapsed }, sleep = { elapsed += it })
+        github.ensureAvailable("demo", "token", maxAttempts = 1, requireExactIdentity = true)
+        elapsed += waitMs
+        return github.ensureAvailable("demo", "token", prioritizeIdleWake = true).let { starts to it }
+    }
+
+    @Test
+    fun anAcceptedStartIsNotRepeatedWhileGitHubStillShowsTheOldState() = runTest {
+        val (starts, outcome) = startsTwice(Unit, 0L, "Shutdown", "Shutdown", "Starting", "Available")
+        assertTrue(outcome is GitHubCodespaceOutcome.Ready)
+        assertEquals(1, starts)
+        assertEquals("Only the operation that sent it", GitHubStartProvenance.NO_START_SENT, outcome.startProvenance)
+    }
+
+    @Test
+    fun aLostStartIsRepeatedAtOnceAndAnUnheededOneAfterAWhile() = runTest {
+        for ((answer, wait) in listOf(java.io.IOException("lost") to 0L, Unit to 10_000L)) {
+            val (starts, outcome) = startsTwice(answer, wait, "Shutdown", "Available")
+            assertTrue(outcome is GitHubCodespaceOutcome.Ready)
+            assertEquals(2, starts)
+        }
+    }
+
+    @Test
+    fun aCodespaceThatRanMeanwhileIsStartedAgain() = runTest {
+        var elapsed = 0L
+        val api = FakeGitHubApi(
+            ArrayDeque(listOf("Shutdown", "Available", "Shutdown", "Available")
+                .map { Response.success(GitHubCodespaceResponse("demo", it, false)) }),
+            ArrayDeque(List(2) { Response.success(GitHubCodespaceResponse("demo", "Starting", true)) })
+        )
+        val github = GitHubCodespaceCoordinator(api, nowMs = { elapsed }, sleep = { elapsed += it })
+        repeat(2) { assertTrue(github.ensureAvailable("demo", "token") is GitHubCodespaceOutcome.Ready) }
+        assertEquals(2, api.startCalls)
+    }
+
     @Test
     fun malformedStatusDoesNotReportReadinessOrRequestStart() = runTest {
         for (document in listOf(

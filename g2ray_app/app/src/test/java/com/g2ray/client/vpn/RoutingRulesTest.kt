@@ -182,4 +182,11 @@ class RoutingRulesTest {
         for ((name, bytes) in originals) assertArrayEquals(bytes, installed.resolve(name).readBytes())
         assertEquals(installed.absolutePath, prepareGeoData(filesDir, policy) { error("Verified cache was replaced") })
     }
+
+    @Test
+    fun aHomeNetworkRuleHasNoPublicPartHoweverOftenItNamesTheGroup() {
+        val twice = listOf("geoip:private", "geoip:private")
+        assertEquals(null, RoutingRule(RoutingAction.Direct, ip = twice).publicPartWithoutPort())
+        assertEquals(listOf("1.1.1.1"), RoutingRule(RoutingAction.Direct, ip = twice + "1.1.1.1").publicPartWithoutPort()?.ip)
+    }
 }

@@ -1725,6 +1725,21 @@ class G2RayVpnServiceTest {
         ))
     }
 
+    @Test
+    fun aBackupThatLostRequestsComesAfterAnEquallyFastOneWithoutLosses() {
+        val now = 10_000L
+        val (lossy, steady) = listOf("lossy" to 3, "steady" to 5).map { (id, answered) ->
+            storedProfile(id, "203.0.113.$answered", if (id == "lossy") 190 else 200).copy(
+                lastDelayTestedAt = now, lastDelaySuccessfulSamples = answered, lastDelaySampleCount = 5
+            )
+        }
+        val chosen = G2RayVpnService.selectAlternativeProfiles(
+            listOf(lossy, steady), "account", "vless://selected", maxCandidates = 2,
+            networkKey = "test-network", nowMs = now
+        )
+        assertEquals(listOf("steady", "lossy"), chosen.map { it.id })
+    }
+
     private fun liveProfile(address: String, mode: String = "packet-up"): G2RayProfile {
         return G2RayProfile(
             rawUri = "vless://00000000-0000-4000-8000-000000000000@$address:443",

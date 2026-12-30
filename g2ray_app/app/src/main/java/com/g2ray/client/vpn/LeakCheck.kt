@@ -103,13 +103,15 @@ internal object LeakCheck {
             own(site.ip) -> "LEAK  Websites see this phone's own address."
             site.country in home -> "CHECK  Websites see ${short(site.ip)} in ${site.country}, the country of this phone. " +
                 "If your server is elsewhere, this is a leak."
-            else -> "OK  Websites see ${short(site.ip)}${site.country?.let { " in $it" }.orEmpty()}, not this phone."
+            site.country == null -> "CHECK  Websites see ${short(site.ip)}, but its country is unknown. Try again."
+            else -> "OK  Websites see ${short(site.ip)} in ${site.country}, not this phone."
         })
         add(when {
             found.ipv6 == null && site == null -> "NOT TESTED  IPv6: no answer."
             found.ipv6 == null -> "OK  IPv6: nothing gets out, so no IPv6 address is visible."
             own(found.ipv6.ip) -> "LEAK  Websites see this phone's own IPv6 address."
             found.ipv6.country in home -> "CHECK  IPv6 shows ${short(found.ipv6.ip)} in ${found.ipv6.country}, the country of this phone."
+            found.ipv6.country == null -> "CHECK  IPv6 shows ${short(found.ipv6.ip)}, but its country is unknown. Try again."
             else -> "OK  IPv6 shows ${short(found.ipv6.ip)}, not this phone."
         })
         add(when (found.callAddress) {

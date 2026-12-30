@@ -59,3 +59,74 @@ App 1,143 of 1,143, Worker, script, update and Python suites passed, core fixtur
 build and the new ones also with the race detector. Two older core tests fail now and then on a
 loaded computer: old and new core side by side under the same load both failed 8 of 32 and 15 of 32
 times. The second one waited a fixed time; it now waits for the connection (1 of 32).
+
+# Second round, against 12d8698
+
+Three patches (`G2Ray-z15-794b1f3-tested`, `…-12d8698-tested`, `…-12d8698-recovery`) and an audit
+with 136 findings. The audit looked at `794b1f3`, so part of it was fixed already. None of the
+patches was applied; four points were taken over in a smaller form. None of the claims turned out to
+be a leak.
+
+## Right, now fixed
+
+Each has a test that failed before.
+
+| Claim | What was wrong | Fix |
+| --- | --- | --- |
+| The start of a stopped server is sent twice | GitHub shows the old state for some seconds after it accepted a start. The recovery that follows the early start then sent a second one, which GitHub can refuse with "too many starting at the same time". | `GitHubCodespaceCoordinator` remembers an accepted start for 10 s. A lost request is repeated at once, as before. The patch waited for two more status reads in that case, which is slower exactly when the line is bad. |
+| Backup gateways that lose requests rank too high | The order of the backups ignored lost samples, the list that the user sees did not. | `persistedRouteScore` passes the stored counts |
+| The leak check calls an address without a country good | Behind a carrier's NAT the phone does not know its public address, so only the country could tell. | `LeakCheck` says CHECK |
+| A direct rule that names the private group twice counts as public | Lookups at a home DNS server went into the tunnel. | `RoutingRules` removes every mention |
+
+## Wrong
+
+- **Deleting an account breaks every later export.** `commitState` drops the pairing of an account
+  that no longer exists.
+- **The updater can overwrite newer commits when a download fails.** Tried with two repositories: the
+  push is refused as a whole and the newer commit stays.
+- **`core.Dial` keeps the core locked.** Without sniffing the dispatcher returns at once and dials in
+  its own goroutine.
+- **`dialQuickest` never ends after a cancel.** Its dials end with the context, and then it returns.
+- **The transfer can be read by anybody in the network.** They get data encrypted with 160 random bits
+  and never the key.
+- **`onLost` makes the VPN look offline while networks change.** This callback reports a loss only when
+  no other network is left.
+- **Error answers of GitHub are never closed.** Retrofit reads them completely and closes them itself.
+- **Automatic pairing deletes good links of another UUID.** The server accepts one UUID.
+- **HEV misses length checks.** Both are there in 2.17.1; packets that are too short are dropped.
+- **The cancel button of the update keeps the phone awake.** The service ends itself at once.
+- **`G2RAY_AUTO_UPDATE` runs unsigned code.** It is off unless somebody sets it.
+- **A stop is saved too late.** If the app dies in between, nothing restarts the VPN, because the second
+  process holds no interface any more.
+
+## Would have made things worse
+
+- Leak check bound to the VPN: a routing fault would no longer show up. It must behave like any app.
+- One common time limit for both questions when connections are compared: a crawling connection
+  could stay on a slow line.
+- No port change while a connection exists: a leftover connection of GitHub's forwarder could keep a
+  private port private, while the script reports success.
+- Not stopping a server when the answer to its start was lost: it would use up free hours.
+
+## Right, but left alone
+
+- **Both phone profiles can share a server, and one can stop it.** The app stops only a server that it
+  started itself, about 80 s before. The other profile loses it only if it began to use it in that
+  time. It then starts it again, about a minute without internet, blocked and without a leak. Never
+  stopping it would cost free hours at every change.
+- Tokens are readable on the pages "Edit" and "Keys". This is by design since the first version.
+- The leak check has no DNS test. The way of lookups was checked with recorded packets instead.
+- Very small races in the core (two requests in the same microsecond after five minutes of silence).
+- The Worker, which none of the accounts uses, and `check-pc-leaks.py` (PC).
+
+## Compared with 718754c, b311062 and 794b1f3
+
+Searched by name in the app and the server script: no function, setting, server option, file or test
+is missing, except the quick connection check, which the leak check replaced. No named default was
+changed. The idle limit is 89 minutes everywhere.
+
+## Tests of this round
+
+App 1,150 of 1,150 and lint, server behaviour 237 of 237, static, hosting policy, exit location, app
+update, update script, Python and Worker suites passed. The new start test passed 40 times in a row.
+The core did not change. Nothing of this round was tried on a phone or against GitHub yet.

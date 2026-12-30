@@ -1551,7 +1551,10 @@ class G2RayVpnServiceStartupTest {
     }
 
     /** Runs both halves of a start with a stopped primary: the early request and the recovery after the first route test. */
-    private suspend fun TestScope.startWithStandby(standbyState: String, token: Boolean = true): Triple<List<String>, List<String>, RunningRouteResult> {
+    private suspend fun TestScope.startWithStandby(
+        standbyState: String, token: Boolean = true, staleReads: Int = 0
+    ): Triple<List<String>, List<String>, RunningRouteResult> {
+        var stale = staleReads
         val started = mutableListOf<String>()
         val read = java.util.Collections.synchronizedSet(mutableSetOf<String>())
         var used = emptyList<String>()
@@ -1566,7 +1569,7 @@ class G2RayVpnServiceStartupTest {
                     }
                     return Response.success(GitHubCodespaceResponse(name = codespaceName, pending_operation = false, state = when {
                         codespaceName == "fixture-backup" -> standbyState
-                        started.isEmpty() -> "Shutdown"
+                        started.isEmpty() || stale-- > 0 -> "Shutdown"
                         else -> "Available".also { bridge.rejectedAddresses = emptySet() }
                     }))
                 }
@@ -1597,6 +1600,13 @@ class G2RayVpnServiceStartupTest {
             setField(service, "startupWake", null)
         }
         return Triple(started, used, result)
+    }
+
+    @Test
+    fun theRecoveryDoesNotSendTheEarlyStartAgain() = runTest {
+        val (started, _, result) = startWithStandby("Shutdown", staleReads = 1)
+        assertTrue(result.error, result.success)
+        assertEquals(listOf("fixture-primary"), started)
     }
 
     @Test

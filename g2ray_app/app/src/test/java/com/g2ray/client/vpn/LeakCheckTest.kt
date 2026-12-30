@@ -36,6 +36,12 @@ class LeakCheckTest {
         assertFalse(lines(found, "OK").any { it.contains("Websites") })
     }
 
+    /** The phone's public address is unknown behind a carrier's NAT, so only the country could tell. */
+    @Test fun anAddressWithoutACountryIsNotCalledGood() {
+        val found = clean.copy(website = SeenAddress("198.51.100.4", null), ipv6 = SeenAddress("2001:db8::1", null))
+        assertEquals(listOf("Websites", "IPv6"), lines(found, "CHECK").take(2).map { it.split(' ').filter(String::isNotEmpty)[1] })
+    }
+
     @Test fun aTimeZoneSetToTheServersCountryIsNoFalseAlarm() {
         assertEquals(4, lines(clean, "OK").size)
         assertTrue(lines(clean, "CHECK").isEmpty())

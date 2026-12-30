@@ -44,7 +44,7 @@ data class RoutingRule(
      */
     internal fun publicPartWithoutPort(): RoutingRule? {
         if (action != RoutingAction.Direct || port != null) return null
-        val part = copy(domains = domains - "geosite:private", ip = ip - "geoip:private")
+        val part = copy(domains = domains - setOf("geosite:private"), ip = ip - setOf("geoip:private"))
         return part.takeUnless { it.domains.isEmpty() != domains.isEmpty() || it.ip.isEmpty() != ip.isEmpty() }
     }
 
