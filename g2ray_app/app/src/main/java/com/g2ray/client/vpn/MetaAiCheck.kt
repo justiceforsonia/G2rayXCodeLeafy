@@ -2,19 +2,62 @@ package com.g2ray.client.vpn
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.g2ray.client.model.TunnelState
+import com.g2ray.client.model.VpnStateRepository
+import java.io.ByteArrayInputStream
 import kotlin.coroutines.resume
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+
+internal fun ConnectivityManager.activeVpn(): Network? =
+    activeNetwork?.takeIf { getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true }
+
+/**
+ * Android's "Block connections without VPN" never blocks the VPN app itself. A page that is open here
+ * when the VPN ends would go on with the phone's real address, so it has to stop by itself.
+ */
+internal class VpnOnly(private val networks: ConnectivityManager) : ConnectivityManager.NetworkCallback() {
+    val ended = CompletableDeferred<Unit>()
+
+    override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+        if (!networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) ended.complete(Unit)
+    }
+
+    override fun onLost(network: Network) { ended.complete(Unit) }
+
+    /** G2Ray says that it stops before it closes the VPN, so the page is gone by then. */
+    suspend fun endWith(states: Flow<TunnelState>) {
+        states.first { it in setOf(TunnelState.Stopping, TunnelState.Disconnected, TunnelState.Disabled, TunnelState.Error) }
+        ended.complete(Unit)
+    }
+
+    /** Null lets a request go on. */
+    fun refuse(): WebResourceResponse? {
+        if (!ended.isCompleted && networks.activeVpn() != null) return null
+        ended.complete(Unit)
+        return WebResourceResponse("text/plain", "utf-8", 403, "No VPN", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+    }
+}
 
 /**
  * Opens meta.ai the way a visitor does, because its server answers only real browsers. Meta says
@@ -42,8 +85,14 @@ internal object MetaAiCheck {
 
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun run(context: Context): MetaAiAnswer = withContext(Dispatchers.Main) {
+        val networks = context.getSystemService(ConnectivityManager::class.java)
+        if (networks?.activeVpn() == null) return@withContext MetaAiAnswer.NoVpn
+        val vpn = VpnOnly(networks)
         val view = try { WebView(context.applicationContext) } catch (_: RuntimeException) { return@withContext MetaAiAnswer.Unclear }
+        var watching = false
         try {
+            networks.registerDefaultNetworkCallback(vpn)
+            watching = true
             view.settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -54,29 +103,41 @@ internal object MetaAiCheck {
             view.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
                     request.isForMainFrame && !staysOnPage(request.url.takeIf { it.scheme == "https" }?.let(Uri::getHost))
+
+                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest) = vpn.refuse()
             }
             view.layout(0, 0, 1080, 1920)
             view.loadUrl(PAGE)
             withTimeoutOrNull(LIMIT_MS) {
-                // The refusal comes in a later part of the page, so one good look is not enough.
-                var accepted = 0
-                var answer: MetaAiAnswer? = null
-                while (answer != MetaAiAnswer.Refused && accepted < 3) {
-                    delay(700)
-                    answer = read(look(view))
-                    if (answer == MetaAiAnswer.Accepted) accepted++ else accepted = 0
-                }
-                answer
+                val page = async { judge(view) }
+                val stop = launch { vpn.endWith(VpnStateRepository.state.map { it.tunnelState }) }
+                select {
+                    vpn.ended.onAwait { MetaAiAnswer.NoVpn }
+                    page.onAwait { it }
+                }.also { page.cancel(); stop.cancel() }
             } ?: MetaAiAnswer.Unclear
-        } catch (cancelled: CancellationException) {
-            throw cancelled
         } finally {
+            view.settings.blockNetworkLoads = true
+            if (watching) networks.unregisterNetworkCallback(vpn)
             view.stopLoading()
             view.clearCache(true)
             view.destroy()
             // Every check is a first visit, and nothing of it stays on the phone.
             CookieManager.getInstance().removeAllCookies(null)
             WebStorage.getInstance().deleteAllData()
+        }
+    }
+
+    private suspend fun judge(view: WebView): MetaAiAnswer {
+        // The refusal comes in a later part of the page, so one good look is not enough.
+        var accepted = 0
+        while (true) {
+            delay(700)
+            when (read(look(view))) {
+                MetaAiAnswer.Refused -> return MetaAiAnswer.Refused
+                MetaAiAnswer.Accepted -> if (++accepted == 3) return MetaAiAnswer.Accepted
+                else -> accepted = 0
+            }
         }
     }
 

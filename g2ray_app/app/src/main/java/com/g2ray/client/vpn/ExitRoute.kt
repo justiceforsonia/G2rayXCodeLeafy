@@ -3,8 +3,10 @@ package com.g2ray.client.vpn
 import android.content.Context
 import android.net.ConnectivityManager
 import com.g2ray.client.model.G2RayProfile
+import com.g2ray.client.network.NetworkDnsResolver
 import com.g2ray.client.parser.CodespaceProfileIdentity
 import com.g2ray.client.update.CodespaceRemote
+import java.net.InetAddress
 import java.net.Proxy
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -22,6 +24,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 
 /** Whose address websites see. The way to the server is the same for both. */
@@ -58,7 +61,7 @@ internal data class ExitStatus(
     val message: String = ""
 )
 
-internal enum class MetaAiAnswer { Accepted, Refused, Unclear }
+internal enum class MetaAiAnswer { Accepted, Refused, Unclear, NoVpn }
 
 /** Changes the address that websites see, and says what they really see afterwards. */
 internal class ExitManager(
@@ -227,6 +230,7 @@ internal class ExitManager(
             MetaAiAnswer.Accepted -> "Meta AI opens."
             MetaAiAnswer.Refused -> "Meta AI refuses this address."
             MetaAiAnswer.Unclear -> "Meta AI gave no clear answer. Try again."
+            MetaAiAnswer.NoVpn -> "The VPN stopped, so the check stopped as well. Meta AI must not see your own address."
         }
 
         /** Runs once per [id], detached, so a lost connection neither stops nor repeats it. */
@@ -254,10 +258,15 @@ internal class ExitManager(
             """.trimIndent() + "\n"
         }
 
-        /** Asked like any website: neither tied to the VPN nor let past it. */
+        /** Tied to the VPN: without it, Android would let this app ask with the phone's real address. */
         suspend fun readAddress(context: Context): SeenAddress? = withContext(Dispatchers.IO) {
-            if (context.getSystemService(ConnectivityManager::class.java)?.activeNetwork == null) return@withContext null
+            val vpn = context.getSystemService(ConnectivityManager::class.java)?.activeVpn() ?: return@withContext null
+            val resolver = NetworkDnsResolver(timeoutMs = 2_500)
             val client = OkHttpClient.Builder().proxy(Proxy.NO_PROXY).followRedirects(false)
+                .socketFactory(vpn.socketFactory)
+                .dns(object : Dns {
+                    override fun lookup(hostname: String): List<InetAddress> = resolver.lookup(vpn, hostname)
+                })
                 .callTimeout(8, TimeUnit.SECONDS).connectTimeout(4, TimeUnit.SECONDS).build()
             try {
                 LeakCheck.trace(client)

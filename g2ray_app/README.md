@@ -196,9 +196,10 @@ The card "Exit address" on the first screen shows the address websites see.
   then on Meta AI always uses it, in both settings. Changing it does not need a disconnect
   and works with Always-on VPN and blocking.
 - **Check Meta AI** opens meta.ai in a browser component inside the app and says whether
-  Meta refuses the address. Cookies of the check are deleted afterwards.
+  Meta refuses the address. Cookies of the check are deleted afterwards. Android never blocks
+  the VPN app itself, so the page only loads through the VPN and stops when the VPN ends.
 - **New address** restarts the server (about two minutes without Internet) or, with
-  Cloudflare, asks for another Cloudflare address (a few seconds).
+  Cloudflare, asks for another Cloudflare address (about 40 seconds).
 - **Find an address Meta AI accepts** repeats both, at most three times, because restarts
   count as activity on the GitHub account.
 

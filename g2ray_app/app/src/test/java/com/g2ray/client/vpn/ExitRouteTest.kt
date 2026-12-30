@@ -1,6 +1,9 @@
 package com.g2ray.client.vpn
 
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import com.g2ray.client.data.AccountRepositoryTest.InMemorySecureStore
+import com.g2ray.client.model.TunnelState
 import com.g2ray.client.parser.VlessUriParser
 import com.g2ray.client.update.CodespaceRemote
 import com.g2ray.client.update.RemoteResult
@@ -10,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -20,6 +24,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.shadows.ShadowNetworkCapabilities
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -88,6 +95,76 @@ class ExitRouteTest {
         assertFalse(MetaAiCheck.staysOnPage(null))
     }
 
+    private val networks = RuntimeEnvironment.getApplication().getSystemService(ConnectivityManager::class.java)
+
+    private fun capabilities(transport: Int): NetworkCapabilities =
+        ShadowNetworkCapabilities.newInstance().also { shadowOf(it).addTransportType(transport) }
+
+    private fun use(transport: Int) =
+        shadowOf(networks).setNetworkCapabilities(networks.activeNetwork, capabilities(transport))
+
+    @Test
+    fun withoutTheVpnTheAppAsksNobodyForAnAddress() = runTest {
+        // Android never blocks the VPN app itself, so these questions would show the phone's own address.
+        use(NetworkCapabilities.TRANSPORT_CELLULAR)
+        assertNull(networks.activeVpn())
+        assertNull(ExitManager.readAddress(RuntimeEnvironment.getApplication()))
+        val refused = VpnOnly(networks)
+        assertEquals(403, refused.refuse()!!.statusCode)
+        assertTrue(refused.ended.isCompleted)
+        use(NetworkCapabilities.TRANSPORT_VPN)
+        assertEquals(networks.activeNetwork, networks.activeVpn())
+        assertNull(VpnOnly(networks).refuse())
+    }
+
+    @Test
+    fun anOpenPageGetsNothingMoreOnceTheVpnHasEnded() {
+        use(NetworkCapabilities.TRANSPORT_VPN)
+        val network = networks.activeNetwork!!
+        for (end in listOf<(VpnOnly) -> Unit>(
+            { it.onLost(network) },
+            { it.onCapabilitiesChanged(network, capabilities(NetworkCapabilities.TRANSPORT_CELLULAR)) }
+        )) {
+            val page = VpnOnly(networks)
+            page.onCapabilitiesChanged(network, capabilities(NetworkCapabilities.TRANSPORT_VPN))
+            assertFalse(page.ended.isCompleted)
+            assertNull(page.refuse())
+            end(page)
+            assertTrue(page.ended.isCompleted)
+            // Also if a new VPN is up by then: the page may have seen both networks.
+            assertEquals(403, page.refuse()!!.statusCode)
+        }
+    }
+
+    @Test
+    fun anOpenPageEndsBeforeG2RayClosesTheVpn() = runTest {
+        use(NetworkCapabilities.TRANSPORT_VPN)
+        for (end in listOf(TunnelState.Stopping, TunnelState.Error)) {
+            val states = MutableStateFlow(TunnelState.Connected)
+            val page = VpnOnly(networks)
+            backgroundScope.launch { page.endWith(states) }
+            // A new start of the engine keeps the interface, so nothing can get past it.
+            states.value = TunnelState.Starting
+            runCurrent()
+            assertNull(page.refuse())
+            states.value = end
+            runCurrent()
+            assertTrue(page.ended.isCompleted)
+            assertEquals(403, page.refuse()!!.statusCode)
+        }
+    }
+
+    @Test
+    fun theSearchStopsWithTheVpn() = runTest {
+        val lab = Lab(this, emptySet())
+        lab.metaAnswer = MetaAiAnswer.NoVpn
+        lab.manager.findForMetaAi()
+        advanceUntilIdle()
+        assertEquals(emptyList<String>(), lab.actions)
+        assertEquals("The VPN stopped, so the check stopped as well. Meta AI must not see your own address.",
+            lab.manager.state.value.message)
+    }
+
     @Test
     fun theServerCommandRunsOncePerIdAndRefusesAnythingElse() {
         val script = ExitManager.serverScript("renew", "0a1b2c3d")
@@ -108,6 +185,7 @@ class ExitRouteTest {
         val actions = mutableListOf<String>()
         var address = 1
         var cloudflareAnswers = true
+        var metaAnswer: MetaAiAnswer? = null
         var remoteAnswers = ArrayDeque<RemoteResult>()
         val ready = RemoteResult(0, mapOf("warp" to "ready"))
         private fun seen() = if (preferences.getExitRoute() == ExitRoute.Cloudflare && cloudflareAnswers)
@@ -127,7 +205,7 @@ class ExitRouteTest {
             },
             stopServer = { _, _ -> actions += "stop"; address++; drop(); true },
             readAddress = { if (connected.value) seen() else null },
-            askMetaAi = { if (seen().ip in accepted) MetaAiAnswer.Accepted else MetaAiAnswer.Refused },
+            askMetaAi = { metaAnswer ?: if (seen().ip in accepted) MetaAiAnswer.Accepted else MetaAiAnswer.Refused },
             connected = connected,
             reconnect = { actions += "reconnect"; if (running) drop(); running },
             scope = scope,
