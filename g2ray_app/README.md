@@ -195,11 +195,15 @@ The card "Exit address" on the first screen shows the address websites see.
   choice sets it up on the server (about 30 seconds) and needs a saved GitHub token. From
   then on Meta AI always uses it, in both settings. Changing it does not need a disconnect
   and works with Always-on VPN and blocking.
-- **Check Meta AI** opens meta.ai in a browser component inside the app and says whether
-  Meta refuses the address. Cookies of the check are deleted afterwards. Android never blocks
-  the VPN app itself, so the page only loads through the VPN and stops when the VPN ends.
+- **Check Meta AI** opens meta.ai in Android's browser component and says whether Meta
+  refuses the address. Everything the check stored is deleted afterwards. Android never blocks
+  the VPN app itself, so the browser runs in a process of its own (`:probe`) that is tied to
+  the VPN's network: once the VPN ends, nothing in it has a connection. That process ends
+  with the check, and a browser crash does not touch the VPN.
 - **New address** restarts the server (about two minutes without Internet) or, with
-  Cloudflare, asks for another Cloudflare address (about 40 seconds).
+  Cloudflare, asks for another Cloudflare address (about 40 seconds). It asks first whenever
+  the server has to restart, also if Cloudflare is chosen but this account's server does not
+  have it yet.
 - **Find an address Meta AI accepts** repeats check and new address, at most three times,
   because restarts count as activity on the GitHub account. It asks the server first: with
   Cloudflare set up, by any device, it takes a new Cloudflare address and restarts nothing.

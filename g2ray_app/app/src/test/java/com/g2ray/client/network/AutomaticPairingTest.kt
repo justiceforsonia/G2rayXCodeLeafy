@@ -63,7 +63,7 @@ class AutomaticPairingTest {
     private fun paths() = repo.profiles.value.map { it.path }
 
     private fun sync(
-        token: OwnerToken = OwnerToken.Confirmed(githubToken), writable: Boolean = true, connected: Boolean = false,
+        token: OwnerToken = OwnerToken.Confirmed(space, githubToken), writable: Boolean = true, connected: Boolean = false,
         now: () -> Long = { 0L }, action: suspend ConfigSyncController.(CoroutineScope) -> Unit
     ): ConfigSyncController {
         lateinit var controller: ConfigSyncController
@@ -107,7 +107,9 @@ class AutomaticPairingTest {
     }
 
     @Test fun theTokenIsNeverSentBeforeGitHubConfirmedTheOwner() {
-        for (state in listOf(OwnerToken.None, OwnerToken.Asleep)) sync(state) { fetch(id, automatic = true) }
+        // The last one: the user corrected the Codespace name while GitHub answered for another.
+        for (state in listOf(OwnerToken.None, OwnerToken.Asleep, OwnerToken.Confirmed("other-space", githubToken)))
+            sync(state) { fetch(id, automatic = true) }
         assertTrue(requests.isEmpty())
         assertNull(repo.pairing(id))
     }
@@ -166,7 +168,7 @@ class AutomaticPairingTest {
         var free = false
         runBlocking {
             val controller = ConfigSyncController(repo, this, ConfigSync(client), { 0L }, connectedAppendAllowed = { !free },
-                hasOwnerToken = { true }, ownerToken = { OwnerToken.Confirmed(githubToken) }) { free }
+                hasOwnerToken = { true }, ownerToken = { OwnerToken.Confirmed(space, githubToken) }) { free }
             controller.fetch(id, automatic = true)
             coroutineContext[kotlinx.coroutines.Job]!!.children.toList().forEach { it.join() }
             assertEquals(2, repo.profiles.value.count { it.rawUri.contains(current) })

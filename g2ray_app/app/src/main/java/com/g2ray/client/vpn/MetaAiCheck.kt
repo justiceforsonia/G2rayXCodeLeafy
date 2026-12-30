@@ -1,63 +1,45 @@
 package com.g2ray.client.vpn
 
 import android.annotation.SuppressLint
+import android.app.Service
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
-import android.webkit.CookieManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
+import android.os.Process
+import android.os.RemoteException
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.g2ray.client.model.TunnelState
-import com.g2ray.client.model.VpnStateRepository
-import java.io.ByteArrayInputStream
+import java.io.File
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 internal fun ConnectivityManager.activeVpn(): Network? =
     activeNetwork?.takeIf { getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true }
-
-/**
- * Android's "Block connections without VPN" never blocks the VPN app itself. A page that is open here
- * when the VPN ends would go on with the phone's real address, so it has to stop by itself.
- */
-internal class VpnOnly(private val networks: ConnectivityManager) : ConnectivityManager.NetworkCallback() {
-    val ended = CompletableDeferred<Unit>()
-
-    override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-        if (!networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) ended.complete(Unit)
-    }
-
-    override fun onLost(network: Network) { ended.complete(Unit) }
-
-    /** G2Ray says that it stops before it closes the VPN, so the page is gone by then. */
-    suspend fun endWith(states: Flow<TunnelState>) {
-        states.first { it in setOf(TunnelState.Stopping, TunnelState.Disconnected, TunnelState.Disabled, TunnelState.Error) }
-        ended.complete(Unit)
-    }
-
-    /** Null lets a request go on. */
-    fun refuse(): WebResourceResponse? {
-        if (!ended.isCompleted && networks.activeVpn() != null) return null
-        ended.complete(Unit)
-        return WebResourceResponse("text/plain", "utf-8", 403, "No VPN", emptyMap(), ByteArrayInputStream(ByteArray(0)))
-    }
-}
 
 /**
  * Opens meta.ai the way a visitor does, because its server answers only real browsers. Meta says
@@ -68,14 +50,14 @@ internal object MetaAiCheck {
     private const val LIMIT_MS = 45_000L
     private const val LOOK = "(function(){var h=document.documentElement.innerHTML;" +
         "return [document.readyState==='complete',h.indexOf('ECTO_GEO_REFUSAL')>=0," +
-        "/isAllowed\\\\?\":true/.test(h),/isAllowed\\\\?\":false/.test(h)].join()})()"
+        "/isAllowed\\\\?\":true/.test(h)].join()})()"
 
-    /** Null while the page is still loading. */
+    /** Null while the page is still loading, or when it says nothing about the address. */
     internal fun read(answer: String?): MetaAiAnswer? {
-        val marks = answer?.trim('"')?.split(',')?.map { it == "true" }?.takeIf { it.size == 4 } ?: return null
-        val (complete, refusal, allowed, blocked) = marks
+        val marks = answer?.trim('"')?.split(',')?.map { it == "true" }?.takeIf { it.size == 3 } ?: return null
+        val (complete, refusal, allowed) = marks
         return when {
-            refusal || blocked -> MetaAiAnswer.Refused
+            refusal -> MetaAiAnswer.Refused
             complete && allowed -> MetaAiAnswer.Accepted
             else -> null
         }
@@ -83,49 +65,63 @@ internal object MetaAiCheck {
 
     internal fun staysOnPage(host: String?) = host != null && (host == "meta.ai" || host.endsWith(".meta.ai"))
 
-    @SuppressLint("SetJavaScriptEnabled")
-    suspend fun run(context: Context): MetaAiAnswer = withContext(Dispatchers.Main) {
-        val networks = context.getSystemService(ConnectivityManager::class.java)
-        if (networks?.activeVpn() == null) return@withContext MetaAiAnswer.NoVpn
-        val vpn = VpnOnly(networks)
-        val view = try { WebView(context.applicationContext) } catch (_: RuntimeException) { return@withContext MetaAiAnswer.Unclear }
-        var watching = false
-        try {
-            networks.registerDefaultNetworkCallback(vpn)
-            watching = true
-            view.settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                allowFileAccess = false
-                allowContentAccess = false
-                setGeolocationEnabled(false)
+    /** Asks the [MetaAiProbe]. The process of the VPN never opens a page itself. */
+    suspend fun run(context: Context, states: Flow<TunnelState>): MetaAiAnswer = coroutineScope {
+        val answer = CompletableDeferred<MetaAiAnswer>()
+        val replies = Messenger(Handler(Looper.getMainLooper()) { message ->
+            answer.complete(MetaAiAnswer.entries.getOrElse(message.what) { MetaAiAnswer.Unclear })
+            true
+        })
+        val connection = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                try {
+                    Messenger(service).send(Message.obtain().apply { replyTo = replies })
+                } catch (_: RemoteException) {
+                    answer.complete(MetaAiAnswer.Unclear)
+                }
             }
-            view.webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                    request.isForMainFrame && !staysOnPage(request.url.takeIf { it.scheme == "https" }?.let(Uri::getHost))
 
-                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest) = vpn.refuse()
-            }
-            view.layout(0, 0, 1080, 1920)
-            view.loadUrl(PAGE)
-            withTimeoutOrNull(LIMIT_MS) {
-                val page = async { judge(view) }
-                val stop = launch { vpn.endWith(VpnStateRepository.state.map { it.tunnelState }) }
-                select {
-                    vpn.ended.onAwait { MetaAiAnswer.NoVpn }
-                    page.onAwait { it }
-                }.also { page.cancel(); stop.cancel() }
+            override fun onServiceDisconnected(name: ComponentName?) { answer.complete(MetaAiAnswer.Unclear) }
+        }
+        val ended = async {
+            states.first { it in setOf(TunnelState.Stopping, TunnelState.Disconnected, TunnelState.Disabled, TunnelState.Error) }
+            MetaAiAnswer.NoVpn
+        }
+        try {
+            if (!context.bindService(Intent(context, MetaAiProbe::class.java), connection, Context.BIND_AUTO_CREATE)) MetaAiAnswer.Unclear
+            else withTimeoutOrNull(LIMIT_MS + 5_000L) {
+                select { ended.onAwait { it }; answer.onAwait { it } }
             } ?: MetaAiAnswer.Unclear
         } finally {
-            view.settings.blockNetworkLoads = true
-            if (watching) networks.unregisterNetworkCallback(vpn)
-            view.stopLoading()
-            view.clearCache(true)
-            view.destroy()
-            // Every check is a first visit, and nothing of it stays on the phone.
-            CookieManager.getInstance().removeAllCookies(null)
-            WebStorage.getInstance().deleteAllData()
+            ended.cancel()
+            runCatching { context.unbindService(connection) }
         }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    internal suspend fun open(context: Context, page: String = PAGE): MetaAiAnswer {
+        val crashed = CompletableDeferred<MetaAiAnswer>()
+        val view = try { WebView(context) } catch (_: RuntimeException) { return MetaAiAnswer.Unclear }
+        view.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            allowFileAccess = false
+            allowContentAccess = false
+            setGeolocationEnabled(false)
+        }
+        view.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                request.isForMainFrame && !staysOnPage(request.url.takeIf { it.scheme == "https" }?.let(Uri::getHost))
+
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean =
+                true.also { crashed.complete(MetaAiAnswer.Unclear) }
+        }
+        view.layout(0, 0, 1080, 1920)
+        view.loadUrl(page)
+        return withTimeoutOrNull(LIMIT_MS) {
+            val judged = async { judge(view) }
+            select { judged.onAwait { it }; crashed.onAwait { it } }.also { judged.cancel() }
+        } ?: MetaAiAnswer.Unclear
     }
 
     private suspend fun judge(view: WebView): MetaAiAnswer {
@@ -143,5 +139,54 @@ internal object MetaAiCheck {
 
     private suspend fun look(view: WebView): String? = suspendCancellableCoroutine { next ->
         view.evaluateJavascript(LOOK) { if (next.isActive) next.resume(it) }
+    }
+}
+
+/**
+ * The browser runs in ":probe", for two reasons. Android's "Block connections without VPN" never blocks
+ * the VPN app itself, so a page that is open when the VPN ends would go on with the phone's real address.
+ * This whole process is tied to the VPN's network instead: without it, nothing in here has a connection.
+ * And if the browser crashes or needs a lot of memory, the VPN does not notice.
+ */
+class MetaAiProbe : Service() {
+    private val scope = MainScope()
+    private val questions by lazy {
+        Messenger(Handler(Looper.getMainLooper()) { question ->
+            val asker = question.replyTo
+            scope.launch {
+                val answer = if (tieToVpn()) MetaAiCheck.open(this@MetaAiProbe) else MetaAiAnswer.NoVpn
+                runCatching { asker.send(Message.obtain(null, answer.ordinal)) }
+            }
+            true
+        })
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        forget()
+        // Two processes must not share one browser folder.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) runCatching { WebView.setDataDirectorySuffix("probe") }
+    }
+
+    override fun onBind(intent: Intent?): IBinder = questions.binder
+
+    override fun onDestroy() {
+        scope.cancel()
+        forget()
+        // The browser engine and all its connections end with the process.
+        Process.killProcess(Process.myPid())
+    }
+
+    private fun tieToVpn(): Boolean {
+        val networks = getSystemService(ConnectivityManager::class.java) ?: return false
+        return networks.activeVpn()?.let(networks::bindProcessToNetwork) == true
+    }
+
+    /** Every check is a first visit, and nothing of it stays on the phone. No other part of the app uses a browser. */
+    private fun forget() {
+        for (folder in listOf(File(applicationInfo.dataDir), cacheDir)) {
+            folder.listFiles { file -> file.name.startsWith("app_webview") || file.name.startsWith("WebView") }
+                ?.forEach(File::deleteRecursively)
+        }
     }
 }

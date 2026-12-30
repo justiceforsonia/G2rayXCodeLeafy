@@ -27,7 +27,8 @@ internal fun ExitAddressCard(connected: Boolean) {
     val status by manager.state.collectAsStateWithLifecycle()
     var question by rememberSaveable { mutableStateOf<ExitQuestion?>(null) }
     val uris = LocalUriHandler.current
-    LaunchedEffect(connected) { if (connected && !manager.state.value.busy) manager.refresh() }
+    // Also without a connection: a restored backup can have changed the choice.
+    LaunchedEffect(connected) { if (!manager.state.value.busy) manager.refresh() }
 
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -59,7 +60,7 @@ internal fun ExitAddressCard(connected: Boolean) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = manager::checkMetaAi, enabled = connected, modifier = Modifier.weight(1f)) { Text("Check Meta AI") }
                     OutlinedButton(onClick = {
-                        if (status.route == ExitRoute.Codespace) question = ExitQuestion.Restart else manager.newAddress()
+                        if (manager.newAddressRestartsServer()) question = ExitQuestion.Restart else manager.newAddress()
                     }, enabled = connected, modifier = Modifier.weight(1f)) { Text("New address") }
                 }
                 TextButton(onClick = { question = ExitQuestion.Find }, enabled = connected) { Text("Find an address Meta AI accepts") }

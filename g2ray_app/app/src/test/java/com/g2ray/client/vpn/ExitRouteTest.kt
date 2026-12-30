@@ -1,7 +1,14 @@
 package com.g2ray.client.vpn
 
+import android.content.ComponentName
+import android.content.ServiceConnection
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
 import com.g2ray.client.data.AccountRepositoryTest.InMemorySecureStore
 import com.g2ray.client.model.TunnelState
 import com.g2ray.client.parser.VlessUriParser
@@ -23,6 +30,7 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
@@ -80,14 +88,14 @@ class ExitRouteTest {
 
     @Test
     fun aPageCountsAsAcceptedOnlyWhenItIsCompleteAndNotRefused() {
-        assertEquals(MetaAiAnswer.Accepted, MetaAiCheck.read("\"true,false,true,false\""))
+        assertEquals(MetaAiAnswer.Accepted, MetaAiCheck.read("\"true,false,true\""))
         // Meta says "allowed" first and refuses in a later part of the same page.
-        assertEquals(MetaAiAnswer.Refused, MetaAiCheck.read("\"true,true,true,false\""))
-        assertEquals(MetaAiAnswer.Refused, MetaAiCheck.read("\"false,true,true,false\""))
-        assertEquals(MetaAiAnswer.Refused, MetaAiCheck.read("\"true,false,false,true\""))
-        assertNull(MetaAiCheck.read("\"false,false,true,false\""))
-        // A browser check or an error page says nothing about the address.
-        assertNull(MetaAiCheck.read("\"true,false,false,false\""))
+        assertEquals(MetaAiAnswer.Refused, MetaAiCheck.read("\"true,true,true\""))
+        assertEquals(MetaAiAnswer.Refused, MetaAiCheck.read("\"false,true,true\""))
+        assertNull(MetaAiCheck.read("\"false,false,true\""))
+        // A browser check, an error page or some other switch in it says nothing about the address.
+        // Only the mark may: "refused" restarts servers.
+        assertNull(MetaAiCheck.read("\"true,false,false\""))
         assertNull(MetaAiCheck.read("null"))
         assertNull(MetaAiCheck.read(null))
         assertTrue(MetaAiCheck.staysOnPage("www.meta.ai"))
@@ -95,7 +103,8 @@ class ExitRouteTest {
         assertFalse(MetaAiCheck.staysOnPage(null))
     }
 
-    private val networks = RuntimeEnvironment.getApplication().getSystemService(ConnectivityManager::class.java)
+    private val app = RuntimeEnvironment.getApplication()
+    private val networks = app.getSystemService(ConnectivityManager::class.java)
 
     private fun capabilities(transport: Int): NetworkCapabilities =
         ShadowNetworkCapabilities.newInstance().also { shadowOf(it).addTransportType(transport) }
@@ -108,49 +117,57 @@ class ExitRouteTest {
         // Android never blocks the VPN app itself, so these questions would show the phone's own address.
         use(NetworkCapabilities.TRANSPORT_CELLULAR)
         assertNull(networks.activeVpn())
-        assertNull(ExitManager.readAddress(RuntimeEnvironment.getApplication()))
-        val refused = VpnOnly(networks)
-        assertEquals(403, refused.refuse()!!.statusCode)
-        assertTrue(refused.ended.isCompleted)
+        assertNull(ExitManager.readAddress(app))
+        val probe = Robolectric.buildService(MetaAiProbe::class.java).create().get()
+        assertEquals(MetaAiAnswer.NoVpn, ask(probe.onBind(null)))
+        assertNull("nothing may be opened", networks.boundNetworkForProcess)
         use(NetworkCapabilities.TRANSPORT_VPN)
         assertEquals(networks.activeNetwork, networks.activeVpn())
-        assertNull(VpnOnly(networks).refuse())
     }
 
     @Test
-    fun anOpenPageGetsNothingMoreOnceTheVpnHasEnded() {
+    fun theBrowserProcessIsTiedToTheVpnBeforeItOpensAnything() {
         use(NetworkCapabilities.TRANSPORT_VPN)
-        val network = networks.activeNetwork!!
-        for (end in listOf<(VpnOnly) -> Unit>(
-            { it.onLost(network) },
-            { it.onCapabilitiesChanged(network, capabilities(NetworkCapabilities.TRANSPORT_CELLULAR)) }
+        val probe = Robolectric.buildService(MetaAiProbe::class.java).create().get()
+        ask(probe.onBind(null))
+        assertEquals(networks.activeVpn(), networks.boundNetworkForProcess)
+        networks.bindProcessToNetwork(null)
+    }
+
+    private fun ask(probe: IBinder): MetaAiAnswer? {
+        var answer: MetaAiAnswer? = null
+        val replies = Messenger(Handler(Looper.getMainLooper()) { answer = MetaAiAnswer.entries[it.what]; true })
+        Messenger(probe).send(Message.obtain().apply { replyTo = replies })
+        shadowOf(Looper.getMainLooper()).idle()
+        return answer
+    }
+
+    @Test
+    fun theVpnProcessOnlyWaitsForTheBrowserAndLetsItGo() = runTest {
+        for ((answer, state, expected) in listOf(
+            Triple(MetaAiAnswer.Refused, TunnelState.Connected, MetaAiAnswer.Refused),
+            Triple(null, TunnelState.Stopping, MetaAiAnswer.NoVpn),
+            Triple(null, TunnelState.Error, MetaAiAnswer.NoVpn),
+            // The browser crashed, or the phone needed its memory.
+            Triple(null, null, MetaAiAnswer.Unclear)
         )) {
-            val page = VpnOnly(networks)
-            page.onCapabilitiesChanged(network, capabilities(NetworkCapabilities.TRANSPORT_VPN))
-            assertFalse(page.ended.isCompleted)
-            assertNull(page.refuse())
-            end(page)
-            assertTrue(page.ended.isCompleted)
-            // Also if a new VPN is up by then: the page may have seen both networks.
-            assertEquals(403, page.refuse()!!.statusCode)
-        }
-    }
-
-    @Test
-    fun anOpenPageEndsBeforeG2RayClosesTheVpn() = runTest {
-        use(NetworkCapabilities.TRANSPORT_VPN)
-        for (end in listOf(TunnelState.Stopping, TunnelState.Error)) {
+            val probe = Messenger(Handler(Looper.getMainLooper()) { question ->
+                if (answer != null) question.replyTo.send(Message.obtain(null, answer.ordinal)); true
+            })
+            val name = ComponentName(app, MetaAiProbe::class.java)
+            shadowOf(app).setComponentNameAndServiceForBindService(name, probe.binder)
             val states = MutableStateFlow(TunnelState.Connected)
-            val page = VpnOnly(networks)
-            backgroundScope.launch { page.endWith(states) }
-            // A new start of the engine keeps the interface, so nothing can get past it.
-            states.value = TunnelState.Starting
+            var seen: MetaAiAnswer? = null
+            backgroundScope.launch { seen = MetaAiCheck.run(app, states) }
             runCurrent()
-            assertNull(page.refuse())
-            states.value = end
+            shadowOf(Looper.getMainLooper()).idle()
+            // A new start of the engine keeps the interface, so the check goes on.
+            if (answer == null) { states.value = TunnelState.Starting; runCurrent(); assertNull(seen) }
+            val connection = shadowOf(app).boundServiceConnections.single()
+            if (state != null) states.value = state else connection.onServiceDisconnected(name)
             runCurrent()
-            assertTrue(page.ended.isCompleted)
-            assertEquals(403, page.refuse()!!.statusCode)
+            assertEquals(expected, seen)
+            assertEquals(emptyList<ServiceConnection>(), shadowOf(app).boundServiceConnections)
         }
     }
 
@@ -170,6 +187,9 @@ class ExitRouteTest {
         val script = ExitManager.serverScript("renew", "0a1b2c3d")
         assertTrue("bash g2ray.sh --warp renew" in script)
         assertTrue("out=data/warp-command.0a1b2c3d" in script)
+        // Another phone or profile may still wait for its own answer.
+        assertFalse("rm -f data/warp-command" in script)
+        assertTrue("find data -maxdepth 1 -name 'warp-command.*' -mmin +10 -delete" in script)
         assertTrue("grep -q -- '\"--warp\"' g2ray.sh || exit 2" in script)
         // The connection may run through the server that restarts, so the answer has to come before that.
         assertTrue("grep -qs '^restarting=yes' \"\$out\" && { echo \"restarting=yes\"; exit 0; }" in script)
@@ -188,6 +208,10 @@ class ExitRouteTest {
         var cloudflareAnswers = true
         var metaAnswer: MetaAiAnswer? = null
         var cloudflareOnServer = false
+        var cloudflareState: String? = null
+        var statusReply: RemoteResult? = null
+        var onStop: () -> Unit = {}
+        var codespace = "test-space-abc123"
         var remoteAnswers = ArrayDeque<RemoteResult>()
         val ready = RemoteResult(0, mapOf("warp" to "ready"))
         private fun seen() = if (preferences.getExitRoute() == ExitRoute.Cloudflare && cloudflareAnswers)
@@ -200,13 +224,13 @@ class ExitRouteTest {
 
         val manager = ExitManager(
             preferences = preferences,
-            target = { ExitTarget("test-space-abc123", "token") },
+            target = { ExitTarget(codespace, "token") },
             remote = CodespaceRemote { _, _, script, _, _ ->
                 actions += Regex("--warp (\\w+) >").find(script)!!.groupValues[1] + Regex("command\\.(\\w+)").find(script)!!.groupValues[1]
-                if (actions.last().startsWith("status")) RemoteResult(0, mapOf("warp" to if (cloudflareOnServer) "ready" else "off"))
+                if (actions.last().startsWith("status")) statusReply ?: RemoteResult(0, mapOf("warp" to (cloudflareState ?: if (cloudflareOnServer) "ready" else "off")))
                 else { if (actions.last().startsWith("renew")) cloudflareAddress++; remoteAnswers.removeFirstOrNull() ?: ready }
             },
-            stopServer = { _, _ -> actions += "stop"; address++; drop(); true },
+            stopServer = { _, _ -> actions += "stop"; address++; drop(); onStop(); true },
             readAddress = { if (connected.value) seen() else null },
             askMetaAi = { metaAnswer ?: if ((if (cloudflareOnServer) "104.28.0.$cloudflareAddress" else seen().ip) in accepted) MetaAiAnswer.Accepted else MetaAiAnswer.Refused },
             connected = connected,
@@ -279,11 +303,15 @@ class ExitRouteTest {
         assertEquals("Meta AI opens.", lab.manager.state.value.message)
         assertEquals("20.0.0.3", lab.manager.state.value.seen?.ip)
         // Coming back to the screen reads the address again and keeps the result.
+        lab.manager.refresh()
+        advanceUntilIdle()
+        assertEquals("Meta AI opens.", lab.manager.state.value.message)
+        // It says nothing about another address.
         lab.address = 4
         lab.manager.refresh()
         advanceUntilIdle()
         assertEquals("20.0.0.4", lab.manager.state.value.seen?.ip)
-        assertEquals("Meta AI opens.", lab.manager.state.value.message)
+        assertEquals("", lab.manager.state.value.message)
     }
 
     @Test
@@ -315,6 +343,65 @@ class ExitRouteTest {
         advanceUntilIdle()
         assertEquals(listOf("status0a1b2c3d") + List(3) { "renew0a1b2c3d" }, unlucky.actions)
         assertEquals("Meta AI refused 3 new addresses as well. Try again later.", unlucky.manager.state.value.message)
+    }
+
+    @Test
+    fun cloudflareThatDoesNotAnswerIsNoReasonToRestartTheServer() = runTest {
+        for (state in listOf("unreachable", "waiting")) {
+            val lab = Lab(this, setOf("20.0.0.2"))
+            lab.cloudflareState = state
+            lab.remoteAnswers += RemoteResult(1, mapOf("error" to "Cloudflare WARP does not answer from this server"))
+            lab.manager.findForMetaAi()
+            advanceUntilIdle()
+            assertEquals(listOf("status0a1b2c3d", "renew0a1b2c3d"), lab.actions)
+            assertEquals("Cloudflare WARP does not answer from this server.", lab.manager.state.value.message)
+        }
+    }
+
+    @Test
+    fun theSearchRestartsAServerOnlyIfItIsSureToHaveNoCloudflare() = runTest {
+        val lost = Lab(this, setOf("20.0.0.2"))
+        lost.statusReply = RemoteResult(null, error = "The connection to the Codespace was lost.")
+        lost.manager.findForMetaAi()
+        advanceUntilIdle()
+        assertEquals(listOf("status0a1b2c3d"), lost.actions)
+        assertEquals("The connection to the Codespace was lost.", lost.manager.state.value.message)
+
+        val old = Lab(this, setOf("20.0.0.2"))
+        old.statusReply = RemoteResult(2)
+        old.manager.findForMetaAi()
+        advanceUntilIdle()
+        assertEquals(listOf("status0a1b2c3d", "stop"), old.actions)
+        assertEquals("Meta AI opens.", old.manager.state.value.message)
+    }
+
+    @Test
+    fun theSearchNeverRestartsTheServerOfAnotherAccount() = runTest {
+        val lab = Lab(this, emptySet())
+        lab.onStop = { lab.codespace = "other-space-xyz789" }
+        lab.manager.findForMetaAi()
+        advanceUntilIdle()
+        assertEquals(listOf("status0a1b2c3d", "stop"), lab.actions)
+        assertEquals("Another Codespace is active now, so the search stopped.", lab.manager.state.value.message)
+    }
+
+    @Test
+    fun anAccountWhoseServerHasNoCloudflareRestartsOnlyAfterAQuestion() = runTest {
+        // The choice was made with another account.
+        val lab = Lab(this, emptySet())
+        lab.preferences.setExitRoute(ExitRoute.Cloudflare)
+        lab.preferences.addCloudflareReady("other-space-xyz789")
+        assertTrue(lab.manager.newAddressRestartsServer())
+        lab.preferences.addCloudflareReady("test-space-abc123")
+        assertFalse(lab.manager.newAddressRestartsServer())
+        lab.preferences.setExitRoute(ExitRoute.Codespace)
+        assertTrue(lab.manager.newAddressRestartsServer())
+
+        // Switched off on the server meanwhile: the app must offer the set-up again.
+        lab.manager.findForMetaAi()
+        advanceUntilIdle()
+        assertTrue(lab.manager.needsSetup())
+        assertEquals(setOf("other-space-xyz789"), lab.preferences.getCloudflareReady())
     }
 
     @Test

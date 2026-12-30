@@ -55,7 +55,7 @@ internal class ConfigSyncController(
     sealed interface OwnerToken {
         data object None : OwnerToken
         data object Asleep : OwnerToken
-        class Confirmed(val value: String) : OwnerToken { override fun toString() = "Confirmed" }
+        class Confirmed(val space: String, val value: String) : OwnerToken { override fun toString() = "Confirmed" }
     }
 
 
@@ -172,7 +172,8 @@ internal class ConfigSyncController(
         when (val token = ownerToken(account.id)) {
             OwnerToken.None -> Unit
             OwnerToken.Asleep -> return Answer(pairs.firstOrNull() ?: noPair(space), SyncResult.Status.Asleep)
-            is OwnerToken.Confirmed -> {
+            // The account can be edited while GitHub answers. The token goes only where GitHub confirmed the owner.
+            is OwnerToken.Confirmed -> if (token.space == space) {
                 val result = client.fetchAsOwner(space, token.value)
                 val pair = (result as? SyncResult.Bundle)?.let { SyncPair.fromLink(space, it.profiles.first().uuid) }
                 return Answer(pair ?: pairs.firstOrNull() ?: noPair(space), result)

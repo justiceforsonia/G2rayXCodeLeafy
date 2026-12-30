@@ -11,7 +11,8 @@ import retrofit2.Response
 internal class FakeVersions(
     private val heads: Map<String, String> = emptyMap(),
     /** commits after the app's own version, or null if the histories went apart */
-    private val ahead: Map<String, Int?> = emptyMap()
+    private val ahead: Map<String, Int?> = emptyMap(),
+    private val refusedToken: String? = null
 ) : ProjectVersionsApi {
     val codespaces = mutableMapOf<String, ArrayDeque<String>>()
     var repositories = mutableMapOf<String, String>()
@@ -25,12 +26,12 @@ internal class FakeVersions(
     }
 
     override suspend fun main(owner: String, repo: String, auth: String): Response<RefDocument> =
-        heads["$owner/$repo"]?.let { Response.success(RefDocument(CommitDocument(it))) }
+        heads["$owner/$repo"]?.takeIf { auth != "Bearer $refusedToken" }?.let { Response.success(RefDocument(CommitDocument(it))) }
             ?: Response.error(404, "".toResponseBody())
 
     override suspend fun compare(owner: String, repo: String, range: String, auth: String): Response<CompareDocument> {
         val head = range.substringAfter("...")
-        if (head !in ahead) return Response.error(404, "".toResponseBody())
+        if (head !in ahead || auth == "Bearer $refusedToken") return Response.error(404, "".toResponseBody())
         val steps = ahead[head]
         return Response.success(if (steps == null) CompareDocument("diverged", 27) else
             CompareDocument(if (steps > 0) "ahead" else "behind", steps))
@@ -74,6 +75,13 @@ class NewestVersionTest {
     fun aLocalBuildStillFindsNewerVersions() = runTest {
         val api = FakeVersions(heads = mapOf("pub/G2" to app, "new/G2" to commit('b')), ahead = mapOf(commit('b') to 1))
         assertEquals("new/G2", NewestVersion(api, "pub/G2", "$app-local").find(listOf("t"), mapOf("new/G2" to "t1")).repository)
+    }
+
+    @Test
+    fun aSuspendedAccountDoesNotHideThePublishersVersion() = runTest {
+        val api = FakeVersions(heads = mapOf("pub/G2" to commit('b')), ahead = mapOf(commit('b') to 1), refusedToken = "suspended")
+        assertEquals(ProjectVersion("pub/G2", commit('b')),
+            NewestVersion(api, "pub/G2", app).find(listOf("suspended", "good"), emptyMap()))
     }
 
     @Test

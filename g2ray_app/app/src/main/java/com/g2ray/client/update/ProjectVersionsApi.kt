@@ -59,8 +59,9 @@ internal class NewestVersion(private val api: ProjectVersionsApi, private val pu
         }
         val base = appCommit
         val newest = if (base == null) published else heads.values.mapNotNull { version ->
-            val token = repositories[version.repository] ?: tokens.first()
-            stepsAfter(base, version, token)?.let { version to it }
+            // One of the accounts can be suspended, and GitHub then refuses its token everywhere.
+            (listOfNotNull(repositories[version.repository]) + tokens).distinct()
+                .firstNotNullOfOrNull { stepsAfter(base, version, it) }?.let { version to it }
         }.maxByOrNull { it.second }?.first
         return newest ?: throw IOException(
             if (heads.isEmpty()) "The newest version could not be read from GitHub. Check the internet connection."

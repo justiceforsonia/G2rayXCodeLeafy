@@ -24,6 +24,8 @@
 -keep class com.g2ray.client.vpn.RoutingRule { *; }
 -keep enum com.g2ray.client.vpn.RoutingAction { *; }
 -keep enum com.g2ray.client.model.VpnEngineMode { *; }
+# Moshi looks a constant up by its field name, so a new enum in a saved class needs it as well.
+-keepclassmembers enum com.g2ray.client.** { <fields>; }
 
 # Optional compile-time annotations and alternative desktop TLS providers are
 # referenced by dependencies but are not packaged or selected on Android.

@@ -80,6 +80,12 @@ public class VerifyPersistedJsonSchemaTaskTest {
             "CodespaceWakeMode.GITHUB_DIRECT was renamed to k");
     }
 
+    @Test public void rejectsAShortNameForAnExitThatABackupStores() throws IOException {
+        // The class may be renamed, its constants not: Moshi asks for the field "Cloudflare".
+        assertRejected(validMapping().replace("Cloudflare -> Cloudflare", "Cloudflare -> m"),
+            "ExitRoute.Cloudflare was renamed to m");
+    }
+
     @Test public void rejectsRemovedField() throws IOException {
         assertRejected(validMapping().replace("    int priority -> priority\n", ""),
             validSeeds().replace("com.g2ray.client.model.G2RayAccount: int priority\n", ""), "",
@@ -105,7 +111,7 @@ public class VerifyPersistedJsonSchemaTaskTest {
             "Duplicate mapping for com.g2ray.client.model.ActiveSelection");
         assertRejected(validMapping().replace("    int port -> port\n",
             "    int port -> port\n    int port -> p\n"),
-            "Duplicate field mapping for StoredG2RayProfile.port");
+            "Duplicate field mapping for model.StoredG2RayProfile.port");
     }
 
     @Test public void missingFileFailsRatherThanSkippingVerification() {

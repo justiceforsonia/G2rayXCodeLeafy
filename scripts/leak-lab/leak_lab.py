@@ -208,6 +208,17 @@ def boot(server, blocking):
     marks.add('interface ' + (tunnel() or 'none')); time.sleep(12); marks.add('end'); p.terminate(); return marks
 
 
+def meta(server, *modes):
+    """The browser of "Check Meta AI" is no ordinary app: Android's blocking does not cover it. Needs a tunnel to the real Internet."""
+    marks = Marks()
+    run = subprocess.Popen([ADB, '-s', SERIAL, 'shell', test_args(holdSeconds='3', meta=','.join(modes or ('open', 'kill', 'crash', 'stop')))],
+                           stdout=subprocess.PIPE, text=True, encoding='utf8', errors='replace')
+    p = probe(200, 500)
+    for line in run.stdout:
+        if 'lab=' in line or 'Error' in line or line.startswith(('OK', 'FAILURES', 'java.', 'kotlin')): marks.add(line.strip()[:150])
+    time.sleep(6); marks.add('end'); p.terminate(); return marks
+
+
 def evade(server):
     """An app tries to leave through the network card. Android alone can stop that, with its blocking."""
     if not tunnel(): sys.exit('Start the VPN first.')
@@ -239,7 +250,8 @@ def report(marks):
         # Connections from before the VPN still end outside it, and the kernel refuses their late answers.
         # Only a new TCP connection (SYN) or a sent packet counts as going past the VPN.
         old = proto == 6 and len(p) > q + 13 and not p[q + 13] & 2 or proto == 1 and p[q] == 3
-        kind = 'ipv6' if dst.startswith('2001:db8:7:') else KINDS.get(dst) or ('name' if b'leakmarker' in p else '')
+        kind = 'ipv6' if dst.startswith('2001:db8:7:') else KINDS.get(dst) or (
+            'name' if b'leakmarker' in p else 'meta' if any(n in p for n in (b'meta\x02ai', b'meta.ai', b'fbcdn')) else '')
         if kind == 'udp' and p[q + 8:q + 15] == b'marker ': times.append((int(p[q + 15:q + 31]) / 1e6, sec + us / 1e6))
         if port == PORT or not (old and kind): raw.append((sec + us / 1e6, {6: 'tcp', 17: 'udp'}.get(proto, str(proto)), dst, port, kind))
     # The recording has a clock of its own. Markers of this run that got out tell the difference to this
@@ -261,12 +273,12 @@ def report(marks):
 
 
 if __name__ == '__main__':
-    what, *args = sys.argv[1:] or sys.exit(__doc__ + '\nsetup | serve | select | phases <xray_native|hev> [ms between probes] | kill [seconds] | stops [times] | boot <0|1> | evade')
+    what, *args = sys.argv[1:] or sys.exit(__doc__ + '\nsetup | serve | select | phases <xray_native|hev> [ms between probes] | kill [seconds] | stops [times] | boot <0|1> | evade | meta [open,kill,crash,stop]')
     if what == 'setup': setup(); sys.exit()
     if what == 'serve': Server().p.wait(); sys.exit()
     server = Server()
     try:
-        marks = {'select': select, 'phases': phases, 'kill': kill, 'stops': stops, 'boot': boot, 'evade': evade}[what](server, *args)
+        marks = {'select': select, 'phases': phases, 'kill': kill, 'stops': stops, 'boot': boot, 'evade': evade, 'meta': meta}[what](server, *args)
         if marks: time.sleep(1); report(marks)
     finally:
         server.kill()

@@ -12,6 +12,7 @@ com.g2ray.client.model.CodespaceWakeMode -> com.g2ray.client.model.CodespaceWake
     com.g2ray.client.model.CodespaceWakeMode WORKER -> WORKER
     com.g2ray.client.model.CodespaceWakeMode GITHUB_DIRECT -> GITHUB_DIRECT
 com.g2ray.client.model.G2RayAccount -> com.g2ray.client.model.G2RayAccount:
+    boolean automaticPairing -> automaticPairing
     java.lang.String id -> id
     java.lang.String displayName -> displayName
     java.lang.String workerBaseUrl -> workerBaseUrl
@@ -42,6 +43,8 @@ com.g2ray.client.model.G2RayApiKey -> com.g2ray.client.model.G2RayApiKey:
     long updatedAt -> updatedAt
     java.lang.Long lastUsedAt -> lastUsedAt
 com.g2ray.client.model.StoredG2RayProfile -> com.g2ray.client.model.StoredG2RayProfile:
+    java.lang.Long lastEdgeMs -> lastEdgeMs
+    java.lang.Long lastWarmMs -> lastWarmMs
     java.lang.String id -> id
     java.lang.String accountId -> accountId
     java.lang.String displayName -> displayName
@@ -77,3 +80,58 @@ com.g2ray.client.model.WorkerControlPlane -> com.g2ray.client.model.WorkerContro
     java.lang.String fallbackWorkerBaseUrl -> fallbackWorkerBaseUrl
     java.lang.String encryptedWakeSecret -> encryptedWakeSecret
     long updatedAt -> updatedAt
+com.g2ray.client.model.VpnEngineMode -> com.g2ray.client.model.VpnEngineMode:
+    com.g2ray.client.model.VpnEngineMode Auto -> Auto
+    com.g2ray.client.model.VpnEngineMode Hev -> Hev
+    com.g2ray.client.model.VpnEngineMode XrayNative -> XrayNative
+com.g2ray.client.data.PortableSetup -> com.g2ray.client.data.PortableSetup:
+    java.util.List accounts -> accounts
+    java.util.List keys -> keys
+    java.util.List profiles -> profiles
+    com.g2ray.client.model.ActiveSelection selection -> selection
+    com.g2ray.client.model.WorkerControlPlane worker -> worker
+    java.util.Map bindings -> bindings
+    com.g2ray.client.vpn.VpnSettingsSnapshot settings -> settings
+com.g2ray.client.network.SyncBinding -> com.g2ray.client.network.SyncBinding:
+    java.lang.String space -> space
+    int port -> port
+    java.lang.String secret -> secret
+    java.lang.String etag -> etag
+    java.util.List managedIds -> managedIds
+    boolean automatic -> automatic
+com.g2ray.client.vpn.VpnSettingsSnapshot -> com.g2ray.client.vpn.VpnSettingsSnapshot:
+    com.g2ray.client.model.VpnEngineMode mode -> mode
+    boolean fastDnsEnabled -> fastDnsEnabled
+    boolean ipv4OnlyEnabled -> ipv4OnlyEnabled
+    boolean dpiCompatibilityEnabled -> dpiCompatibilityEnabled
+    boolean autoRouteOptimizationEnabled -> autoRouteOptimizationEnabled
+    boolean seamlessFailoverEnabled -> seamlessFailoverEnabled
+    com.g2ray.client.vpn.RoutingPolicy routingPolicy -> routingPolicy
+    boolean diagnosticsEnabled -> diagnosticsEnabled
+    java.lang.String standbyAccountId -> standbyAccountId
+    boolean localProxyEnabled -> localProxyEnabled
+    int localProxyPort -> localProxyPort
+    com.g2ray.client.vpn.ExitRoute exitRoute -> exitRoute
+    java.util.Set cloudflareReady -> cloudflareReady
+com.g2ray.client.vpn.RoutingPolicy -> com.g2ray.client.vpn.RoutingPolicy:
+    boolean bypassIranianDomains -> bypassIranianDomains
+    java.util.List bypassDomains -> bypassDomains
+    java.util.Set excludedPackages -> excludedPackages
+    boolean customRulesEnabled -> customRulesEnabled
+    java.util.List customRules -> customRules
+com.g2ray.client.vpn.RoutingRule -> com.g2ray.client.vpn.RoutingRule:
+    com.g2ray.client.vpn.RoutingAction action -> action
+    boolean enabled -> enabled
+    java.lang.String remarks -> remarks
+    java.util.List domains -> domains
+    java.util.List ip -> ip
+    java.util.List protocols -> protocols
+    java.lang.String network -> network
+    java.lang.String port -> port
+com.g2ray.client.vpn.RoutingAction -> com.g2ray.client.vpn.RoutingAction:
+    com.g2ray.client.vpn.RoutingAction Direct -> Direct
+    com.g2ray.client.vpn.RoutingAction Block -> Block
+    com.g2ray.client.vpn.RoutingAction Proxy -> Proxy
+com.g2ray.client.vpn.ExitRoute -> rk0:
+    com.g2ray.client.vpn.ExitRoute Codespace -> Codespace
+    com.g2ray.client.vpn.ExitRoute Cloudflare -> Cloudflare

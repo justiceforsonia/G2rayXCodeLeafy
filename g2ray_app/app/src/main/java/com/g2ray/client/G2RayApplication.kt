@@ -32,16 +32,16 @@ class G2RayApplication : Application() {
     private val diagnosticScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     override fun onCreate() {
         super.onCreate()
-        // The keeper process only holds the VPN interface. Saved data has one reader and writer.
-        if (isKeeperProcess()) return
+        // ":keeper" only holds the VPN interface and ":probe" opens one page. Saved data has one reader and writer.
+        if (isHelperProcess()) return
         diagnosticScope.launch {
             DiagnosticEvents.setEnabled(runCatching { VpnEnginePreferences(secureStore).isDiagnosticsEnabled() }.getOrDefault(false))
         }
     }
-    private fun isKeeperProcess(): Boolean {
+    private fun isHelperProcess(): Boolean {
         val name = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) getProcessName()
             else runCatching { File("/proc/self/cmdline").readText().trimEnd('\u0000') }.getOrDefault("")
-        return name.endsWith(":keeper")
+        return ':' in name
     }
     internal val secureStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { EncryptedPrefsStore(this) }
     internal val quotaEstimates by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { QuotaEstimateStore(secureStore) }
@@ -79,12 +79,12 @@ class G2RayApplication : Application() {
             remote = codespaceRemote(),
             stopServer = ::stopCodespace,
             readAddress = { ExitManager.readAddress(this) },
-            askMetaAi = { MetaAiCheck.run(this) },
+            askMetaAi = { MetaAiCheck.run(this, VpnStateRepository.state.map { it.tunnelState }) },
             connected = VpnStateRepository.state.map { it.tunnelVerified && it.tunnelState == TunnelState.Connected }
                 .distinctUntilChanged(),
             reconnect = {
                 val running = VpnStateRepository.state.value.tunnelState !in
-                    setOf(TunnelState.Disabled, TunnelState.Disconnected, TunnelState.Error)
+                    setOf(TunnelState.Disabled, TunnelState.Disconnected, TunnelState.Error, TunnelState.Stopping)
                 if (running) startService(Intent(this, G2RayVpnService::class.java).setAction(G2RayVpnService.ACTION_APPLY_EXIT))
                 running
             },

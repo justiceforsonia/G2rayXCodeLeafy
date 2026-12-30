@@ -1062,7 +1062,7 @@ class G2RayViewModel internal constructor(
         val reply = githubCoordinator.readIdleStatus(name, token)
         return when {
             reply?.name != name -> ConfigSyncController.OwnerToken.None
-            reply.state?.lowercase() in setOf("available", "running") -> ConfigSyncController.OwnerToken.Confirmed(token)
+            reply.state?.lowercase() in setOf("available", "running") -> ConfigSyncController.OwnerToken.Confirmed(name, token)
             else -> ConfigSyncController.OwnerToken.Asleep
         }
     }

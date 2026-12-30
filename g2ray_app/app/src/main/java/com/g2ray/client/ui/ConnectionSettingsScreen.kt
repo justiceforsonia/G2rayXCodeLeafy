@@ -167,11 +167,14 @@ internal fun ConnectionSettingsScreen(vm: G2RayViewModel, onBack: () -> Unit) {
             }
             HorizontalDivider()
             val connected = vpn.tunnelVerified && vpn.tunnelState == TunnelState.Connected
-            ConnectedCheck(connected, "Check for IP and location leaks", "Copy result") {
-                LeakCheck.run(it, vm.routingPolicy.value)
-            }
-            ConnectedCheck(connected, "Check connection (512 KiB)", "Copy timings") {
-                ConnectionCheck.run(checkNotNull(it.getSystemService(ConnectivityManager::class.java)), vm.routingPolicy.value)
+            // A result says nothing about another server.
+            key(vpn.activeProfileId, vpn.usingStandby) {
+                ConnectedCheck(connected, "Check for IP and location leaks", "Copy result") {
+                    LeakCheck.run(it, vm.routingPolicy.value)
+                }
+                ConnectedCheck(connected, "Check connection (512 KiB)", "Copy timings") {
+                    ConnectionCheck.run(checkNotNull(it.getSystemService(ConnectivityManager::class.java)), vm.routingPolicy.value)
+                }
             }
             SettingSwitch("Connection diagnostics", diagnostics, true, FeatureHelp.Diagnostics, vm::setDiagnosticsEnabled)
             OutlinedButton(onClick = {

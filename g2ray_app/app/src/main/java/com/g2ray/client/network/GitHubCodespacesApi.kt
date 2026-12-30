@@ -329,6 +329,8 @@ class GitHubCodespaceCoordinator(
         var firstRegularPollAtMs: Long? = null
         var pendingSession: String? = null
         suspend fun sleepBeforePoll(requestedMs: Long) {
+            // Nobody asks again after the last attempt, so whoever goes on from here need not wait.
+            if (attempts >= maxAttempts) return
             val remainingMs = (maxWaitMs - (nowMs() - startedAt)).coerceAtLeast(0L)
             val delayMs = minOf(requestedMs, remainingMs)
             if (delayMs > 0) sleep(delayMs)
@@ -418,7 +420,9 @@ class GitHubCodespaceCoordinator(
                 acceptedStarts.remove(normalizedName)
             } else if (!startRequested && acceptedStarts[normalizedName]?.let { nowMs() - it < OLD_STATE_MS } == true) {
                 // The recovery follows the early start at once, and GitHub still shows the old state.
-                startRequested = true
+                // If that lasts, the start was lost and has to be sent again.
+                sleepBeforePoll(TRANSITION_POLL_INTERVAL_MS)
+                continue
             }
             when (state) {
                 "available" -> if (codespace.pending_operation != true) {
@@ -481,6 +485,8 @@ class GitHubCodespaceCoordinator(
                                 attempt = attempts
                             )
                         )
+                        // From here on a cancel can come too late to stop the start.
+                        currentCoroutineContext().ensureActive()
                         val startResponse = try {
                             apiService.startCodespace(normalizedName, authorization)
                         } catch (cancelled: CancellationException) {

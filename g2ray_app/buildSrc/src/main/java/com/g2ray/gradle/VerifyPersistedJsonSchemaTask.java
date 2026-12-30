@@ -27,37 +27,58 @@ import org.gradle.work.DisableCachingByDefault;
 public abstract class VerifyPersistedJsonSchemaTask extends DefaultTask {
     private static final Pattern CLASS_MAPPING = Pattern.compile("^(\\S+) -> (\\S+):$");
     private static final Pattern FIELD_MAPPING = Pattern.compile("^\\s+\\S+ (\\S+) -> (\\S+)$");
-    private static final String MODEL_PACKAGE = "com.g2ray.client.model.";
+    private static final String APP_PACKAGE = "com.g2ray.client.";
     private static final Pattern KEPT_FIELD = Pattern.compile(
-        "^" + Pattern.quote(MODEL_PACKAGE) + "([^ :]+):\\s+\\S+ (\\S+)$"
+        "^" + Pattern.quote(APP_PACKAGE) + "([^ :]+):\\s+\\S+ (\\S+)$"
     );
-    private static final Map<String, Set<String>> SCHEMAS = Map.of(
-        "G2RayAccount", Set.of(
+    private static final Map<String, Set<String>> SCHEMAS = Map.ofEntries(
+        Map.entry("model.G2RayAccount", Set.of(
             "id", "displayName", "workerBaseUrl", "fallbackWorkerBaseUrl", "codespaceName",
             "workerCodespaceId", "wakeMode", "priority", "enabled", "lastSelectedProfileId",
             "lastHealthAt", "lastRouteReady", "quotaResetEstimateUtc", "retentionExpiresAt",
-            "lastWorkerMessage", "isDefault", "createdAt", "updatedAt"
-        ),
-        "G2RayApiKey", Set.of(
+            "lastWorkerMessage", "isDefault", "createdAt", "updatedAt", "automaticPairing"
+        )),
+        Map.entry("model.G2RayApiKey", Set.of(
             "id", "accountId", "label", "kind", "encryptedValue", "enabled", "priority",
             "createdAt", "updatedAt", "lastUsedAt"
-        ),
-        "StoredG2RayProfile", Set.of(
+        )),
+        Map.entry("model.StoredG2RayProfile", Set.of(
             "id", "accountId", "displayName", "rawUri", "transport", "address", "port", "sni",
             "hostHeader", "path", "isDefault", "createdAt", "updatedAt", "lastDelayMs",
             "lastDelayTestedAt", "lastDelayP95Ms", "lastDelayJitterMs", "lastDelaySuccessfulSamples",
             "lastDelaySampleCount", "delayFailureCount", "lastDelayError", "lastDownloadBps",
             "lastUploadBps", "lastThroughputTestedAt", "lastThroughputError", "lastDelayNetworkKey",
-            "lastThroughputNetworkKey"
-        ),
-        "ActiveSelection", Set.of("accountId", "profileId", "apiKeyId"),
-        "WorkerControlPlane", Set.of(
+            "lastThroughputNetworkKey", "lastEdgeMs", "lastWarmMs"
+        )),
+        Map.entry("model.ActiveSelection", Set.of("accountId", "profileId", "apiKeyId")),
+        Map.entry("model.WorkerControlPlane", Set.of(
             "workerBaseUrl", "fallbackWorkerBaseUrl", "encryptedWakeSecret", "updatedAt"
-        ),
-        "CodespaceWakeMode", Set.of("AUTO", "WORKER", "GITHUB_DIRECT"),
-        "ApiKeyKind", Set.of("WORKER_WAKE_SECRET", "GITHUB_TOKEN"),
-        "Transport", Set.of("XHTTP", "WS")
+        )),
+        Map.entry("model.CodespaceWakeMode", Set.of("AUTO", "WORKER", "GITHUB_DIRECT")),
+        Map.entry("model.ApiKeyKind", Set.of("WORKER_WAKE_SECRET", "GITHUB_TOKEN")),
+        Map.entry("model.Transport", Set.of("XHTTP", "WS")),
+        Map.entry("model.VpnEngineMode", Set.of("Auto", "Hev", "XrayNative")),
+        // Written only by a backup or a move to another phone.
+        Map.entry("data.PortableSetup", Set.of(
+            "accounts", "keys", "profiles", "selection", "worker", "bindings", "settings"
+        )),
+        Map.entry("network.SyncBinding", Set.of("space", "port", "secret", "etag", "managedIds", "automatic")),
+        Map.entry("vpn.VpnSettingsSnapshot", Set.of(
+            "mode", "fastDnsEnabled", "ipv4OnlyEnabled", "dpiCompatibilityEnabled", "autoRouteOptimizationEnabled",
+            "seamlessFailoverEnabled", "routingPolicy", "diagnosticsEnabled", "standbyAccountId",
+            "localProxyEnabled", "localProxyPort", "exitRoute", "cloudflareReady"
+        )),
+        Map.entry("vpn.RoutingPolicy", Set.of(
+            "bypassIranianDomains", "bypassDomains", "excludedPackages", "customRulesEnabled", "customRules"
+        )),
+        Map.entry("vpn.RoutingRule", Set.of(
+            "action", "enabled", "remarks", "domains", "ip", "protocols", "network", "port"
+        )),
+        Map.entry("vpn.RoutingAction", Set.of("Direct", "Block", "Proxy")),
+        Map.entry("vpn.ExitRoute", Set.of("Codespace", "Cloudflare"))
     );
+    // Only their constants are looked up by name, so the class itself may get a short one.
+    private static final Set<String> RENAMED_FREELY = Set.of("vpn.ExitRoute");
 
     @InputFile
     @PathSensitive(PathSensitivity.NONE)
@@ -93,14 +114,14 @@ public abstract class VerifyPersistedJsonSchemaTask extends DefaultTask {
                 Matcher classMapping = CLASS_MAPPING.matcher(line);
                 if (classMapping.matches()) {
                     String original = classMapping.group(1);
-                    String simpleName = original.startsWith(MODEL_PACKAGE)
-                        ? original.substring(MODEL_PACKAGE.length()) : "";
+                    String simpleName = original.startsWith(APP_PACKAGE)
+                        ? original.substring(APP_PACKAGE.length()) : "";
                     currentSchema = SCHEMAS.containsKey(simpleName) ? simpleName : null;
                     if (currentSchema != null) {
                         if (!seenClasses.add(currentSchema)) {
                             problems.add("Duplicate mapping for " + original);
                         }
-                        if (!original.equals(classMapping.group(2))) {
+                        if (!original.equals(classMapping.group(2)) && !RENAMED_FREELY.contains(currentSchema)) {
                             problems.add(original + " was renamed to " + classMapping.group(2));
                         }
                         fields.putIfAbsent(currentSchema, new HashMap<>());
@@ -116,7 +137,7 @@ public abstract class VerifyPersistedJsonSchemaTask extends DefaultTask {
                     if (previous != null) {
                         problems.add("Duplicate field mapping for " + currentSchema + "." + original);
                     }
-                    if (!original.equals(renamed)) {
+                    if (!original.equals(renamed) && SCHEMAS.get(currentSchema).contains(original)) {
                         problems.add(currentSchema + "." + original + " was renamed to " + renamed);
                     }
                 }
@@ -142,8 +163,8 @@ public abstract class VerifyPersistedJsonSchemaTask extends DefaultTask {
                 if (line.isBlank() || line.stripLeading().startsWith("#")) continue;
                 if (!Character.isWhitespace(line.charAt(0))) {
                     String original = line.endsWith(":") ? line.substring(0, line.length() - 1) : line;
-                    String simpleName = original.startsWith(MODEL_PACKAGE)
-                        ? original.substring(MODEL_PACKAGE.length()) : "";
+                    String simpleName = original.startsWith(APP_PACKAGE)
+                        ? original.substring(APP_PACKAGE.length()) : "";
                     currentSchema = SCHEMAS.containsKey(simpleName) ? simpleName : null;
                     if (currentSchema != null && !line.endsWith(":")) {
                         problems.add(currentSchema + " was removed by R8");
@@ -160,7 +181,7 @@ public abstract class VerifyPersistedJsonSchemaTask extends DefaultTask {
         }
         for (Map.Entry<String, Set<String>> schema : new TreeMap<>(SCHEMAS).entrySet()) {
             if (!seenClasses.contains(schema.getKey())) {
-                problems.add("Missing persisted type " + MODEL_PACKAGE + schema.getKey());
+                problems.add("Missing persisted type " + APP_PACKAGE + schema.getKey());
                 continue;
             }
             Set<String> missingFields = new TreeSet<>(schema.getValue());

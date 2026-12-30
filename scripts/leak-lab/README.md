@@ -31,6 +31,7 @@ lab only.
 | `stops 5` | stops the VPN under traffic five times; the app's settings file must stay whole |
 | `boot 0`, `boot 1` | reboot with always-on VPN, without and with Android's blocking |
 | `evade` | a program asks for the network card itself |
+| `meta` | the browser behind "Check Meta AI": opens the page, is killed, crashes, and the VPN stops while it loads |
 
 Undo `boot` with `adb shell "settings delete secure always_on_vpn_app; settings put secure always_on_vpn_lockdown 0"` and a reboot.
 

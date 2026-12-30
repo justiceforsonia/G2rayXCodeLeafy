@@ -321,6 +321,7 @@ class CodespaceUpdaterTest {
         runCurrent()
         assertEquals(listOf("start", "update"), world.calls)
         world.updater.cancel()
+        assertFalse("the Codespace still has to be stopped", world.updater.start(listOf(world.target), recheck = false))
         advanceUntilIdle()
         assertEquals(listOf("start", "update", "stop"), world.calls)
         assertEquals(UpdateStep.Failed, world.status.step)

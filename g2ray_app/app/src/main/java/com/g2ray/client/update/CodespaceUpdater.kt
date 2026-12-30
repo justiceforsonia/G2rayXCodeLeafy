@@ -70,7 +70,8 @@ internal class CodespaceUpdater(
     /** @param recheck also look at Codespaces that were already found to run the newest version */
     @Synchronized
     fun start(targets: List<UpdateTarget>, recheck: Boolean): Boolean {
-        if (job?.isActive == true || targets.isEmpty()) return false
+        // A cancelled run may still be stopping the Codespaces that it started.
+        if (job?.isCompleted == false || targets.isEmpty()) return false
         val accounts = targets.distinctBy { it.codespace }
         _state.value = UpdateRun(running = true, accounts = accounts.associate {
             it.accountId to UpdateStatus(it.title, UpdateStep.Waiting, "Waiting")

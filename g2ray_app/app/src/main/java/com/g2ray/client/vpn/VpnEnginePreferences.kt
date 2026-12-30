@@ -118,6 +118,10 @@ class VpnEnginePreferences internal constructor(
         store.putString(PREF_CLOUDFLARE_READY, (getCloudflareReady() + codespace.lowercase()).joinToString(" "))
     }
 
+    internal fun removeCloudflareReady(codespace: String) = synchronized(store) {
+        store.putString(PREF_CLOUDFLARE_READY, (getCloudflareReady() - codespace.lowercase()).joinToString(" "))
+    }
+
     internal fun getStandbyAccountId(): String? =
         store.getString(PREF_STANDBY_ACCOUNT_ID, null)?.takeIf { it.isNotBlank() }
 

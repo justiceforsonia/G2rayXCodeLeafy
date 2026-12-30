@@ -130,3 +130,81 @@ changed. The idle limit is 89 minutes everywhere.
 App 1,150 of 1,150 and lint, server behaviour 237 of 237, static, hosting policy, exit location, app
 update, update script, Python and Worker suites passed. The new start test passed 40 times in a row.
 The core did not change. Nothing of this round was tried on a phone or against GitHub yet.
+
+# Third round, against 6a6697e
+
+Reviews of the exit address, the Meta AI check and WARP: a patch with 25 files and two sets of reports.
+Checked with the source of Xray v26.10.31 (the version on the server), a release build of the app, a
+separate engine on the real server, and tests that failed before each fix.
+
+## Right, now fixed
+
+| Claim | What was wrong | Fix |
+| --- | --- | --- |
+| WireGuard ignores `domainStrategy` | Worse than claimed. Asked for a **name**, WARP looked it up at an IPv6 address that the tunnel cannot reach. Tried on the server: 11 of 11 requests failed after 10 s, with the fix 15 of 15 answered in 50-90 ms (the first one in 0.5 s). Ordinary apps on the phone send addresses, so Meta AI worked; the local proxy sends names and did not. | `targetStrategy: UseIPv4` on the outbound: the server's own DNS answers |
+| Release builds cannot back up or move the setup | A shortened release build renamed the constants of `ExitRoute`; Moshi looks them up by name. The installed package is not shortened and was not affected. | A keep rule for every enum of the app, and the build check now covers all saved classes, not only `model` |
+| The Meta page can get past the VPN | The request filter does not see service workers, WebSockets and redirects. Android never blocks the VPN app itself. | The browser runs in its own process `:probe`, tied to the VPN's network before anything opens, as Android's own login page for public Wi-Fi does |
+| A browser crash ends the VPN | True: without a handler Android ends the whole process. | Same process split, plus the handler |
+| "New address" restarts a server without asking | With Cloudflare chosen under one account, another account's server without WARP was restarted at once. | The card asks whenever a restart will really happen |
+| An unclear status leads to a restart | A lost answer counted as "no Cloudflare". | Only a clear "off" or a server that is too old does; the search also stops if another Codespace becomes active |
+| One device deletes the answer another one waits for | Every command removed all earlier results. | Only those older than 10 minutes |
+| The old registration ends too early | It was removed at Cloudflare before the engine had changed to the new one. | Removed afterwards. Whether the engine takes the new config is tested first, on a copy, so the app hears "too old" |
+| A trial engine can stay behind | If the command was cut off, it kept running with the key, and held the lock of all later commands. | It ends with the command, its folder is deleted, and it no longer gets the lock |
+| A missing client ID is accepted | The word `null` is valid base64 for three wrong numbers. | Refused, like impossible addresses, ports and keys |
+| WARP can offer another country | Possible, it was only shown. | An address in another country than the server's own is refused and nothing changes |
+| A start that GitHub drops is never repeated | An early start held back the next one for the whole recovery, not for 10 s. | It is sent again after 10 s |
+| A cancel right before the start is taken for a lost answer | The app would then stop the server. | Checked directly before the request |
+| A suspended account hides updates | Only the first saved token was asked for the publisher's version. | Every token is tried |
+| Updates or searches can overlap after a cancel | A cancelled run still stops servers. | A new one waits until the old one has ended |
+| The pairing token could go to a corrected name | The account can be edited while GitHub answers. | It goes only to the name that GitHub confirmed |
+| Leak check mixes two connections | Possible if the server changes during the check. | "The connection changed during the check. Try again." An old result disappears with the server it was about |
+| Keys in diagnoses | No report contains them today. | They would be blacked out now |
+| The filtered lock test uses the wrong process number | True, only in the test. | Corrected |
+
+## Wrong
+
+- **`sockopt.domainStrategy` uses the system's DNS.** It asks Xray's own DNS (`LookupForIP`).
+- **A background Bash child can enter under its parent's lock.** No background job of the script asks for
+  that lock. The proposed rule ties it to one process number and would shut out foreground subshells.
+- **The update service cannot start in the background.** The VPN's foreground service runs in the same process.
+- **A search result can be shown for the wrong address.** The next step replaces that line at once.
+- **Valid keys can lock themselves out of the config server.** They are checked before the limit.
+- **"Four commits pushed" is false.** It is right from 5c65a79; six counts from an earlier one.
+
+## Would have made things worse
+
+- **Leak check bound to the VPN.** Rejected for the third time: it must behave like an ordinary app, or a
+  routing fault stays hidden.
+- **Recognising Meta's refusal by its English text.** The page follows the language of the phone. The mark
+  `ECTO_GEO_REFUSAL` does not. A bare `isAllowed:false` no longer counts, that part was right.
+- **Every address outside the US is a failure.** The project also serves people with other servers.
+- **Never stopping a server whose start went unanswered.** It would use up free hours.
+
+## Better ways that were considered
+
+- Swapping WARP through Xray's API instead of a restart: saves 2-5 s, but opens a control port in the engine.
+- Asking Meta from the server: Meta answers only real browsers, curl always gets a 403.
+- Dropping the second process that holds the VPN interface: blocking was switched off by hand twice, and
+  then only this process keeps the real address hidden after a crash.
+- A US server of one's own would end the changing addresses and the 89 minutes. It costs money every month.
+
+## Right, but left alone
+
+- After "forget public access", a resume starts the local service again. Public access stays off (tested).
+- Tiny races in the core, only after minutes of silence and no worse than upstream Xray.
+- OkHttp 4.10 to 4.12: no fault of ours is fixed by it.
+
+## Tests of this round
+
+- App: 1,175 of 1,175 and lint. With the old code put back, exactly the 9 cases with new checks failed.
+- Release build with R8: `Codespace` and `Cloudflare` keep their names, the wider build check passes, 44 of 44
+  tests of the build logic.
+- Server: behaviour 241 of 241 (the WARP cases again after the last change), static 67, hosting policy 11, exit
+  location 10, Python 71, Worker. The WARP, lock and update cases also passed on the Codespace's own
+  Linux, in a temporary folder. The old server code fails the three WARP cases.
+- Emulator with Android 16 and packets recorded: the real Meta page was read and its refusal recognised
+  (the PC left through Australia that night). Browser process killed: "no clear answer", VPN still
+  connected. Browser crashed: the same. VPN stopped while the page loaded, twice: the check ended within
+  0.1 s, no packet for Meta outside the VPN, and the browser process was gone.
+- Not tried: this version on a phone, and the real Meta page with "accepted" in this version (only sample
+  pages in the real browser component; the line was too slow for the detour through the server).

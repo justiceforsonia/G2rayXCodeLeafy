@@ -90,9 +90,13 @@ internal class ExitManager(
 
     fun needsSetup(): Boolean = target()?.codespace?.lowercase()?.let { it !in preferences.getCloudflareReady() } ?: true
 
+    /** The choice counts for every account, but not every account's server is set up for Cloudflare. */
+    fun newAddressRestartsServer(): Boolean = savedRoute() != ExitRoute.Cloudflare || needsSetup()
+
     @Synchronized
     private fun run(work: suspend () -> Unit) {
-        if (job?.isActive == true) return
+        // A cancelled one still has to end.
+        if (job?.isCompleted == false) return
         _state.update { it.copy(busy = true, message = "") }
         job = scope.launch {
             try {
@@ -113,11 +117,12 @@ internal class ExitManager(
     @Synchronized
     fun cancel() { job?.cancel() }
 
-    /** Only looks, so the last result stays on the screen. */
+    /** Only looks, so the last result stays on the screen while it is still about the same address. */
     fun refresh() {
         scope.launch {
             val seen = readAddress()
-            _state.update { if (it.busy) it else it.copy(seen = seen, route = savedRoute()) }
+            _state.update { if (it.busy) it else it.copy(seen = seen, route = savedRoute(),
+                message = if (seen != null && it.seen != null && seen.ip != it.seen.ip) "" else it.message) }
         }
     }
 
@@ -156,6 +161,7 @@ internal class ExitManager(
     /** Restarts are slow and count as activity on the GitHub account, so there are only a few of them. */
     fun findForMetaAi() = run {
         var cloudflare = false
+        val server = target()
         for (attempt in 0..MAX_CHANGES) {
             say("Opening meta.ai")
             var answer = askMetaAi()
@@ -164,25 +170,39 @@ internal class ExitManager(
             if (attempt == MAX_CHANGES) break
             if (attempt == 0) {
                 say("Meta AI refuses this address. Asking the server")
-                cloudflare = opensMetaAiThroughCloudflare(requireTarget())
+                cloudflare = opensMetaAiThroughCloudflare(server ?: requireTarget())
             }
+            // Nobody agreed to a restart of another server.
+            if (target()?.codespace != server?.codespace) throw Refused("Another Codespace is active now, so the search stopped.")
             changeAddress("Meta AI refuses this address. New address ${attempt + 1} of $MAX_CHANGES: ", cloudflare)
         }
         say("Meta AI refused $MAX_CHANGES new addresses as well. " +
             if (cloudflare) "Try again later." else "Set up Cloudflare instead: it does not depend on luck.")
     }
 
-    /** Once it is set up, also by another device, the server does so whatever is chosen here. A restart would not help. */
+    /**
+     * Once it is set up, also by another device, the server does so whatever is chosen here. A restart would not
+     * help then, also not while Cloudflare is "unreachable" or still "waiting" for the engine: asking for a new
+     * registration settles both or says why not.
+     */
     private suspend fun opensMetaAiThroughCloudflare(server: ExitTarget): Boolean {
-        val answer = remote.run(server.token, server.codespace, serverScript("status", newId()), COMMAND_LIMIT_SECONDS) {}
-            .values["warp"] ?: return !needsSetup()
-        if (answer == "ready") preferences.addCloudflareReady(server.codespace)
-        return answer == "ready"
+        val reply = remote.run(server.token, server.codespace, serverScript("status", newId()), COMMAND_LIMIT_SECONDS) {}
+        val answer = reply.values["warp"] ?: return when {
+            !needsSetup() -> true
+            reply.exitCode == TOO_OLD -> false
+            // Two minutes without Internet need a better reason than a lost answer.
+            else -> throw Refused(reply.values["error"]?.let { "$it." } ?: reply.error ?: "The server did not answer.")
+        }
+        when (answer) {
+            "ready" -> preferences.addCloudflareReady(server.codespace)
+            "off" -> preferences.removeCloudflareReady(server.codespace)
+        }
+        return answer != "off"
     }
 
     private suspend fun changeAddress(
         prefix: String = "",
-        cloudflare: Boolean = savedRoute() == ExitRoute.Cloudflare && !needsSetup()
+        cloudflare: Boolean = !newAddressRestartsServer()
     ) {
         val server = requireTarget()
         val before = readAddress()
@@ -225,7 +245,7 @@ internal class ExitManager(
             result.values["error"]?.let { throw Refused("$it.") }
             if (result.values["restarting"] == "yes") return pause(RESTART_MS)
             if (result.values["warp"] == "ready") return
-            if (result.exitCode == 2) throw Refused("The server is too old for this. Update it first: Settings, Update all Codespaces.")
+            if (result.exitCode == TOO_OLD) throw Refused("The server is too old for this. Update it first: Settings, Update all Codespaces.")
             error = result.error ?: error
             if (result.httpCode in 400..499) break
             pause(attempt * 3_000L)
@@ -237,6 +257,7 @@ internal class ExitManager(
         const val MAX_CHANGES = 3
         private const val RETURN_LIMIT_MS = 240_000L
         private const val RESTART_MS = 5_000L
+        private const val TOO_OLD = 2
         // Connecting takes about 20 seconds, the command itself less than 10.
         private const val COMMAND_LIMIT_SECONDS = 60
 
@@ -260,7 +281,8 @@ internal class ExitManager(
                 out=data/warp-command.$id
                 if [ ! -e "${'$'}out" ] && [ ! -e "${'$'}out.done" ]; then
                     umask 077
-                    rm -f data/warp-command.*
+                    # Newer ones can belong to another device.
+                    find data -maxdepth 1 -name 'warp-command.*' -mmin +10 -delete
                     : > "${'$'}out"
                     setsid nohup bash -c 'bash g2ray.sh --warp $action > "${'$'}1" 2>/dev/null </dev/null; echo "code=${'$'}?" >> "${'$'}1"; mv "${'$'}1" "${'$'}1.done"' _ "${'$'}out" >/dev/null 2>&1 </dev/null &
                 fi

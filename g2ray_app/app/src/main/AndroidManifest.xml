@@ -61,6 +61,10 @@
             android:exported="false"
             android:process=":keeper" />
         <service
+            android:name=".vpn.MetaAiProbe"
+            android:exported="false"
+            android:process=":probe" />
+        <service
             android:name=".vpn.G2RayVpnService"
             android:permission="android.permission.BIND_VPN_SERVICE"
             android:exported="false"

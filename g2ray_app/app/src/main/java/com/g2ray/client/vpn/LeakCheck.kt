@@ -68,10 +68,15 @@ internal object LeakCheck {
                 val ipv6 = async { trace(client, TRACE_IPV6) }
                 val call = async { answered { runInterruptible(block = ::stunAddress) } }
                 val telephony = context.getSystemService(TelephonyManager::class.java)
+                val answers = Triple(website.await(), ipv6.await(), call.await())
+                val now = VpnStateRepository.state.value
+                // Half of the answers would be about the old connection.
+                if (cm.activeNetwork != vpn || !now.tunnelVerified || now.activeProfileId != state.activeProfileId ||
+                    now.usingStandby != state.usingStandby) return@coroutineScope "The connection changed during the check. Try again."
                 report(LeakFindings(
-                    website = website.await(),
-                    ipv6 = ipv6.await(),
-                    callAddress = call.await(),
+                    website = answers.first,
+                    ipv6 = answers.second,
+                    callAddress = answers.third,
                     ownAddresses = ownAddresses(cm.getLinkProperties(vpn)?.interfaceName),
                     blocking = VpnStateRepository.state.value.blockConnectionsWithoutVpn,
                     policy = policy,

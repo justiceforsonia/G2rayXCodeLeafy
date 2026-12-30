@@ -52,6 +52,35 @@ class GitHubCodespacesApiTest {
     }
 
     @Test
+    fun aStartThatGitHubDroppedIsSentAgainDuringTheSameRecovery() = runTest {
+        var now = 0L
+        val api = FakeGitHubApi(
+            ArrayDeque(List(30) { Response.success(GitHubCodespaceResponse("demo", "Shutdown", false)) }),
+            ArrayDeque(List(2) { Response.success(GitHubCodespaceResponse("demo", "Starting", true)) })
+        )
+        val github = GitHubCodespaceCoordinator(api, nowMs = { now }, sleep = { now += it })
+        github.ensureAvailable("demo", "token", maxAttempts = 1)
+        assertEquals("The recovery waits for this one", 0L, now)
+        val sentAt = mutableListOf<Long>()
+        github.ensureAvailable("demo", "token", maxWaitMs = 25_000L, mayStart = { sentAt += now; true })
+        assertEquals(2, api.startCalls)
+        assertTrue("sent at $sentAt", sentAt.single() in 10_000L..12_000L)
+    }
+
+    @Test
+    fun aCancelBeforeTheStartIsNoStart() = runTest {
+        var lost = 0
+        val api = FakeGitHubApi(ArrayDeque(listOf(Response.success(GitHubCodespaceResponse("demo", "Shutdown", false)))))
+        val job = launch {
+            GitHubCodespaceCoordinator(api, nowMs = { 0L }, sleep = {}).ensureAvailable("demo", "token",
+                mayStart = { kotlinx.coroutines.currentCoroutineContext().cancel(); true }, onStartAnswerLost = { lost++ })
+        }
+        job.join()
+        assertEquals("Whoever is told so stops the Codespace", 0, lost)
+        assertEquals(0, api.startCalls)
+    }
+
+    @Test
     fun aCodespaceThatRanMeanwhileIsStartedAgain() = runTest {
         var elapsed = 0L
         val api = FakeGitHubApi(
