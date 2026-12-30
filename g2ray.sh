@@ -998,7 +998,8 @@ sweep_stale_temp_files() {
            -o -name 'route_cooldown.??????' \
            -o -name 'route_stats.??????' \
            -o -name 'dns-resolve.??????' \
-           -o -name 'support-bundle.??????' \) \
+           -o -name 'support-bundle.??????' \
+           -o -name 'warp.json.new.*' \) \
         -mmin +10 -exec rm -rf -- {} + 2>/dev/null || true
 }
 
@@ -3495,15 +3496,19 @@ WARP_ENDPOINTS="${G2RAY_WARP_ENDPOINTS:-162.159.192.1:2408 162.159.193.10:2408 1
 
 warp_identity_valid() {
     [[ -f "${1:-$WARP_FILE}" ]] && jq -e '
-        (.secretKey | type == "string" and length == 44) and (.publicKey | type == "string" and length == 44) and
-        (.address | type == "string" and test("^[0-9]{1,3}([.][0-9]{1,3}){3}$")) and
-        (.reserved | type == "array" and length == 3 and all(type == "number")) and
-        (.endpoint | type == "string" and test("^[0-9.]+:[0-9]+$"))' "${1:-$WARP_FILE}" >/dev/null 2>&1
+        def key: type == "string" and test("^[A-Za-z0-9+/]{43}=$");
+        def ip: test("^[0-9]{1,3}([.][0-9]{1,3}){3}$") and all(split(".")[]; tonumber <= 255);
+        (.secretKey | key) and (.publicKey | key) and (.address | type == "string" and ip) and
+        (.reserved | type == "array" and length == 3 and all(type == "number" and . >= 0 and . <= 255 and floor == .)) and
+        (.endpoint | type == "string" and test("^[0-9.]+:[0-9]{1,5}$") and (split(":") | (.[0] | ip) and
+            (.[1] | tonumber | . >= 1 and . <= 65535)))' "${1:-$WARP_FILE}" >/dev/null 2>&1
 }
 
+# "targetStrategy" looks names up with this server's own DNS. Without it WireGuard asks a resolver
+# at the far end of WARP, and its own setting "domainStrategy" has no effect any more.
 warp_outbound_json() {
-    jq -c '{tag:"warp", protocol:"wireguard", settings:{
-        secretKey, address:[.address + "/32"], reserved, mtu:1280, noKernelTun:true, domainStrategy:"ForceIPv4",
+    jq -c '{tag:"warp", protocol:"wireguard", targetStrategy:"UseIPv4", settings:{
+        secretKey, address:[.address + "/32"], reserved, mtu:1280, noKernelTun:true,
         peers:[{publicKey, endpoint, allowedIPs:["0.0.0.0/0"], keepAlive:25}]}}' "$1"
 }
 
@@ -3562,7 +3567,8 @@ warp_register() {
         curl -fsS -m 20 -H 'Content-Type: application/json' -H 'CF-Client-Version: a-6.30-3596' \
             -A 'okhttp/3.12.1' --data-binary @- "$WARP_API" 2>/dev/null) || return 1
     local reserved
-    reserved=$(jq -r '(.result // .).config.client_id' <<< "$answer" 2>/dev/null | base64 -d 2>/dev/null |
+    # Without "// empty" a missing value would be the word "null", which is valid base64.
+    reserved=$(jq -r '(.result // .).config.client_id // empty' <<< "$answer" 2>/dev/null | base64 -d 2>/dev/null |
         od -An -v -tu1 | jq -Rsc '[scan("[0-9]+") | tonumber]') || return 1
     ( umask 077; jq --arg secret "$secret" --argjson reserved "$reserved" --arg endpoint "${WARP_ENDPOINTS%% *}" '(.result // .) | {
         secretKey:$secret, publicKey:.config.peers[0].public_key, address:.config.interface.addresses.v4,
@@ -3570,9 +3576,10 @@ warp_register() {
     warp_identity_valid "$target"
 }
 
+# Takes the identity itself: its file may already hold the next one.
 warp_unregister() {
     local id token
-    id=$(jq -r '.id // empty' "$1" 2>/dev/null) && token=$(jq -r '.token // empty' "$1" 2>/dev/null) || return 0
+    id=$(jq -r '.id // empty' <<< "$1" 2>/dev/null) && token=$(jq -r '.token // empty' <<< "$1" 2>/dev/null) || return 0
     [[ "$id" =~ ^[A-Za-z0-9.-]+$ && "$token" =~ ^[A-Za-z0-9-]+$ ]] || return 0
     printf 'header = "Authorization: Bearer %s"\n' "$token" |
         curl -fsS -m 10 -o /dev/null -X DELETE -H 'CF-Client-Version: a-6.30-3596' -A 'okhttp/3.12.1' \
@@ -3581,37 +3588,60 @@ warp_unregister() {
 
 # Tries the identity in an engine of its own, so the running one is not touched.
 # Prints "address country" and keeps the first Cloudflare entrance that works.
-warp_try() {
-    local file="$1" dir port endpoint pid trace result="" known
+warp_try() (
+    file="$1" dir="" pid="" result=""
+    # However this ends: no key and no engine may stay behind.
+    trap '[[ -z "$pid" ]] || kill "$pid" 2>/dev/null; [[ -z "$dir" ]] || rm -rf -- "$dir"' EXIT
     known=$(jq -r '.endpoint' "$file") || return 1
     dir=$(mktemp -d "${TMPDIR:-/tmp}/g2ray-warp.XXXXXX") || return 1
-    for endpoint in "$known" $WARP_ENDPOINTS; do
+    for endpoint in $(printf '%s\n' "$known" $WARP_ENDPOINTS | awk '!seen[$0]++'); do
         port=$(( 20000 + RANDOM % 10000 ))
         jq --arg endpoint "$endpoint" '.endpoint = $endpoint' "$file" > "$dir/identity.json" || break
         ( umask 077; jq -n --argjson warp "$(warp_outbound_json "$dir/identity.json")" --argjson port "$port" '{
             log:{loglevel:"none"}, inbounds:[{listen:"127.0.0.1", port:$port, protocol:"socks"}], outbounds:[$warp]}' > "$dir/config.json" ) || break
-        "$XRAY_BIN" run -c "$dir/config.json" >/dev/null 2>&1 &
+        # 9 is the lock of the caller. A leftover engine must not hold it.
+        "$XRAY_BIN" run -c "$dir/config.json" >/dev/null 2>&1 9>&- &
         pid=$!
         trace=$(curl -fsS -m 8 --retry 4 --retry-delay 1 --retry-connrefused --socks5-hostname "127.0.0.1:$port" \
             https://1.1.1.1/cdn-cgi/trace 2>/dev/null) || trace=""
         kill "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
+        pid=""
         if grep -qx 'warp=on' <<< "$trace"; then
             result="$(sed -n 's/^ip=//p' <<< "$trace") $(sed -n 's/^loc=//p' <<< "$trace")"
-            ( umask 077; cat "$dir/identity.json" > "$file" )
+            [[ "$endpoint" == "$known" ]] || _atomic_write "$file" "$(cat "$dir/identity.json")" || return 1
             break
         fi
     done
-    rm -f "$dir/identity.json" "$dir/config.json"; rmdir "$dir" 2>/dev/null || true
     [[ "$result" =~ ^[0-9.]+\ [A-Z]{2}$ ]] || return 1
     printf '%s\n' "$result"
+)
+
+# Whether the config already has exactly this identity.
+warp_in_config() {
+    jq -e --argjson warp "$(warp_outbound_json "$WARP_FILE")" 'any(.outbounds[]?; . == $warp) and
+        any(.routing.rules[]?; .vlessRoute == "1" and .outboundTag == "direct")' "$CONFIG_FILE" >/dev/null 2>&1
+}
+
+# Shows on a copy whether this server's Xray takes it, while the old engine still runs undisturbed.
+warp_fits() {
+    local copy fits=1
+    copy=$(mktemp "${CONFIG_FILE}.warp.XXXXXX.json") || return 1
+    cp -- "$CONFIG_FILE" "$copy" && CONFIG_FILE="$copy" refresh_warp_exit && CONFIG_FILE="$copy" warp_in_config && fits=0
+    rm -f "$copy"
+    return "$fits"
+}
+
+# The country websites see without WARP. Empty if nobody answers.
+warp_own_country() {
+    curl -fsS -m 5 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | sed -nE 's/^loc=([A-Z]{2})$/\1/p'
 }
 
 warp_running() { jq -e 'any(.outbounds[]?; .tag == "warp")' "$CONFIG_FILE" >/dev/null 2>&1; }
 
 # The lines "word=value" are read by the app.
 warp_command() {
-    local action="$1" seen candidate
+    local action="$1" seen candidate="" old="" own
     command -v jq >/dev/null 2>&1 || { echo "error=jq is missing on the server"; return 1; }
     case "$action" in
         status)
@@ -3628,32 +3658,45 @@ warp_command() {
                     rm -f "$candidate"; echo "error=Cloudflare did not register this server"; return 1
                 fi
                 if ! seen=$(warp_try "$candidate"); then
-                    warp_unregister "$candidate"; rm -f "$candidate"
+                    warp_unregister "$(cat "$candidate")"; rm -f "$candidate"
                     echo "error=Cloudflare WARP does not answer from this server"; return 1
                 fi
-                [[ ! -f "$WARP_FILE" ]] || warp_unregister "$WARP_FILE"
+                # Nobody who asks for another address wants another country.
+                own=$(warp_own_country) || own=""
+                if [[ -n "$own" && "${seen#* }" != "$own" ]]; then
+                    warp_unregister "$(cat "$candidate")"; rm -f "$candidate"
+                    echo "error=Cloudflare offered an address in ${seen#* } instead of ${own}. Nothing was changed"; return 1
+                fi
+            fi
+            if ! WARP_FILE="${candidate:-$WARP_FILE}" warp_fits; then
+                [[ -z "$candidate" ]] || { warp_unregister "$(cat "$candidate")"; rm -f "$candidate"; }
+                echo "error=This server's Xray is too old. Update the Codespace first"; return 1
+            fi
+            if [[ -n "$candidate" ]]; then
+                old=$(cat "$WARP_FILE" 2>/dev/null || true)
                 mv -f "$candidate" "$WARP_FILE" || return 1
                 chmod 600 "$WARP_FILE" 2>/dev/null || true
             fi
             log_event INFO "warp_exit ${action} country=${seen#* }"
             # Only a changed identity needs a new engine; this interrupts connections for a moment.
-            if ! jq -e --argjson warp "$(warp_outbound_json "$WARP_FILE")" 'any(.outbounds[]?; . == $warp) and
-                    any(.routing.rules[]?; .vlessRoute == "1" and .outboundTag == "direct")' "$CONFIG_FILE" >/dev/null 2>&1; then
+            if ! warp_in_config; then
                 # The app may be connected through this engine: tell it before the line goes dead.
                 echo "restarting=yes"
                 sleep "${G2RAY_WARP_ANSWER_SEC:-2}"
                 start_xray >/dev/null 2>&1 && wait_for_port >/dev/null 2>&1 || { echo "error=The server did not restart"; return 1; }
             fi
-            warp_running || { echo "error=This server's Xray is too old. Update the Codespace first"; return 1; }
+            # Only now does nothing use it any more.
+            [[ -z "$old" ]] || warp_unregister "$old"
             printf 'warp=ready\naddress=%s\ncountry=%s\n' "${seen% *}" "${seen#* }" ;;
         disable)
             if [[ -f "$WARP_FILE" ]]; then
-                warp_unregister "$WARP_FILE"
+                old=$(cat "$WARP_FILE" 2>/dev/null || true)
                 rm -f "$WARP_FILE" || return 1
             fi
             if warp_running; then
                 start_xray >/dev/null 2>&1 && wait_for_port >/dev/null 2>&1 || { echo "error=The server did not restart"; return 1; }
             fi
+            [[ -z "$old" ]] || warp_unregister "$old"
             log_event INFO "warp_exit disable"
             echo "warp=off" ;;
         *) return 2 ;;
@@ -6643,6 +6686,7 @@ redact_sensitive_text() {
         -e "s#(\"?token\"?[[:space:]]*:[[:space:]]*\"?)[^\"'[:space:],}]+#\\1<token-redacted>#Ig" \
         -e "s#(\"?WAKE_SECRET\"?[[:space:]]*[:=][[:space:]]*\"?)[^\"'[:space:],}]+#\\1<wake-secret-redacted>#Ig" \
         -e "s#(\"?wake_secret\"?[[:space:]]*[:=][[:space:]]*\"?)[^\"'[:space:],}]+#\\1<wake-secret-redacted>#Ig" \
+        -e "s#(\"?(secret|private) ?key\"?[[:space:]]*[:=][[:space:]]*\"?)[^\"'[:space:],}]+#\\1<key-redacted>#Ig" \
         -e 's#github_pat_[A-Za-z0-9_]+#github_pat_<redacted>#g' \
         -e 's#gh[pousr]_[A-Za-z0-9_]+#gh_<redacted>#g' \
         -e 's#[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}#<uuid-redacted>#g' \

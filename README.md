@@ -96,6 +96,8 @@ bash ./g2ray.sh --warp disable   # remove the registration and the exit
   `0001` into the third group of the user ID, which Xray offers to the routing rules as
   `vlessRoute`. Other clients can use a link changed in the same way.
 - If WARP stops answering, the server uses its own address again within about a minute.
+- Website names are looked up by the server itself, not at the far end of WARP. A server set
+  up before 2026-12-31 takes this over at the next start of its engine.
 - The key is kept in `data/warp.json`, which Git ignores.
 
 ## Hosting Boundary

@@ -325,19 +325,43 @@ test_warp_command_keeps_the_working_identity_until_a_new_one_answers() (
     wait_for_port() { return 0; }
     warp_register() { write_test_warp_identity; jq '.id="t.device-2"' "$WARP_FILE" > "$1.x"; jq '.id="t.device-1"' "$WARP_FILE" > "$WARP_FILE.x"
         mv "$1.x" "$1"; mv "$WARP_FILE.x" "$WARP_FILE"; }
-    warp_unregister() { jq -r .id "$1" >> "$removed"; }
+    warp_own_country() { echo US; }
+    warp_unregister() { printf '%s %s\n' "$(jq -r .id <<< "$1")" "$([[ -e "$started" ]] && echo after || echo before)" >> "$removed"; }
 
     warp_try() { return 1; }
     write_test_warp_identity
     if output=$(warp_command renew); then fail 'an identity that does not answer was accepted'; fi
     [[ "$output" == 'error=Cloudflare WARP does not answer from this server' ]] || fail "unclear answer: $output"
     [[ "$(jq -r .id "$WARP_FILE")" == t.device-1 && ! -e "$started" ]] || fail 'a failed renewal touched the running exit'
-    [[ "$(cat "$removed")" == t.device-2 ]] || fail 'the unused registration was left at Cloudflare'
+    [[ "$(cat "$removed")" == 't.device-2 before' ]] || fail 'the unused registration was left at Cloudflare'
 
     warp_try() { printf '104.28.0.9 US\n'; }
+    # Another country than the server's own.
+    rm -f "$removed"
+    warp_own_country() { echo DE; }
+    if output=$(warp_command renew); then fail 'an address in another country was accepted'; fi
+    [[ "$output" == 'error=Cloudflare offered an address in US instead of DE. Nothing was changed' ]] || fail "unclear answer: $output"
+    [[ "$(jq -r .id "$WARP_FILE")" == t.device-1 && ! -e "$started" && "$(cat "$removed")" == 't.device-2 before' ]] ||
+        fail 'an address in another country touched the running exit'
+    warp_own_country() { return 1; } # Nobody to ask is no reason to refuse.
+
+    # An engine that does not know WARP: the app must hear it, so before "restarting=yes" ends its wait.
+    rm -f "$removed"
+    cp "$CONFIG_FILE" "$TMP_ROOT/untouched.json"
+    xray_validate_config_file() { return 1; }
+    if output=$(warp_command renew); then fail 'a refused config was accepted'; fi
+    [[ "$output" == "error=This server's Xray is too old. Update the Codespace first" ]] || fail "unclear answer: $output"
+    [[ "$(jq -r .id "$WARP_FILE")" == t.device-1 && ! -e "$started" && "$(cat "$removed")" == 't.device-2 before' ]] ||
+        fail 'a refused config touched the running exit'
+    cmp -s "$CONFIG_FILE" "$TMP_ROOT/untouched.json" || fail 'the check changed the real config'
+    ! compgen -G "$CONFIG_FILE.warp*" >/dev/null && ! compgen -G "$WARP_FILE.*" >/dev/null || fail 'a file with a key was left behind'
+    xray_validate_config_file() { return 0; }
+
+    rm -f "$removed"
     output=$(warp_command renew) || fail 'renewal failed'
     [[ "$output" == $'restarting=yes\nwarp=ready\naddress=104.28.0.9\ncountry=US' && -e "$started" ]] || fail "unexpected answer: $output"
     [[ "$(jq -r .id "$WARP_FILE")" == t.device-2 ]] || fail 'the new identity was not kept'
+    [[ "$(cat "$removed")" == 't.device-1 after' ]] || fail 'the old identity ended while the engine still used it'
     rm -f "$started"
     output=$(warp_command enable) || fail 'enable failed'
     [[ "$output" == warp=ready* && ! -e "$started" ]] || fail 'enable restarted a server that was ready'
@@ -346,6 +370,76 @@ test_warp_command_keeps_the_working_identity_until_a_new_one_answers() (
     ! warp_running || fail 'the config still has the WARP exit'
     [[ "$(warp_command status)" == warp=off ]] || fail 'status does not say that WARP is off'
     pass 'the WARP command keeps a working identity until a new one answers'
+)
+
+test_warp_registration_accepts_only_complete_identities() (
+    reset_runtime_paths
+    XRAY_BIN=fake_xray
+    base64() { tr -d '\r' | command base64 "$@"; } # jq for Windows ends its lines with \r
+    fake_xray() { printf 'PrivateKey: %s=\nPassword (PublicKey): %s=\n' "$(printf 'A%.0s' {1..43})" "$(printf 'B%.0s' {1..43})"; }
+    local client_id address change target="$TMP_ROOT/registered.json"
+    curl() {
+        cat >/dev/null
+        jq -nc --argjson client "$client_id" --arg address "$address" '{id:"t.device", token:"tok", config:{client_id:$client,
+            peers:[{public_key:("C" * 43 + "=")}], interface:{addresses:{v4:$address}}}}'
+    }
+    client_id='"AQID"' address=172.16.0.2
+    warp_register "$target" || fail 'a complete registration was refused'
+    [[ "$(jq -c .reserved "$target" | tr -d '\r')" == '[1,2,3]' ]] || fail 'the client ID was read wrongly'
+    # The word "null" is valid base64 for three wrong numbers, and WARP would never answer.
+    client_id=null
+    if warp_register "$target"; then fail 'a registration without a client ID was accepted'; fi
+    client_id='"AQID"' address=999.16.0.2
+    if warp_register "$target"; then fail 'an impossible address was accepted'; fi
+    write_test_warp_identity
+    warp_identity_valid || fail 'a valid identity was refused'
+    for change in '.reserved=[1,2,300]' '.reserved=[1,2,3.5]' '.secretKey="A B"' '.endpoint="162.159.192.1:99999"' '.endpoint="1.2:80"'; do
+        jq "$change" "$WARP_FILE" > "$TMP_ROOT/bad.json"
+        if warp_identity_valid "$TMP_ROOT/bad.json"; then fail "accepted: $change"; fi
+    done
+    warp_outbound_json "$WARP_FILE" | jq -e '.targetStrategy == "UseIPv4" and (.settings | has("domainStrategy") | not)' >/dev/null ||
+        fail 'names would be looked up inside WARP, where no resolver answers'
+    [[ "$(jq . "$WARP_FILE" | redact_sensitive_text)" != *AAAA* ]] || fail 'a diagnosis would show the private key'
+    pass 'only a complete WARP identity is accepted'
+)
+
+test_warp_trial_leaves_no_engine_no_key_and_no_lock() (
+    reset_runtime_paths
+    write_test_warp_identity
+    local TMPDIR="$TMP_ROOT/warp-trial" log="$TMP_ROOT/warp-trial.log" seen trial engine _i
+    mkdir -p "$TMPDIR"; rm -f "$log"
+    XRAY_BIN="$TMP_ROOT/bin/fake-xray"
+    cat > "$XRAY_BIN" <<SH
+#!/usr/bin/env bash
+if { : >&9; } 2>/dev/null; then held=held; else held=free; fi
+printf '%s %s %s %s\n' "\$\$" "\$PPID" "\$held" "\$(sed -n 's/.*"endpoint": *"\([^"]*\)".*/\1/p' "\$3")" >> "$log"
+exec sleep 30
+SH
+    chmod +x "$XRAY_BIN"
+    WARP_ENDPOINTS='162.159.192.1:2408 162.159.193.10:2408'
+    # Answers only through the second entrance.
+    curl() {
+        while [[ ! -s "$log" || "$(tail -n 1 "$log")" == "$(cat "$log.last" 2>/dev/null)" ]]; do sleep 0.1; done
+        tail -n 1 "$log" > "$log.last"
+        grep -q '193[.]10' "$log.last" || return 1
+        printf 'ip=104.28.0.9\nloc=US\nwarp=on\n'
+    }
+    seen=$(warp_try "$WARP_FILE" 9>"$TMP_ROOT/warp-trial.lock") || fail 'the second entrance was not tried'
+    [[ "$seen" == '104.28.0.9 US' && "$(jq -r .endpoint "$WARP_FILE" | tr -d '\r')" == 162.159.193.10:2408 ]] || fail "unexpected result: $seen"
+    [[ "$(wc -l < "$log")" -eq 2 ]] || fail 'an entrance was tried twice'
+    ! grep -q ' held ' "$log" || fail 'the trial engine holds the lock of the command'
+
+    # Cut off in the middle, as by a lost connection.
+    rm -f "$log"
+    curl() { while [[ ! -s "$log" ]]; do sleep 0.1; done; : > "$log.asked"; command sleep 3; return 1; }
+    warp_try "$WARP_FILE" >/dev/null 2>&1 &
+    for _i in {1..100}; do [[ -e "$log.asked" ]] && break; sleep 0.1; done
+    read -r engine trial _i < "$log"
+    kill -TERM "$trial"; wait || true
+    for _i in {1..50}; do kill -0 "$engine" 2>/dev/null || break; sleep 0.1; done
+    if kill -0 "$engine" 2>/dev/null; then kill "$engine"; fail 'the trial engine survived'; fi
+    [[ -z "$(ls -A "$TMPDIR")" ]] || fail 'the key of the trial was left behind'
+    pass 'a WARP trial leaves no engine, no key and no lock behind'
 )
 
 test_probe_variation_tracks_successes_and_preserves_legacy_rows() {
@@ -976,7 +1070,8 @@ test_runtime_lock_serializes_operations_and_allows_reentry() {
 
     rm -rf "$RUNTIME_LOCK_DIR"
     mkdir -p "$RUNTIME_LOCK_DIR"
-    printf '%s\n' "$$" > "$RUNTIME_LOCK_DIR/pid"
+    # Parts of this file also run in subshells, where $$ is not the shell that holds the lock.
+    printf '%s\n' "${BASHPID:-$$}" > "$RUNTIME_LOCK_DIR/pid"
     with_runtime_lock runtime_lock_probe || fail "runtime lock did not clean up stale same-process lock"
     grep -Fxq 'ran' "$ran_file" || fail "runtime operation did not run after stale same-process lock cleanup"
     [[ ! -d "$RUNTIME_LOCK_DIR" ]] || fail "runtime lock was not released after successful command"
@@ -1005,9 +1100,10 @@ test_runtime_lock_serializes_operations_and_allows_reentry() {
     [[ ! -d "$RUNTIME_LOCK_DIR" ]] || fail "runtime lock was not released after nested successful command"
 
     rm -rf "$RUNTIME_LOCK_DIR"
+    local lock_holder="${BASHPID:-$$}"
     runtime_lock_assert_held_and_fail() {
         [[ -d "$RUNTIME_LOCK_DIR" ]] || fail "runtime lock was not held while command ran"
-        [[ "$(cat "$RUNTIME_LOCK_DIR/pid" 2>/dev/null || true)" == "$$" ]] || fail "runtime lock owner was not current shell"
+        [[ "$(cat "$RUNTIME_LOCK_DIR/pid" 2>/dev/null || true)" == "$lock_holder" ]] || fail "runtime lock owner was not current shell"
         return 7
     }
     local rc=0
@@ -6354,6 +6450,8 @@ test_updater_success_stages_locally_and_preserves_permissions
 test_updater_refuses_downgrade_end_to_end
 test_warp_exit_is_added_once_removed_cleanly_and_never_blocks_a_start
 test_warp_command_keeps_the_working_identity_until_a_new_one_answers
+test_warp_registration_accepts_only_complete_identities
+test_warp_trial_leaves_no_engine_no_key_and_no_lock
 test_updater_rejects_failed_download_even_if_candidate_is_valid_bash
 test_updater_audits_failed_staging
 test_xhttp_upload_tuning_is_reversible_and_bundle_compatible
