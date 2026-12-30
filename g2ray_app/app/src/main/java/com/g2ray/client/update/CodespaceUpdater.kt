@@ -3,6 +3,7 @@ package com.g2ray.client.update
 import com.g2ray.client.data.SecureKeyValueStore
 import com.g2ray.client.network.GitHubCodespaceCoordinator
 import com.g2ray.client.network.GitHubCodespaceOutcome
+import com.g2ray.client.network.GitHubStartProvenance
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
@@ -127,7 +128,7 @@ internal class CodespaceUpdater(
         try {
             requireFree(target)
             working("Checking")
-            bringUp(target) { startedHere = true; working("Starting the Codespace") }
+            bringUp(target, { working("Starting the Codespace") }) { startedHere = true }
             // The start can take minutes, in which the user may have connected through it.
             requireFree(target)
             // From here on only the check at the end tells what it runs.
@@ -142,8 +143,11 @@ internal class CodespaceUpdater(
                     requireFree(target)
                     working("Restarting the Codespace")
                     if (!stopReliably(target)) throw Refused(NOT_RESTARTED)
+                    // It stops now. Whoever starts it before we do needs it, so only our own start counts again.
+                    val restoreStopped = startedHere
+                    startedHere = false
                     waitUntilStopping(target)
-                    bringUp(target) { }
+                    bringUp(target) { startedHere = restoreStopped }
                 }
             }
             working("Checking that the new server runs")
@@ -160,7 +164,7 @@ internal class CodespaceUpdater(
             report(target, UpdateStep.Failed, "Failed: ${error.message ?: error.javaClass.simpleName}")
         } finally {
             // It would use up the account's free hours for nothing.
-            if (startedHere && target.codespace !in inUse() && !withContext(NonCancellable) { stopReliably(target) }) {
+            if (startedHere && !busy(target) && !withContext(NonCancellable) { stopReliably(target) }) {
                 _state.value.accounts[target.accountId]?.let {
                     report(target, it.step, "${it.message} It may still be running, because GitHub did not confirm the stop.")
                 }
@@ -168,13 +172,16 @@ internal class CodespaceUpdater(
         }
     }
 
+    private fun busy(target: UpdateTarget) = inUse().any { it.equals(target.codespace, ignoreCase = true) }
+
     private fun requireFree(target: UpdateTarget) {
-        if (target.codespace in inUse()) throw Refused("In use by the VPN. Disconnect, then update it.")
+        if (busy(target)) throw Refused("In use by the VPN. Disconnect, then update it.")
     }
 
     private suspend fun stopReliably(target: UpdateTarget): Boolean = withTimeoutOrNull(45_000L) {
         repeat(STOP_ATTEMPTS) { attempt ->
             if (attempt > 0) sleep(3_000L)
+            if (busy(target)) return@withTimeoutOrNull false
             val accepted = try { stop(target.codespace, target.token) }
                 catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { false }
             if (accepted) return@withTimeoutOrNull true
@@ -182,14 +189,17 @@ internal class CodespaceUpdater(
         false
     } == true
 
-    private suspend fun bringUp(target: UpdateTarget, onStart: () -> Unit) {
+    private suspend fun bringUp(target: UpdateTarget, onRequest: () -> Unit = {}, onOurs: () -> Unit) {
         var attempt = 0
         var stopping = 0
         while (true) {
             attempt++
             val outcome = coordinator.ensureAvailable(
                 target.codespace, target.token, maxWaitMs = START_LIMIT_MS, maxAttempts = 400, requireExactIdentity = true,
-                mayStart = { onStart(); true }
+                mayStart = { requireFree(target); onRequest(); true },
+                onStartProvenance = { if (it == GitHubStartProvenance.START_SENT_ACKNOWLEDGED) onOurs() },
+                // Probably ours as well. Left running, it would use up free hours.
+                onStartAnswerLost = onOurs
             )
             when (outcome) {
                 is GitHubCodespaceOutcome.Ready -> return

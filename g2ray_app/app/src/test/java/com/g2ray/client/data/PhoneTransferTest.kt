@@ -182,6 +182,26 @@ class PhoneTransferTest {
         assertThrows(DirectTransfer.NothingFound::class.java) { DirectTransfer.receiveOnThisPhone(offer.code) }
     }
 
+    @Test fun othersInTheNetworkCannotUseUpTheTriesForTheShortCode() {
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO)
+        val here = java.util.concurrent.atomic.AtomicBoolean(false)
+        val sender = DirectSender(scope, { here.get() }) { listOf("192.168.43.1") }
+        try {
+            val offer = sender.open(populated())
+            repeat(6) { assertThrows(DirectTransfer.WrongCode::class.java) { DirectTransfer.receiveOnThisPhone(offer.code) } }
+            here.set(true)
+            assertEquals(2, DirectTransfer.receiveOnThisPhone(offer.code).accounts.size)
+        } finally { sender.close() }
+    }
+
+    @Test fun aStandbyWhoseAccountIsGoneDoesNotPreventACopy() {
+        populated()
+        com.g2ray.client.vpn.VpnEnginePreferences(store).setStandbyAccountId("gone")
+        val copy = repo.transferSnapshot()
+        copy.validate()
+        assertNull(copy.settings.standbyAccountId)
+    }
+
     @Test fun anotherPhoneUsesTheScannedLinkAndNeverPublicAddresses() = withSender { sender, _ ->
         val setup = populated()
         val link = requireNotNull(sender.open(setup).link)

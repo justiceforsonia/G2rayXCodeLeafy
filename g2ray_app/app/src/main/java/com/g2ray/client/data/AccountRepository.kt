@@ -236,7 +236,9 @@ class AccountRepository(private val store: SecureKeyValueStore) {
                 })
         }
         return PortableSetup(owners, _apiKeys.value, configs, _activeSelection.value,
-            _workerControlPlane.value, bindings, settings.copy(diagnosticsEnabled = false))
+            _workerControlPlane.value, bindings, settings.copy(diagnosticsEnabled = false,
+                // Its account may be gone, which must not prevent a copy of all the others.
+                standbyAccountId = settings.standbyAccountId?.takeIf { id -> owners.any { it.id == id } }))
     }
 
     /**

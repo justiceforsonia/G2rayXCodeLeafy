@@ -1396,10 +1396,10 @@ index 0000000..73345ad
 +}
 diff --git a/transport/internet/splithttp/g2ray_frozen.go b/transport/internet/splithttp/g2ray_frozen.go
 new file mode 100644
-index 0000000..29a3181
+index 0000000..b58f8d7
 --- /dev/null
 +++ b/transport/internet/splithttp/g2ray_frozen.go
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,156 @@
 +package splithttp
 +
 +import (
@@ -1517,7 +1517,10 @@ index 0000000..29a3181
 +	quiet := frozenQuiet.get()
 +	left := quiet - time.Since(w.since)
 +	if left <= 0 && !w.carrier.path.heardSince(w.since) {
-+		left = quiet // the whole connection is silent, which pathWatch decides
++		// The whole connection is silent, which pathWatch decides. It waits for nothing
++		// itself when the confirmation went over another connection.
++		w.carrier.path.suspect()
++		left = quiet
 +	}
 +	if left > 0 {
 +		w.timer = time.AfterFunc(left, func() { r.checkFrozen(w) })
@@ -1555,10 +1558,10 @@ index 0000000..29a3181
 +}
 diff --git a/transport/internet/splithttp/g2ray_late.go b/transport/internet/splithttp/g2ray_late.go
 new file mode 100644
-index 0000000..b47cbf0
+index 0000000..7617bc6
 --- /dev/null
 +++ b/transport/internet/splithttp/g2ray_late.go
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,278 @@
 +package splithttp
 +
 +import (
@@ -1783,9 +1786,13 @@ index 0000000..b47cbf0
 +// isSlowerThan asks both connections the same at the same time. If one of them ends
 +// meanwhile, the question must not open another one.
 +func (w *pathWatch) isSlowerThan(other *DefaultDialerClient) bool {
-+	ctx, cancel := context.WithTimeout(context.Background(), examTimeout.get())
++	limit := examTimeout.get()
++	// The verdict comes only after twice the time of the other one, so this one needs longer.
++	ctx, cancel := context.WithTimeout(context.Background(), 2*limit+worseMargin.get())
 +	defer cancel()
 +	ctx = context.WithValue(ctx, examKey{}, cancel)
++	brief, stop := context.WithTimeout(ctx, limit)
++	defer stop()
 +	own := make(chan struct{})
 +	asked := time.Now()
 +	go func() {
@@ -1793,7 +1800,7 @@ index 0000000..b47cbf0
 +			close(own)
 +		}
 +	}()
-+	if status, err := other.askStatus(ctx); err != nil || status != http.StatusOK {
++	if status, err := other.askStatus(brief); err != nil || status != http.StatusOK {
 +		return false
 +	}
 +	select {
@@ -2125,10 +2132,10 @@ index 0000000..643a64d
 +}
 diff --git a/transport/internet/splithttp/g2ray_path.go b/transport/internet/splithttp/g2ray_path.go
 new file mode 100644
-index 0000000..5bc385e
+index 0000000..bd10536
 --- /dev/null
 +++ b/transport/internet/splithttp/g2ray_path.go
-@@ -0,0 +1,364 @@
+@@ -0,0 +1,374 @@
 +package splithttp
 +
 +import (
@@ -2298,6 +2305,16 @@ index 0000000..5bc385e
 +func (w *pathWatch) arm() {
 +	if w.timer == nil && !w.asking && len(w.conns) > 0 && w.server != nil {
 +		w.timer = time.AfterFunc(pathQuiet.get(), w.check)
++	}
++}
++
++// suspect has a connection checked that is silent although a download expects data.
++func (w *pathWatch) suspect() {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	if !w.asking {
++		w.data = true
++		w.arm()
 +	}
 +}
 +

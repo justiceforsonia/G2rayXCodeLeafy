@@ -38,6 +38,16 @@ data class RoutingRule(
         port?.let { put("port", it) }
     }
 
+    /**
+     * The part of a direct rule that a public DNS server could match. A server at home is no leak and
+     * cannot be reached through the tunnel, and whoever names a port has decided about it.
+     */
+    internal fun publicPartWithoutPort(): RoutingRule? {
+        if (action != RoutingAction.Direct || port != null) return null
+        val part = copy(domains = domains - "geosite:private", ip = ip - "geoip:private")
+        return part.takeUnless { it.domains.isEmpty() != domains.isEmpty() || it.ip.isEmpty() != ip.isEmpty() }
+    }
+
     /** Whether the user asked for UDP 443 itself. Other rules see the same website over TCP. */
     internal fun requestsQuic(): Boolean {
         if (action == RoutingAction.Block) return false

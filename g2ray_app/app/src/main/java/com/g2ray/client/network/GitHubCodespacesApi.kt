@@ -290,6 +290,7 @@ class GitHubCodespaceCoordinator(
         requireExactIdentity: Boolean = false,
         mayStart: suspend () -> Boolean = { true },
         onStartProvenance: (GitHubStartProvenance) -> Unit = {},
+        onStartAnswerLost: () -> Unit = {},
         onProgress: (GitHubCodespaceProgress) -> Unit = {}
     ): GitHubCodespaceOutcome {
         val normalizedName = codespaceName.trim()
@@ -473,13 +474,18 @@ class GitHubCodespaceCoordinator(
                         )
                         val startResponse = try {
                             apiService.startCodespace(normalizedName, authorization)
+                        } catch (cancelled: CancellationException) {
+                            onStartAnswerLost()
+                            throw cancelled
                         } catch (_: JsonDataException) {
+                            onStartAnswerLost()
                             startRequested = true
                             recordStartProvenance(GitHubStartProvenance.START_OUTCOME_AMBIGUOUS)
                             uncertainStartFailure = "GitHub returned an invalid start response"
                             sleepBeforePoll(POLL_INTERVAL_MS)
                             continue
                         } catch (error: IOException) {
+                            onStartAnswerLost()
                             currentCoroutineContext().ensureActive()
                             // The server may have accepted the POST even if its response was lost.
                             // Check status before allowing a later recovery attempt to retry it.
@@ -537,6 +543,7 @@ class GitHubCodespaceCoordinator(
                             // A start POST can be accepted even when its
                             // response is a 5xx. Poll status and never retry
                             // the state-changing POST in this operation.
+                            onStartAnswerLost()
                             startRequested = true
                             recordStartProvenance(GitHubStartProvenance.START_OUTCOME_AMBIGUOUS)
                             uncertainStartFailure = "GitHub start returned HTTP ${startResponse.code()}"

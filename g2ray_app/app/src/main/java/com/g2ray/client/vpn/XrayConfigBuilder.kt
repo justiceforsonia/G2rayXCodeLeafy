@@ -22,6 +22,7 @@ object XrayConfigBuilder {
     private const val PROXY_OUTBOUND_PREFIX = "proxy-"
     private const val PROXY_BALANCER_TAG = "proxy-balancer"
     private const val OBSERVATORY_PROBE_INTERVAL = "20s"
+    private const val DNS_OVER_TLS_PORT = 853
     private const val MAX_LIVE_PROXY_OUTBOUNDS = 3
     private const val FAKE_DNS_IPV4_POOL = "240.0.0.0/12"
     private const val LOCAL_DNS = "198.18.0.2"
@@ -291,7 +292,17 @@ object XrayConfigBuilder {
                         putProxyTarget(balancedRoutes)
                     })
                 }
+                // Android's "Private DNS" can point to a resolver that a bypass matches. It would then
+                // see every website name together with the phone's own address, so lookups on this
+                // port stay in the tunnel unless a rule is about the port itself.
+                fun keepLookupsInTunnel(match: JSONObject) = put(match.apply {
+                    put("type", "field")
+                    put("inboundTag", dnsIngressTags)
+                    put("port", "$DNS_OVER_TLS_PORT")
+                    putProxyTarget(balancedRoutes)
+                })
                 customRules.forEach { rule ->
+                    rule.publicPartWithoutPort()?.let { keepLookupsInTunnel(it.matchFields()) }
                     put(rule.matchFields().apply {
                         put("type", "field")
                         put("inboundTag", dnsIngressTags)
@@ -303,13 +314,15 @@ object XrayConfigBuilder {
                     })
                 }
                 if (routingPolicy.hasDomainBypass) {
+                    fun bypassed() = JSONArray().apply {
+                        if (routingPolicy.bypassIranianDomains) put("domain:ir")
+                        routingPolicy.bypassDomains.forEach { put("domain:$it") }
+                    }
+                    keepLookupsInTunnel(JSONObject().put("domain", bypassed()))
                     put(JSONObject().apply {
                         put("type", "field")
                         put("inboundTag", dnsIngressTags)
-                        put("domain", JSONArray().apply {
-                            if (routingPolicy.bypassIranianDomains) put("domain:ir")
-                            routingPolicy.bypassDomains.forEach { put("domain:$it") }
-                        })
+                        put("domain", bypassed())
                         put("outboundTag", "bypass")
                     })
                 }

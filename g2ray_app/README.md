@@ -349,7 +349,8 @@ The bundled core carries ten changes for browsing and app responsiveness:
   their long connections still drop.
 - With such a server it also notices a connection that died silently. After two
   quiet seconds during a transfer or an unanswered request it sends a probe, and
-  after three more without any reply it continues elsewhere. While the kernel
+  after three more without any reply it continues elsewhere. That also covers a video
+  that was paused while its connection died. While the kernel
   reports that the other end still confirms data, the line is only slow and the
   connection stays. A dead one is reset, so that the system does not deliver its old
   requests after the return. The HTTP/2 health check alone needs 35 seconds.
@@ -432,7 +433,8 @@ protection, not an absolute guarantee. Hard-coded DNS-over-HTTPS and DNS-over-TL
 destinations are still subject to full-device routing; selecting another resolver
 does not by itself bypass the VPN. This app does not enable Android's bypass API.
 User-configured app exclusions and direct routing rules deliberately send the
-matching traffic outside the proxy. Device/OEM behavior, boot, process death, Private DNS, and
+matching traffic outside the proxy, except encrypted lookups on port 853, which stay in the
+tunnel unless a rule names that port. Device/OEM behavior, boot, process death, Private DNS, and
 network transitions still require packet-level acceptance with OS blocking enabled.
 The app does not claim DNS protection is a replacement for a security audit.
 

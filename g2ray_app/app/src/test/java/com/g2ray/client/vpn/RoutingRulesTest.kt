@@ -120,11 +120,17 @@ class RoutingRulesTest {
             assertTrue(nativeRules.getJSONObject(2).getJSONArray("domain").getString(0).startsWith("full:"))
             assertEquals("geosite:private", nativeRules.getJSONObject(3).getJSONArray("domain").getString(0))
             assertEquals("bypass", nativeRules.getJSONObject(3).getString("outboundTag"))
-            assertEquals("sample", nativeRules.getJSONObject(6).getJSONArray("domain").getString(1))
-            assertEquals("proxy", nativeRules.getJSONObject(6).getString("outboundTag"))
-            assertEquals("bittorrent", nativeRules.getJSONObject(8).getJSONArray("protocol").getString(0))
-            assertEquals("block", nativeRules.getJSONObject(9).getString("outboundTag"))
-            assertEquals("443", nativeRules.getJSONObject(10).getString("port"))
+            // Encrypted lookups stay in the tunnel, except those to the home network.
+            assertEquals("853", nativeRules.getJSONObject(4).getString("port"))
+            assertEquals("proxy", nativeRules.getJSONObject(4).getString("outboundTag"))
+            assertEquals("""["192.0.2.0\/24"]""", nativeRules.getJSONObject(4).getJSONArray("ip").toString())
+            assertEquals("geoip:private", nativeRules.getJSONObject(5).getJSONArray("ip").getString(0))
+            assertEquals("bypass", nativeRules.getJSONObject(5).getString("outboundTag"))
+            assertEquals("sample", nativeRules.getJSONObject(8).getJSONArray("domain").getString(1))
+            assertEquals("proxy", nativeRules.getJSONObject(8).getString("outboundTag"))
+            assertEquals("bittorrent", nativeRules.getJSONObject(12).getJSONArray("protocol").getString(0))
+            assertEquals("block", nativeRules.getJSONObject(13).getString("outboundTag"))
+            assertEquals("443", nativeRules.getJSONObject(14).getString("port"))
             val runtime = JSONObject(XrayConfigBuilder.buildVpnConfig(
                 profile, engine = engine, tunFd = 17, assetDirectory = "/app/private/routing"
             )).getJSONObject("env")

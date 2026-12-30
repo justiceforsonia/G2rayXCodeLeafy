@@ -34,6 +34,7 @@ internal data class TransferOffer(val code: String, val link: String?, val sent:
  */
 internal class DirectSender(
     private val scope: CoroutineScope,
+    private val isThisPhone: (InetAddress) -> Boolean = DirectTransfer::isThisPhone,
     private val addresses: () -> List<String> = DirectTransfer::lanAddresses
 ) {
     private val _offer = MutableStateFlow<TransferOffer?>(null)
@@ -105,12 +106,14 @@ internal class DirectSender(
                     it.soTimeout = 5_000
                     val words = DirectTransfer.readLine(it.getInputStream()).split(' ')
                     if (words.firstOrNull() != HELLO) return@use
+                    val fromHere = isThisPhone(it.inetAddress)
                     val answer = when (words.getOrNull(1)) {
                         OTHER_PHONE -> "-"
-                        SAME_PHONE -> if (DirectTransfer.isThisPhone(it.inetAddress) && sameText(words.getOrNull(2), code)) key else null
+                        SAME_PHONE -> if (fromHere && sameText(words.getOrNull(2), code)) key else null
                         else -> null
                     }
-                    if (answer == null) wrong++
+                    // Nobody else gets the key, so others in the same network cannot use up the tries.
+                    if (answer == null && fromHere) wrong++
                     val out = it.getOutputStream()
                     out.write("$HELLO ${answer ?: "wrong"}\n".toByteArray())
                     if (answer != null) out.write(data)

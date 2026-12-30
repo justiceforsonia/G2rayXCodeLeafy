@@ -236,6 +236,18 @@ class SocketProtectorTest {
     }
 
     @Test
+    fun anAddressInsideTheCarriersNetworkIsNotAServer() {
+        val blocked = InetAddress.getByName("10.10.34.36")
+        resolvedAddresses = arrayOf(blocked, InetAddress.getByName("203.0.113.1"))
+        assertEquals(listOf("203.0.113.1"), SocketProtector.resolveTunnelEndpoints("front.example", 3))
+        // Networks without IPv4 reach every server through such an address of theirs.
+        resolvedAddresses = arrayOf(blocked, InetAddress.getByName("64:ff9b::cb00:7101"))
+        assertEquals(listOf("64:ff9b:0:0:0:0:cb00:7101"), SocketProtector.resolveTunnelEndpoints("front.example", 3))
+        resolvedAddresses = arrayOf(blocked)
+        assertThrows(UnknownHostException::class.java) { SocketProtector.resolveTunnelEndpoints("front.example", 3) }
+    }
+
+    @Test
     fun numericEndpointsNeverInvokeBootstrapDns() {
         assertEquals(listOf("203.0.113.1"), SocketProtector.resolveTunnelEndpoints("203.0.113.1", 3))
         assertEquals(listOf("2001:db8::1"), SocketProtector.resolveTunnelEndpoints("2001:db8::1", 3))

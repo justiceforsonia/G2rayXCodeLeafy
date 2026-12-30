@@ -27,6 +27,7 @@ type g2raySilentRelay struct {
 	moved    atomic.Uint64
 	mu       sync.Mutex
 	silenced []*atomic.Bool
+	byClient map[string]*atomic.Bool
 }
 
 func startG2RaySilentRelay(t *testing.T, target string) *g2raySilentRelay {
@@ -57,6 +58,10 @@ func (r *g2raySilentRelay) serve() {
 			silent := &atomic.Bool{}
 			r.mu.Lock()
 			r.silenced = append(r.silenced, silent)
+			if r.byClient == nil {
+				r.byClient = make(map[string]*atomic.Bool)
+			}
+			r.byClient[near.RemoteAddr().String()] = silent
 			r.mu.Unlock()
 			forward := func(to, from stdnet.Conn) {
 				buffer := make([]byte, 32<<10)
@@ -100,6 +105,13 @@ func (r *g2raySilentRelay) silence() {
 		s.Store(true)
 	}
 	r.silenced = nil
+}
+
+// silenceOnly does that to the one connection that a client opened from this address.
+func (r *g2raySilentRelay) silenceOnly(client string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.byClient[client].Store(true)
 }
 
 func TestG2RayXHTTPSilentlyDeadPathIsReplaced(t *testing.T) {

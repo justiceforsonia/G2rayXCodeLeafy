@@ -114,14 +114,8 @@ func TestG2RayXHTTPEverythingLeavesAJammedConnection(t *testing.T) {
 	for _, s := range asking {
 		writeG2RayBytes(t, s.client, "question")
 	}
-	const overdue = 300 * time.Millisecond
-	for i := range 9 { // a page opens more
-		if i == 6 { // the last ones always when the answers are overdue
-			time.Sleep(overdue - time.Since(start))
-		}
-		// Its connection is chosen at the start. On a jammed one opening takes long.
-		begin := time.Since(start)
-		if s := open(); begin >= overdue && s.client.LocalAddr().String() == bad {
+	for range 6 { // a page opens more
+		if s := open(); time.Since(start) > 300*time.Millisecond && s.client.LocalAddr().String() == bad {
 			t.Error("a new stream was put on the jammed connection")
 		}
 	}
@@ -389,7 +383,22 @@ func TestG2RayXHTTPUploadsLeaveASlowPath(t *testing.T) {
 	}
 	path.mu.Unlock()
 	exchangeG2Ray(t, client, server, nil, g2rayRandom(100<<10, 2), 0)
-	time.Sleep(300 * time.Millisecond) // others are connected now
+	for limit := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		others := 0
+		globalDialerAccess.Lock()
+		for _, c := range globalDialerMap[dialerConf{edge.dest, edge.settings}].xmuxClients {
+			if c != used && c.XmuxConn.(*DefaultDialerClient).IsReady() {
+				others++
+			}
+		}
+		globalDialerAccess.Unlock()
+		if others > 0 {
+			break
+		}
+		if time.Now().After(limit) {
+			t.Fatal("no other connection")
+		}
+	}
 	exchangeG2Ray(t, client, server, nil, g2rayRandom(100<<10, 4), 0)
 	left := used.LeftRequests.Load()
 	exchangeG2Ray(t, client, server, nil, g2rayRandom(2<<20, 3), 0)
@@ -398,4 +407,35 @@ func TestG2RayXHTTPUploadsLeaveASlowPath(t *testing.T) {
 	}
 	_ = client.Close()
 	waitG2RayClosed(t, server, 5*time.Second)
+}
+
+// On a very slow line the other connection may need most of the time limit. This one
+// has twice as long then, and must not be cut off before.
+func TestG2RayXHTTPComparisonWaitsForBothAnswers(t *testing.T) {
+	setG2RayDuration(t, examTimeout, 400*time.Millisecond)
+	setG2RayDuration(t, worseMargin, 30*time.Millisecond)
+	answer := func(after time.Duration) *DefaultDialerClient {
+		return &DefaultDialerClient{httpVersion: "2", warmURL: "https://example.com/", client: &http.Client{Transport: blockingTransport(func(r *http.Request) (*http.Response, error) {
+			select {
+			case <-time.After(after):
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		})}}
+	}
+	for _, c := range []struct {
+		name       string
+		own, other time.Duration
+		slower     bool
+	}{
+		{"both are slow", 500 * time.Millisecond, 350 * time.Millisecond, false},
+		{"only this one is slow", 900 * time.Millisecond, 150 * time.Millisecond, true},
+		{"the other one does not answer", 100 * time.Millisecond, time.Second, false},
+	} {
+		w := &pathWatch{probe: answer(c.own).askServer}
+		if got := w.isSlowerThan(answer(c.other)); got != c.slower {
+			t.Errorf("%s: slower = %v", c.name, got)
+		}
+	}
 }

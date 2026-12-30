@@ -1,12 +1,16 @@
 package splithttp
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xtls/xray-core/common/net"
 )
 
 // This file must sort after the fixtures that replace the global dialer: closing
@@ -167,4 +171,68 @@ func TestG2RayXHTTPQuietDownloadsCostLittle(t *testing.T) {
 		t.Fatalf("the data changed after the pause: %v", err)
 	}
 	_ = client.Close()
+}
+
+// A video app takes nothing while its buffer is full. If the connection of the download
+// dies in that pause, the confirmation afterwards may travel over another one that works.
+func TestG2RayXHTTPPausedDownloadLeavesItsDeadConnection(t *testing.T) {
+	setG2RayDuration(t, pathQuiet, 200*time.Millisecond)
+	setG2RayDuration(t, pathAnswer, 400*time.Millisecond)
+	setG2RayDuration(t, pathSuspicious, 100*time.Millisecond)
+	setG2RayDuration(t, frozenQuiet, 200*time.Millisecond)
+	setG2RayDuration(t, frozenBeats, 20*time.Second)
+	origin, conns := startG2RayXHTTPServer(t)
+	edge := startG2RayHostileEdge(t, origin)
+	relay := startG2RaySilentRelay(t, edge.dest.NetAddr())
+	edge.dest = net.DestinationFromAddr(relay.listener.Addr())
+	setPathStrikes(0)
+	client, server := edge.connect(t, conns)
+	defer client.Close()
+
+	down := g2rayRandom(20<<20, 1)
+	go func() { _, _ = server.Write(down) }()
+	r := (*client.(*splitConn).reader.(*WaitReadCloser).reader.Load()).(*resumableDownlinkReader)
+	got := make([]byte, len(down))
+	if _, err := io.ReadFull(client, got[:1<<20]); err != nil {
+		t.Fatal(err)
+	}
+	for limit := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		r.mu.Lock()
+		full := r.waitsForApp()
+		r.mu.Unlock()
+		if full {
+			break
+		}
+		if time.Now().After(limit) {
+			t.Fatal("the buffer never became full")
+		}
+	}
+	time.Sleep(time.Second)
+	r.mu.Lock()
+	carrier := r.watch.carrier.path
+	r.mu.Unlock()
+	carrier.mu.Lock()
+	for c := range carrier.conns {
+		relay.silenceOnly(c.raw.LocalAddr().String())
+	}
+	carrier.mu.Unlock()
+	// The pool replaces its connections from time to time. The download stays on the old one.
+	globalDialerAccess.Lock()
+	pool := globalDialerMap[dialerConf{edge.dest, edge.settings}]
+	pool.xmuxClients = slices.DeleteFunc(pool.xmuxClients, func(c *XmuxClient) bool {
+		return &c.XmuxConn.(*DefaultDialerClient).path == carrier
+	})
+	globalDialerAccess.Unlock()
+	start := time.Now()
+	if _, err := io.ReadFull(client, got[1<<20:]); err != nil {
+		t.Fatal(err)
+	}
+	took := time.Since(start)
+	t.Logf("the rest took %v", took)
+	if !bytes.Equal(got, down) {
+		t.Fatal("wrong bytes")
+	}
+	if took > 6*time.Second {
+		t.Fatalf("the app waited %v", took)
+	}
 }

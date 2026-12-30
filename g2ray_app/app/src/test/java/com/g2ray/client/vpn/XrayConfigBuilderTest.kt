@@ -48,9 +48,9 @@ class XrayConfigBuilderTest {
                 .getJSONArray("subjectSelector").toString())
             val rules = routing.getJSONArray("rules")
             assertEquals("dns-out", rules.getJSONObject(0).getString("outboundTag"))
-            assertEquals("bypass", rules.getJSONObject(3).getString("outboundTag"))
-            assertEquals("block", rules.getJSONObject(4).getString("outboundTag"))
-            for (i in listOf(1, 2) + (5 until rules.length())) {
+            assertEquals("bypass", rules.getJSONObject(4).getString("outboundTag"))
+            assertEquals("block", rules.getJSONObject(5).getString("outboundTag"))
+            for (i in listOf(1, 2, 3) + (6 until rules.length())) {
                 assertEquals("proxy-balancer", rules.getJSONObject(i).getString("balancerTag"))
             }
         }
@@ -174,7 +174,40 @@ class XrayConfigBuilderTest {
                 if (engine == ActiveVpnEngine.Hev) "tun-socks" else "tun-in"
             ))
             assertTrue(if (balanced) health.has("balancerTag") else health.getString("outboundTag") == "proxy")
-            assertEquals("bypass", rules.getJSONObject(3).getString("outboundTag"))
+            assertEquals("853", rules.getJSONObject(3).getString("port"))
+            assertEquals("bypass", rules.getJSONObject(4).getString("outboundTag"))
+        }
+    }
+
+    /** With such a resolver in Android's "Private DNS", every website name would leave outside the tunnel. */
+    @Test
+    fun encryptedLookupsNeverFollowABypass() {
+        val rules = listOf(
+            RoutingRule(RoutingAction.Block, domains = listOf("domain:blocked.ir")),
+            RoutingRule(RoutingAction.Direct, domains = listOf("geosite:category-ir")),
+            RoutingRule(RoutingAction.Direct, ip = listOf("geoip:ir"), port = "80,443"),
+            RoutingRule(RoutingAction.Direct, domains = listOf("domain:my-dns.ir"), port = "853"))
+        for (engine in ActiveVpnEngine.entries) for (balanced in listOf(false, true)) {
+            val profile = testXhttpProfile().copy(address = "203.0.113.1")
+            val built = JSONObject(XrayConfigBuilder.buildVpnConfig(profile, engine = engine, fakeDnsEnabled = true,
+                fallbackProfiles = if (balanced) listOf(profile.copy(address = "203.0.113.2")) else emptyList(),
+                routingPolicy = RoutingPolicy(true, listOf("example.com"), emptySet(), true, rules))).getJSONObject("routing").getJSONArray("rules")
+            val all = (0 until built.length()).map(built::getJSONObject)
+            fun JSONObject.throughTunnel() = if (balanced) has("balancerTag") else optString("outboundTag") == "proxy"
+            fun lookups(domain: String) = all.first { it.optString("port") == "853" && domain in it.optJSONArray("domain")?.toString().orEmpty() }
+            val direct = all.filter { it.optString("outboundTag") == "bypass" }
+            assertEquals(4, direct.size)
+            for (open in direct.filterNot { it.has("port") }) {
+                val guard = all[all.indexOf(open) - 1]
+                assertEquals("853", guard.getString("port"))
+                assertTrue(guard.throughTunnel())
+                assertEquals(open.getJSONArray("domain").toString(), guard.getJSONArray("domain").toString())
+                assertEquals(open.getJSONArray("inboundTag").toString(), guard.getJSONArray("inboundTag").toString())
+            }
+            assertTrue(lookups("domain:ir").throughTunnel())
+            // What the user wrote about this port itself stays as it is, and so does the order of the rules.
+            assertEquals("bypass", lookups("my-dns.ir").getString("outboundTag"))
+            assertTrue(all.indexOfFirst { "blocked.ir" in it.toString() } < all.indexOf(lookups("geosite:category-ir")))
         }
     }
 
@@ -197,7 +230,7 @@ class XrayConfigBuilderTest {
                 assertEquals(rules.getJSONObject(0).getJSONArray("inboundTag").toString(),
                     local.getJSONArray("inboundTag").toString())
             }
-            val bypassIndex = if (fakeDns) 3 else 2
+            val bypassIndex = if (fakeDns) 4 else 3
             val bypass = rules.getJSONObject(bypassIndex)
             assertEquals("bypass", bypass.getString("outboundTag"))
             assertEquals(listOf("domain:ir", "domain:example.ir"), (0 until bypass.getJSONArray("domain").length()).map { bypass.getJSONArray("domain").getString(it) })

@@ -156,7 +156,10 @@ object SocketProtector {
         }
         val addresses = lookupControlPlane(address)
         val limit = maxCandidates.coerceIn(1, 3)
-        val ipv4 = addresses.filterIsInstance<Inet4Address>().distinct()
+        // Censors answer for blocked names with an address inside their own network.
+        val ipv4 = addresses.filterIsInstance<Inet4Address>().distinct().filterNot {
+            it.isSiteLocalAddress || it.isLoopbackAddress || it.isAnyLocalAddress || it.isLinkLocalAddress
+        }
         val ipv6 = addresses.filterIsInstance<Inet6Address>().distinct()
         val preferred = when {
             ipv4.isEmpty() -> ipv6

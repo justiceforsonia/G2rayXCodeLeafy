@@ -23,6 +23,89 @@ import retrofit2.Response
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 class CodespaceUpdaterTest {
+    @Test
+    fun aRestartLeavesAServerAloneOnceTheVpnUsesIt() = runTest {
+        val world = World(this, running = true, RemoteResult(10, mapOf("repository" to "updated")), verified)
+        world.stopWorks = false
+        world.updater.start(listOf(world.target), recheck = true)
+        testScheduler.runCurrent()
+        assertEquals(listOf("update", "stop"), world.calls)
+        world.inUse += "space"
+        world.stopWorks = true
+        advanceUntilIdle()
+        assertEquals(listOf("update", "stop"), world.calls)
+        assertEquals(UpdateStep.Failed, world.status.step)
+        assertTrue(world.running)
+    }
+
+    @Test
+    fun theCleanupLeavesAServerAloneOnceTheVpnUsesIt() = runTest {
+        val world = World(this, running = false, RemoteResult(0, mapOf("repository" to "updated")), verified)
+        world.stopWorks = false
+        world.updater.start(listOf(world.target), recheck = true)
+        testScheduler.advanceTimeBy(1_500L)
+        testScheduler.runCurrent()
+        assertEquals(listOf("start", "update", "verify", "stop"), world.calls)
+        world.inUse += "space"
+        world.stopWorks = true
+        advanceUntilIdle()
+        assertEquals(listOf("start", "update", "verify", "stop"), world.calls)
+        assertTrue(world.running)
+    }
+
+    @Test
+    fun aRejectedStartIsNotFollowedByAStop() = runTest {
+        val world = World(this, running = false)
+        world.startCode = 402
+        world.updater.start(listOf(world.target), recheck = true)
+        advanceUntilIdle()
+        assertEquals(listOf("start"), world.calls)
+        assertEquals(UpdateStep.Failed, world.status.step)
+    }
+
+    @Test
+    fun aServerThatSomebodyElseStartedKeepsRunning() = runTest {
+        val world = World(this, running = false, RemoteResult(0, mapOf("repository" to "updated")), verified)
+        world.startState = "Available"
+        world.updater.start(listOf(world.target), recheck = true)
+        advanceUntilIdle()
+        assertEquals(listOf("start", "update", "verify"), world.calls)
+        assertTrue(world.running)
+    }
+
+    @Test
+    fun aServerIsStoppedAlsoWhenTheAnswerToItsStartWasLost() = runTest {
+        val world = World(this, running = false, RemoteResult(0, mapOf("repository" to "updated")), verified)
+        world.startAnswerLost = true
+        world.updater.start(listOf(world.target), recheck = true)
+        advanceUntilIdle()
+        assertEquals(listOf("start", "update", "verify", "stop"), world.calls)
+        assertFalse(world.running)
+    }
+
+    @Test
+    fun aServerIsStoppedAlsoWhenTheUserCancelsDuringItsStart() = runTest {
+        val world = World(this, running = false)
+        world.startHangs = true
+        world.updater.start(listOf(world.target), recheck = true)
+        testScheduler.runCurrent()
+        assertEquals(listOf("start"), world.calls)
+        world.updater.cancel()
+        advanceUntilIdle()
+        assertEquals(listOf("start", "stop"), world.calls)
+    }
+
+    @Test
+    fun aServerStartedHereIsStoppedEvenAfterAFailedRestart() = runTest {
+        val world = World(this, running = false, RemoteResult(10, mapOf("repository" to "updated")))
+        world.stopWorks = false
+        world.updater.start(listOf(world.target), recheck = true)
+        advanceUntilIdle()
+        // Three tries for the restart. It runs only because of us, so the cleanup tries again.
+        assertEquals(listOf("start", "update") + List(6) { "stop" }, world.calls)
+        assertEquals(UpdateStep.Failed, world.status.step)
+    }
+
     private val newest = "b".repeat(40)
     private val old = "0123456" + "c".repeat(33)
     private val verified = RemoteResult(0, mapOf("before" to newest, "image" to "matches", "engine" to "running"))
@@ -32,6 +115,9 @@ class CodespaceUpdaterTest {
         val calls = mutableListOf<String>()
         val answers = ArrayDeque(answers.toList())
         var startCode = 200
+        var startState = "Starting"
+        var startAnswerLost = false
+        var startHangs = false
         var hang = false
         var vpnStartsDuringUpdate = false
         var stopWorks = true
@@ -49,7 +135,9 @@ class CodespaceUpdaterTest {
                 calls += "start"
                 if (startCode != 200) return Response.error(startCode, "{\"message\":\"no\"}".toResponseBody())
                 running = true
-                return Response.success(GitHubCodespaceResponse(codespaceName, "Available", pending_operation = false))
+                if (startHangs) awaitCancellation()
+                if (startAnswerLost) throw java.io.IOException("lost")
+                return Response.success(GitHubCodespaceResponse(codespaceName, startState, pending_operation = false))
             }
         }
         val updater = CodespaceUpdater(

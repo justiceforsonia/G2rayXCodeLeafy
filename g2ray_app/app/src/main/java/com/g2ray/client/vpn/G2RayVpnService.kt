@@ -1734,6 +1734,8 @@ class G2RayVpnService : VpnService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching { builder.setMetered(false) }
         }
+        // A new interface forgets what was set for the one before it.
+        underlyingNetwork?.let { builder.setUnderlyingNetworks(arrayOf(it)) }
         routingPolicy.excludedPackages.filter { it != packageName }.forEach { excluded ->
             try { builder.addDisallowedApplication(excluded) }
             catch (_: android.content.pm.PackageManager.NameNotFoundException) { /* App was uninstalled. */ }
