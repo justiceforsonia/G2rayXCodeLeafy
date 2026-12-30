@@ -343,7 +343,13 @@ test_warp_command_keeps_the_working_identity_until_a_new_one_answers() (
     [[ "$output" == 'error=Cloudflare offered an address in US instead of DE. Nothing was changed' ]] || fail "unclear answer: $output"
     [[ "$(jq -r .id "$WARP_FILE")" == t.device-1 && ! -e "$started" && "$(cat "$removed")" == 't.device-2 before' ]] ||
         fail 'an address in another country touched the running exit'
-    warp_own_country() { return 1; } # Nobody to ask is no reason to refuse.
+    # Nobody to ask: the new address could be anywhere, and the old one still works. Not even registered then.
+    rm -f "$removed"
+    warp_own_country() { return 1; }
+    if output=$(warp_command renew); then fail 'an address was accepted without knowing the own country'; fi
+    [[ "$output" == 'error=The country of this server is unknown right now. Nothing was changed. Try again' ]] || fail "unclear answer: $output"
+    [[ "$(jq -r .id "$WARP_FILE")" == t.device-1 && ! -e "$started" && ! -e "$removed" ]] || fail 'the refusal touched the running exit'
+    warp_own_country() { echo US; }
 
     # An engine that does not know WARP: the app must hear it, so before "restarting=yes" ends its wait.
     rm -f "$removed"
@@ -365,11 +371,107 @@ test_warp_command_keeps_the_working_identity_until_a_new_one_answers() (
     rm -f "$started"
     output=$(warp_command enable) || fail 'enable failed'
     [[ "$output" == warp=ready* && ! -e "$started" ]] || fail 'enable restarted a server that was ready'
+    warp_own_country() { return 1; }
+    [[ "$(warp_command enable)" == warp=ready* && ! -e "$started" ]] || fail 'a working exit was given up for want of an answer'
+
+    # "ready" means that websites see it, not that a file mentions it.
+    xray_listener_ready() { return 0; }
+    [[ "$(warp_command status)" == warp=ready* ]] || fail 'status does not say that WARP is ready'
+    xray_listener_ready() { return 1; }
+    [[ "$(warp_command status)" == warp=waiting* ]] || fail 'status says ready while the engine is down'
+    xray_listener_ready() { return 0; }
+    jq '(.outbounds[] | select(.tag == "warp") | .settings.reserved) = [9,9,9]' "$CONFIG_FILE" > "$TMP_ROOT/other.json"
+    cp "$CONFIG_FILE" "$TMP_ROOT/current.json"; cp "$TMP_ROOT/other.json" "$CONFIG_FILE"
+    [[ "$(warp_command status)" == warp=waiting* ]] || fail 'status says ready for another identity'
+    cp "$TMP_ROOT/current.json" "$CONFIG_FILE"
+
+    # Moved to another country meanwhile: that needs a new registration.
+    warp_own_country() { echo US; }
+    warp_try() { [[ "$(jq -r .id "$1")" == t.device-1 ]] && echo '104.28.0.8 CA' || echo '104.28.0.9 US'; }
+    jq '.id="t.device-1"' "$WARP_FILE" > "$WARP_FILE.x" && mv "$WARP_FILE.x" "$WARP_FILE"
+    output=$(warp_command enable) || fail "enable failed: $output"
+    [[ "$output" == *$'warp=ready\naddress=104.28.0.9\ncountry=US' && "$(jq -r .id "$WARP_FILE")" == t.device-2 ]] ||
+        fail "an exit in another country was kept: $output"
+    warp_try() { printf '104.28.0.9 US\n'; }
     output=$(warp_command disable) || fail 'disable failed'
     [[ "$output" == warp=off && -e "$started" && ! -e "$WARP_FILE" ]] || fail 'disable was not complete'
     ! warp_running || fail 'the config still has the WARP exit'
     [[ "$(warp_command status)" == warp=off ]] || fail 'status does not say that WARP is off'
     pass 'the WARP command keeps a working identity until a new one answers'
+)
+
+test_warp_change_that_does_not_start_is_taken_back() (
+    reset_runtime_paths
+    local output removed="$TMP_ROOT/warp-removed" G2RAY_WARP_ANSWER_SEC=0
+    rm -f "$removed"
+    write_test_vless_config
+    xray_validate_config_file() { return 0; }
+    wait_for_port() { return 1; }
+    warp_register() { jq '.id="t.device-2" | .reserved=[4,5,6]' "$TMP_ROOT/first.json" > "$1"; }
+    warp_own_country() { echo US; }
+    warp_try() { printf '104.28.0.9 US\n'; }
+    warp_unregister() { jq -r .id <<< "$1" | tr -d '\r' >> "$removed"; }
+    write_test_warp_identity
+    refresh_warp_exit
+    cp "$WARP_FILE" "$TMP_ROOT/first.json"
+    cp "$CONFIG_FILE" "$TMP_ROOT/first-config.json"
+
+    # The engine was never stopped and goes on with the old config.
+    start_xray() { return 1; }
+    if output=$(warp_command renew); then fail 'a start that failed counted as success'; fi
+    [[ "$output" == $'restarting=yes\nerror=The server did not restart' ]] || fail "unclear answer: $output"
+    # jq for Windows ends its lines with \r
+    diff --strip-trailing-cr "$WARP_FILE" "$TMP_ROOT/first.json" >/dev/null && cmp -s "$CONFIG_FILE" "$TMP_ROOT/first-config.json" ||
+        fail 'the old identity did not come back with the old config'
+    [[ "$(cat "$removed")" == t.device-2 ]] || fail 'the unused registration was left at Cloudflare'
+
+    # The config has the new identity already: the next start uses it, so it must stay registered.
+    rm -f "$removed"
+    start_xray() { refresh_warp_exit; }
+    if output=$(warp_command renew); then fail 'an engine that does not listen counted as success'; fi
+    [[ "$(jq -r .id "$WARP_FILE" | tr -d '\r')" == t.device-2 && ! -e "$removed" ]] ||
+        fail 'config and identity do not fit together any more'
+    warp_in_config || fail 'the next start would change the exit once more'
+
+    # The very first one leaves nothing behind.
+    rm -f "$WARP_FILE" "$removed"
+    refresh_warp_exit
+    start_xray() { return 1; }
+    if output=$(warp_command enable); then fail 'a first start that failed counted as success'; fi
+    [[ ! -e "$WARP_FILE" && "$(warp_command status)" == warp=off ]] || fail 'a set-up that failed looks complete'
+    pass 'a WARP change that does not start is taken back'
+)
+
+test_warp_exit_leaves_the_users_own_rules_alone() (
+    reset_runtime_paths
+    xray_validate_config_file() { return 0; }
+    write_test_vless_config
+    jq '.routing.rules = [
+        {type:"field", vlessRoute:"1", domain:["domain:blocked.example"], outboundTag:"block"},
+        {type:"field", vlessRoute:"1", domain:["domain:own.example"], outboundTag:"direct"},
+        {type:"field", vlessRoute:"2", outboundTag:"direct"}]' "$CONFIG_FILE" > "$CONFIG_FILE.new"
+    mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+    cp "$CONFIG_FILE" "$TMP_ROOT/own.json"
+    write_test_warp_identity
+    refresh_warp_exit
+    refresh_warp_exit
+    jq -e --slurpfile own "$TMP_ROOT/own.json" '.routing.rules[0:3] == $own[0].routing.rules and (.routing.rules | length) == 6' \
+        "$CONFIG_FILE" >/dev/null || fail 'a rule of the user was removed or moved'
+    rm -f "$WARP_FILE"
+    refresh_warp_exit
+    jq -e --slurpfile own "$TMP_ROOT/own.json" '.routing.rules == $own[0].routing.rules' "$CONFIG_FILE" >/dev/null ||
+        fail 'without WARP the rules are not the old ones'
+    pass 'the WARP exit leaves other rules alone'
+)
+
+test_warp_own_country_has_a_second_source() (
+    local asked="$TMP_ROOT/asked"
+    rm -f "$asked"
+    curl() { printf '%s\n' "${!#}" >> "$asked"; [[ "${!#}" == *www.cloudflare.com* ]] || return 7; printf 'ip=20.0.0.1\nloc=US\nwarp=off\n'; }
+    [[ "$(warp_own_country)" == US && "$(wc -l < "$asked")" -eq 2 ]] || fail 'one lost answer hid the country'
+    curl() { printf 'loc=XX\n'; }
+    if warp_own_country >/dev/null; then fail 'an unknown country counted as known'; fi
+    pass 'the own country has a second source'
 )
 
 test_warp_registration_accepts_only_complete_identities() (
@@ -6459,6 +6561,9 @@ test_updater_success_stages_locally_and_preserves_permissions
 test_updater_refuses_downgrade_end_to_end
 test_warp_exit_is_added_once_removed_cleanly_and_never_blocks_a_start
 test_warp_command_keeps_the_working_identity_until_a_new_one_answers
+test_warp_change_that_does_not_start_is_taken_back
+test_warp_exit_leaves_the_users_own_rules_alone
+test_warp_own_country_has_a_second_source
 test_warp_registration_accepts_only_complete_identities
 test_warp_trial_leaves_no_engine_no_key_and_no_lock
 test_updater_rejects_failed_download_even_if_candidate_is_valid_bash

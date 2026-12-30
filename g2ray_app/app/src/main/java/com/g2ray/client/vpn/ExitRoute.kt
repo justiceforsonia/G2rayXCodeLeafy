@@ -121,14 +121,17 @@ internal class ExitManager(
     fun refresh() {
         scope.launch {
             val seen = readAddress()
+            // One lost answer says nothing, but without a VPN there is no address that Meta could have judged.
+            val ended = seen == null && !connected.first()
             _state.update { if (it.busy) it else it.copy(seen = seen, route = savedRoute(),
-                message = if (seen != null && it.seen != null && seen.ip != it.seen.ip) "" else it.message) }
+                message = if (seen != null && it.seen != null && seen.ip != it.seen.ip || ended && it.message in VERDICTS) ""
+                else it.message) }
         }
     }
 
     fun choose(route: ExitRoute) = run {
         if (route == ExitRoute.Cloudflare && needsSetup()) {
-            say("Setting up Cloudflare on the server. This takes about 30 seconds")
+            say("Setting up Cloudflare on the server. This takes about a minute")
             val server = requireTarget()
             command(server, "enable")
             preferences.addCloudflareReady(server.codespace)
@@ -172,9 +175,8 @@ internal class ExitManager(
                 say("Meta AI refuses this address. Asking the server")
                 cloudflare = opensMetaAiThroughCloudflare(server ?: requireTarget())
             }
-            // Nobody agreed to a restart of another server.
-            if (target()?.codespace != server?.codespace) throw Refused("Another Codespace is active now, so the search stopped.")
-            changeAddress("Meta AI refuses this address. New address ${attempt + 1} of $MAX_CHANGES: ", cloudflare)
+            changeAddress(server ?: requireTarget(),
+                "Meta AI refuses this address. New address ${attempt + 1} of $MAX_CHANGES: ", cloudflare)
         }
         say("Meta AI refused $MAX_CHANGES new addresses as well. " +
             if (cloudflare) "Try again later." else "Set up Cloudflare instead: it does not depend on luck.")
@@ -201,11 +203,14 @@ internal class ExitManager(
     }
 
     private suspend fun changeAddress(
+        server: ExitTarget = requireTarget(),
         prefix: String = "",
         cloudflare: Boolean = !newAddressRestartsServer()
     ) {
-        val server = requireTarget()
         val before = readAddress()
+        // All this took time. Nobody agreed to a change of another server, and without a VPN nobody starts this one again.
+        if (target()?.codespace != server.codespace) throw Refused("Another Codespace is active now, so nothing was changed.")
+        if (!connected.first()) throw Refused("The VPN is not connected, so nothing was changed.")
         if (cloudflare) {
             say("${prefix}asking Cloudflare".replaceFirstChar(Char::uppercase))
             command(server, "renew")
@@ -213,7 +218,13 @@ internal class ExitManager(
             say("${prefix}restarting the server. This takes about two minutes".replaceFirstChar(Char::uppercase))
             if (!stopServer(server.codespace, server.token)) throw Refused("GitHub did not accept the restart. Try again later.")
             // The VPN notices the stopped server by itself, starts it and connects again.
-            withTimeoutOrNull(90_000L) { connected.first { !it } }
+            if (withTimeoutOrNull(STOP_LIMIT_MS) { connected.first { !it } } == null) {
+                // Nobody knows what became of the restart, so the search must not ask for the next one.
+                val now = readAddress()
+                _state.update { it.copy(seen = now ?: it.seen) }
+                throw Refused(if (now != null && before != null && now.ip != before.ip) "New address: ${describe(now)}."
+                    else "GitHub accepted the restart, but the server still runs. Look again in a few minutes.")
+            }
         }
         val after = waitForAddress() ?: throw Refused("The server is not back yet. The VPN keeps trying.")
         say(if (before != null && before.ip == after.ip) "The address stayed ${describe(after)}."
@@ -239,14 +250,18 @@ internal class ExitManager(
         val script = serverScript(action, newId())
         var error = "The server did not answer."
         // The server says "restarting" and then restarts its Xray, through which this connection may run.
-        // If the answer is lost, asking again only reads the result.
-        for (attempt in 1..4) {
+        // Asking again only reads the result, also after a lost answer.
+        for (attempt in 1..5) {
             val result = remote.run(server.token, server.codespace, script, COMMAND_LIMIT_SECONDS) {}
             result.values["error"]?.let { throw Refused("$it.") }
-            if (result.values["restarting"] == "yes") return pause(RESTART_MS)
             if (result.values["warp"] == "ready") return
+            if (result.values["restarting"] == "yes") {
+                error = UNCONFIRMED
+                pause(RESTART_MS)
+                continue
+            }
             if (result.exitCode == TOO_OLD) throw Refused("The server is too old for this. Update it first: Settings, Update all Codespaces.")
-            error = result.error ?: error
+            if (error != UNCONFIRMED) error = result.error ?: error
             if (result.httpCode in 400..499) break
             pause(attempt * 3_000L)
         }
@@ -257,6 +272,10 @@ internal class ExitManager(
         const val MAX_CHANGES = 3
         private const val RETURN_LIMIT_MS = 240_000L
         private const val RESTART_MS = 5_000L
+        // GitHub needs 40-50 s to stop a server, and the VPN up to a minute more to be sure of it.
+        private const val STOP_LIMIT_MS = 150_000L
+        private const val UNCONFIRMED = "The server restarts, but has not confirmed it yet. Try again in a minute."
+        private val VERDICTS by lazy { setOf(describe(MetaAiAnswer.Accepted), describe(MetaAiAnswer.Refused)) }
         private const val TOO_OLD = 2
         // Connecting takes about 20 seconds, the command itself less than 10.
         private const val COMMAND_LIMIT_SECONDS = 60

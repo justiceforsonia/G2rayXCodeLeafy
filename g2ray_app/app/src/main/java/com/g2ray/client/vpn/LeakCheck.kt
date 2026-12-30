@@ -20,6 +20,7 @@ import okhttp3.Request
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.Proxy
@@ -40,7 +41,11 @@ internal data class LeakFindings(
     val timeZone: String,
     val timeZoneCountry: String?,
     val simCountries: Set<String>,
-    val locationOn: Boolean?
+    val locationOn: Boolean?,
+    /** Whether Android hands all of IPv6 to the VPN or refuses it, so that nothing of it goes past. */
+    val vpnTakesIpv6: Boolean,
+    /** Something answered over IPv6, whatever it said. */
+    val ipv6Replied: Boolean = false
 )
 
 /** Shows what websites, calls and other apps can learn about this phone while the VPN is on. */
@@ -65,7 +70,8 @@ internal object LeakCheck {
         try {
             coroutineScope {
                 val website = async { trace(client, TRACE) }
-                val ipv6 = async { trace(client, TRACE_IPV6) }
+                var ipv6Replied = false
+                val ipv6 = async { trace(client, TRACE_IPV6) { ipv6Replied = true } }
                 val call = async { answered { runInterruptible(block = ::stunAddress) } }
                 val telephony = context.getSystemService(TelephonyManager::class.java)
                 val answers = Triple(website.await(), ipv6.await(), call.await())
@@ -85,7 +91,10 @@ internal object LeakCheck {
                     simCountries = listOfNotNull(telephony?.simCountryIso, telephony?.networkCountryIso)
                         .filter { it.length == 2 }.map(String::uppercase).toSet(),
                     locationOn = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
-                        context.getSystemService(LocationManager::class.java)?.isLocationEnabled else null
+                        context.getSystemService(LocationManager::class.java)?.isLocationEnabled else null,
+                    vpnTakesIpv6 = cm.getLinkProperties(vpn)?.routes.orEmpty()
+                        .any { it.destination.prefixLength == 0 && it.destination.address is Inet6Address },
+                    ipv6Replied = ipv6Replied
                 ))
             }
         } finally {
@@ -113,7 +122,9 @@ internal object LeakCheck {
         })
         add(when {
             found.ipv6 == null && site == null -> "NOT TESTED  IPv6: no answer."
-            found.ipv6 == null -> "OK  IPv6: nothing gets out, so no IPv6 address is visible."
+            found.ipv6 == null && found.ipv6Replied -> "CHECK  IPv6: there was an answer, but without an address. Try again."
+            found.ipv6 == null && !found.vpnTakesIpv6 -> "NOT TESTED  IPv6: no answer, but Android would let it past the VPN."
+            found.ipv6 == null -> "OK  IPv6: Android lets none of it past the VPN, so no IPv6 address is visible."
             own(found.ipv6.ip) -> "LEAK  Websites see this phone's own IPv6 address."
             found.ipv6.country in home -> "CHECK  IPv6 shows ${short(found.ipv6.ip)} in ${found.ipv6.country}, the country of this phone."
             found.ipv6.country == null -> "CHECK  IPv6 shows ${short(found.ipv6.ip)}, but its country is unknown. Try again."
@@ -181,8 +192,9 @@ internal object LeakCheck {
         return null
     }
 
-    internal suspend fun trace(client: OkHttpClient, url: String = TRACE): SeenAddress? = answered {
+    internal suspend fun trace(client: OkHttpClient, url: String = TRACE, onReply: () -> Unit = {}): SeenAddress? = answered {
         SocksRoutePerformanceProbe.executeCancellable(client.newCall(Request.Builder().url(url).build())) { response ->
+            onReply()
             if (response.code != 200) null else response.body?.source()?.let { source ->
                 source.request(4_096)
                 parseTrace(source.buffer.snapshot(minOf(source.buffer.size, 4_096L).toInt()).utf8())

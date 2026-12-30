@@ -10,7 +10,7 @@ class LeakCheckTest {
     private val clean = LeakFindings(
         website = SeenAddress("203.0.113.7", "US"), ipv6 = null, callAddress = "203.0.113.7",
         ownAddresses = setOf("10.20.30.40", "2001:db8:0:0:0:0:0:9"), blocking = true, policy = RoutingPolicy(),
-        timeZone = "America/New_York", timeZoneCountry = "US", simCountries = setOf("IR"), locationOn = false
+        timeZone = "America/New_York", timeZoneCountry = "US", simCountries = setOf("IR"), locationOn = false, vpnTakesIpv6 = true
     )
     private fun report(found: LeakFindings) = LeakCheck.report(found)
     private fun lines(found: LeakFindings, mark: String) = report(found).lines().filter { it.startsWith(mark) }
@@ -53,6 +53,9 @@ class LeakCheckTest {
         val silent = lines(clean.copy(website = null), "NOT TESTED")
         assertTrue(silent.toString(), silent.size == 2 && silent[0].contains("Websites") && silent[1].contains("IPv6"))
         assertTrue(lines(clean.copy(callAddress = null), "NOT TESTED").single().contains("Calls"))
+        // Silence means "blocked" only if Android hands all of IPv6 to the VPN.
+        assertTrue(lines(clean.copy(vpnTakesIpv6 = false), "NOT TESTED").single().contains("IPv6"))
+        assertTrue(lines(clean.copy(ipv6Replied = true), "CHECK").single().contains("IPv6"))
         assertEquals(1, lines(clean.copy(callAddress = "198.51.100.9"), "CHECK").size)
     }
 

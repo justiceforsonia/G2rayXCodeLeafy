@@ -3524,8 +3524,11 @@ refresh_warp_exit() {
     [[ "$outbound" != null ]] || grep -qE '"warp(-or-direct)?"' "$CONFIG_FILE" || return 0
     tmp=$(mktemp "${CONFIG_FILE}.warp.XXXXXX.json") || return 0
     if ! jq --argjson warp "$outbound" '
+        # Only what this function adds itself. Other rules for the same route belong to the user.
+        def ours: .balancerTag == "warp-or-direct" or .outboundTag == "warp" or
+            (.vlessRoute == "1" and .outboundTag == "direct" and .port == "53,443,853");
         .outbounds = ((.outbounds // []) | map(select(.tag != "warp")))
-        | .routing.rules = ((.routing.rules // []) | map(select(.balancerTag != "warp-or-direct" and .outboundTag != "warp" and .vlessRoute != "1")))
+        | .routing.rules = ((.routing.rules // []) | map(select(ours | not)))
         | .routing.balancers = ((.routing.balancers // []) | map(select(.tag != "warp-or-direct")))
         | if (.observatory.subjectSelector // []) == ["warp"] then del(.observatory) else . end
         | if $warp == null or .observatory != null then . else
@@ -3621,7 +3624,7 @@ warp_try() (
 # Whether the config already has exactly this identity.
 warp_in_config() {
     jq -e --argjson warp "$(warp_outbound_json "$WARP_FILE")" 'any(.outbounds[]?; . == $warp) and
-        any(.routing.rules[]?; .vlessRoute == "1" and .outboundTag == "direct")' "$CONFIG_FILE" >/dev/null 2>&1
+        any(.routing.rules[]?; .vlessRoute == "1" and .outboundTag == "direct" and .port == "53,443,853")' "$CONFIG_FILE" >/dev/null 2>&1
 }
 
 # Shows on a copy whether this server's Xray takes it, while the old engine still runs undisturbed.
@@ -3633,27 +3636,43 @@ warp_fits() {
     return "$fits"
 }
 
-# The country websites see without WARP. Empty if nobody answers.
+# The country websites see without WARP. Fails if nobody knows it.
 warp_own_country() {
-    curl -fsS -m 5 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | sed -nE 's/^loc=([A-Z]{2})$/\1/p'
+    local host country
+    for host in 1.1.1.1 www.cloudflare.com; do
+        country=$(curl -fsS -m 5 "https://${host}/cdn-cgi/trace" 2>/dev/null | sed -nE 's/^loc=([A-Z]{2})$/\1/p')
+        [[ -z "$country" || "$country" == XX ]] || { printf '%s\n' "$country"; return 0; }
+    done
+    return 1
+}
+
+# After a start that failed. If the engine kept its old config, the old identity comes back as well.
+# If the config already has the new one, that stays: the next start uses it, and it was tried before.
+warp_take_back() {
+    ! warp_in_config || return 1
+    if [[ -n "$1" ]]; then _atomic_write "$WARP_FILE" "$1"; else rm -f "$WARP_FILE"; fi
 }
 
 warp_running() { jq -e 'any(.outbounds[]?; .tag == "warp")' "$CONFIG_FILE" >/dev/null 2>&1; }
 
 # The lines "word=value" are read by the app.
 warp_command() {
-    local action="$1" seen candidate="" old="" own
+    local action="$1" seen candidate="" old="" new="" own
     command -v jq >/dev/null 2>&1 || { echo "error=jq is missing on the server"; return 1; }
     case "$action" in
         status)
             if ! warp_identity_valid; then echo "warp=off"; return 0; fi
             seen=$(warp_try "$WARP_FILE") || { echo "warp=unreachable"; return 1; }
-            echo "warp=$(warp_running && echo ready || echo waiting)"
+            echo "warp=$(warp_in_config && xray_listener_ready && echo ready || echo waiting)"
             printf 'address=%s\ncountry=%s\n' "${seen% *}" "${seen#* }" ;;
         enable|renew)
             [[ -f "$CONFIG_FILE" ]] || { echo "error=Generate a config first"; return 1; }
-            if [[ "$action" == enable ]] && warp_identity_valid && seen=$(warp_try "$WARP_FILE"); then :
+            # Nobody who asks for another address wants another country.
+            own=$(warp_own_country) || own=""
+            if [[ "$action" == enable ]] && warp_identity_valid && seen=$(warp_try "$WARP_FILE") &&
+                [[ -z "$own" || "${seen#* }" == "$own" ]]; then :
             else
+                [[ -n "$own" ]] || { echo "error=The country of this server is unknown right now. Nothing was changed. Try again"; return 1; }
                 candidate=$(mktemp "${WARP_FILE}.new.XXXXXX") || return 1
                 if ! warp_register "$candidate"; then
                     rm -f "$candidate"; echo "error=Cloudflare did not register this server"; return 1
@@ -3662,9 +3681,7 @@ warp_command() {
                     warp_unregister "$(cat "$candidate")"; rm -f "$candidate"
                     echo "error=Cloudflare WARP does not answer from this server"; return 1
                 fi
-                # Nobody who asks for another address wants another country.
-                own=$(warp_own_country) || own=""
-                if [[ -n "$own" && "${seen#* }" != "$own" ]]; then
+                if [[ "${seen#* }" != "$own" ]]; then
                     warp_unregister "$(cat "$candidate")"; rm -f "$candidate"
                     echo "error=Cloudflare offered an address in ${seen#* } instead of ${own}. Nothing was changed"; return 1
                 fi
@@ -3684,7 +3701,13 @@ warp_command() {
                 # The app may be connected through this engine: tell it before the line goes dead.
                 echo "restarting=yes"
                 sleep "${G2RAY_WARP_ANSWER_SEC:-2}"
-                start_xray >/dev/null 2>&1 && wait_for_port >/dev/null 2>&1 || { echo "error=The server did not restart"; return 1; }
+                if ! start_xray >/dev/null 2>&1 || ! wait_for_port >/dev/null 2>&1; then
+                    if [[ -n "$candidate" ]]; then
+                        new=$(cat "$WARP_FILE" 2>/dev/null || true)
+                        if with_runtime_lock warp_take_back "$old"; then warp_unregister "$new"; fi
+                    fi
+                    echo "error=The server did not restart"; return 1
+                fi
             fi
             # Only now does nothing use it any more.
             [[ -z "$old" ]] || warp_unregister "$old"

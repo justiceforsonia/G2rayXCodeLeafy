@@ -214,3 +214,53 @@ separate engine on the real server, and tests that failed before each fix.
   0.1 s, no packet for Meta outside the VPN, and the browser process was gone.
 - Not tried: this version on a phone, and the real Meta page with "accepted" in this version (only sample
   pages in the real browser component; the line was too slow for the detour through the server).
+
+# Fourth round, against 279deb6
+
+One review with a patch of tests (six for the app, one for the server) and no fixes. All its tests were run.
+It names nine problems "confirmed", seven of them "High". Every place it points at is real. None of them
+shows the phone's address, as the review says itself. How likely each one is, is another matter.
+
+## Right, now fixed
+
+| Claim | What it meant in practice | Fix |
+| --- | --- | --- |
+| Success is reported although the restart failed | True. "restarting=yes" counted as done after 5 s. Websites were read again afterwards, so the text on the screen was right, but the server was remembered as set up. | The app asks for the result of the same command until the server confirms it. Only then is it saved |
+| A failed change replaces the old identity | True, with little harm: the new one had been tried and the next start would have used it. | If the engine kept its old config, the old identity comes back and the new registration ends. If the config already has the new one, both stay together |
+| Status says "ready" while the engine is down | True. It looked only for the word in the config. | Ready needs this very identity in the config and an engine that answers |
+| A change of account or a disconnect during the address lookup still stops the server | True, within a window of a few seconds. The server of the question was stopped, not another one. Without a VPN nobody would have started it again. | Both are checked again right before the change |
+| Up to three stops if the VPN never notices the first one | True, but only if GitHub accepts a stop and the server runs on. | The search ends there and says what is known. The wait is 150 s now, because a slow stop must not look like none |
+| An exit in another country is accepted if the own country is unknown | True. It needs Cloudflare's trace page to fail directly while it works through WARP. | A second source is asked. If both fail, nothing changes. An existing exit in another country is replaced when Cloudflare is chosen again |
+| A user's own rule for `vlessRoute` 1 is deleted | True. This app uses that number, so such a rule is unlikely, but it is not ours to delete. | Only the rules this script writes are replaced |
+| Silence over IPv6 counts as protection | Half right. Silence is the normal and wanted result, because Android gives IPv6 to the VPN or refuses it. But that was assumed and not looked at, and an error page counted as silence. | "OK" now needs Android's own route table to show it (`::/0 unreachable` on the phone, whose mobile line does have IPv6). Any answer without an address is a "CHECK" |
+| Meta's old refusal stays on the screen after a disconnect | True. | It goes with the VPN. Reasons such as "the VPN stopped" stay, and so does the result if a single lookup gets lost |
+
+## Not adopted as proposed
+
+- **IPv6 without an answer is always "not tested".** Then every protected phone would show an open point for
+  ever, and nobody would read it any more. The proposed test asks for exactly that.
+- **Always put the old identity back.** If the config already has the new one, the next start would go back
+  and forth, and the registration in use would be ended.
+- **Block meta.ai and the Cloudflare route while WARP is down.** The server's own address takes over then. It
+  is in the same country and is not the phone's. Blocking would only cost connections.
+- **A fixed "US only" setting.** The exit has to be in the country of the server, and the server is in the US.
+  A second setting could only contradict the first.
+- **Never stop a server whose start went unanswered.** Rejected in the third round as well: it uses up free hours.
+- **End the Meta check when the VPN is only "blocked".** Its process has no other network, so it cannot leak.
+  It ends by itself without a clear answer.
+
+## Notes on the review itself
+
+- "I reproduced three shutdown requests" happened in a test with a made-up server, not on GitHub.
+- "GitHub Actions: no runs" is intended. The account stays quiet, all suites run here.
+- The backup file of the last round needs the older ones, that is right. There is a complete one now.
+- Its server test compares files byte by byte, which fails on Windows, because `jq` writes other line ends there.
+  Compared by content, all four of its checks pass now. Its five tests of the exit address pass unchanged, the sixth asks for the IPv6 rule refused above.
+
+## Tests of this round
+
+- App: 1,180 of 1,180 and lint, plus the five exit tests of the review, word for word. With the old code
+  exactly the 6 cases with new expectations failed.
+- Server: behaviour 244 of 244, static 67. The old code fails all four new or changed WARP cases. Those and the lock
+  and clean-up cases also passed on the Codespace's own Linux. Two parts of the suite had to be continued on
+  the busy Windows PC in these two rounds, each time for a reason outside the project's code.

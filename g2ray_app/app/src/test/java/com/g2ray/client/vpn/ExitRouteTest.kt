@@ -211,6 +211,9 @@ class ExitRouteTest {
         var cloudflareState: String? = null
         var statusReply: RemoteResult? = null
         var onStop: () -> Unit = {}
+        var beforeAddress: () -> Unit = {}
+        var dropOnStop = true
+        var addressAnswers = true
         var codespace = "test-space-abc123"
         var remoteAnswers = ArrayDeque<RemoteResult>()
         val ready = RemoteResult(0, mapOf("warp" to "ready"))
@@ -230,8 +233,8 @@ class ExitRouteTest {
                 if (actions.last().startsWith("status")) statusReply ?: RemoteResult(0, mapOf("warp" to (cloudflareState ?: if (cloudflareOnServer) "ready" else "off")))
                 else { if (actions.last().startsWith("renew")) cloudflareAddress++; remoteAnswers.removeFirstOrNull() ?: ready }
             },
-            stopServer = { _, _ -> actions += "stop"; address++; drop(); onStop(); true },
-            readAddress = { if (connected.value) seen() else null },
+            stopServer = { _, _ -> actions += "stop"; address++; if (dropOnStop) drop(); onStop(); true },
+            readAddress = { beforeAddress(); if (connected.value && addressAnswers) seen() else null },
             askMetaAi = { metaAnswer ?: if ((if (cloudflareOnServer) "104.28.0.$cloudflareAddress" else seen().ip) in accepted) MetaAiAnswer.Accepted else MetaAiAnswer.Refused },
             connected = connected,
             reconnect = { actions += "reconnect"; if (running) drop(); running },
@@ -382,7 +385,95 @@ class ExitRouteTest {
         lab.manager.findForMetaAi()
         advanceUntilIdle()
         assertEquals(listOf("status0a1b2c3d", "stop"), lab.actions)
-        assertEquals("Another Codespace is active now, so the search stopped.", lab.manager.state.value.message)
+        assertEquals("Another Codespace is active now, so nothing was changed.", lab.manager.state.value.message)
+    }
+
+    /** Reading the address takes seconds, and the server stops for all devices. */
+    @Test
+    fun aChangeWhileTheAddressIsReadStopsNoServer() = runTest {
+        for (restarts in listOf(true, false)) {
+            val switched = Lab(this, emptySet())
+            if (!restarts) switched.cloudflareOnServer = true
+            switched.beforeAddress = { switched.codespace = "other-space-xyz789" }
+            switched.manager.findForMetaAi()
+            advanceUntilIdle()
+            assertEquals(listOf("status0a1b2c3d"), switched.actions)
+            assertEquals("Another Codespace is active now, so nothing was changed.", switched.manager.state.value.message)
+        }
+        // Without a VPN nobody would start the server again.
+        val ended = Lab(this, emptySet())
+        ended.beforeAddress = { ended.connected.value = false }
+        ended.manager.newAddress()
+        advanceUntilIdle()
+        assertEquals(emptyList<String>(), ended.actions)
+        assertEquals("The VPN is not connected, so nothing was changed.", ended.manager.state.value.message)
+    }
+
+    @Test
+    fun aRestartThatNobodyNoticedIsNotAskedForAgain() = runTest {
+        val moved = Lab(this, emptySet())
+        moved.dropOnStop = false
+        moved.manager.findForMetaAi()
+        advanceUntilIdle()
+        assertEquals(listOf("status0a1b2c3d", "stop"), moved.actions)
+        assertEquals("New address: 20.0.0.2 (US, Codespace).", moved.manager.state.value.message)
+
+        val still = Lab(this, emptySet())
+        still.dropOnStop = false
+        still.onStop = { still.address-- }
+        still.manager.findForMetaAi()
+        advanceUntilIdle()
+        assertEquals(listOf("status0a1b2c3d", "stop"), still.actions)
+        assertTrue(still.manager.state.value.message, still.manager.state.value.message.startsWith("GitHub accepted the restart, but"))
+    }
+
+    @Test
+    fun aRestartThatFailsIsNotSavedAsSetUp() = runTest {
+        val restarting = RemoteResult(0, mapOf("restarting" to "yes"))
+        val failed = Lab(this, emptySet())
+        failed.remoteAnswers += restarting
+        failed.remoteAnswers += RemoteResult(1, mapOf("restarting" to "yes", "error" to "The server did not restart"))
+        failed.manager.choose(ExitRoute.Cloudflare)
+        advanceUntilIdle()
+        assertEquals("The same command only reads the result", List(2) { "enable0a1b2c3d" }, failed.actions)
+        assertEquals("The server did not restart.", failed.manager.state.value.message)
+        assertTrue(failed.manager.needsSetup())
+        assertEquals(ExitRoute.Codespace, failed.preferences.getExitRoute())
+
+        val silent = Lab(this, emptySet())
+        silent.remoteAnswers += restarting
+        repeat(9) { silent.remoteAnswers += RemoteResult(null, error = "The connection to the Codespace was lost.") }
+        silent.manager.choose(ExitRoute.Cloudflare)
+        advanceUntilIdle()
+        assertTrue(silent.manager.needsSetup())
+        assertEquals("The server restarts, but has not confirmed it yet. Try again in a minute.", silent.manager.state.value.message)
+    }
+
+    @Test
+    fun anAnswerOfMetaDoesNotOutliveItsAddress() = runTest {
+        val lab = Lab(this, emptySet())
+        lab.manager.checkMetaAi()
+        advanceUntilIdle()
+        // One lost answer is no new address.
+        lab.addressAnswers = false
+        lab.manager.refresh()
+        advanceUntilIdle()
+        assertEquals("Meta AI refuses this address.", lab.manager.state.value.message)
+        lab.connected.value = false
+        lab.manager.refresh()
+        advanceUntilIdle()
+        assertEquals("", lab.manager.state.value.message)
+
+        val stopped = Lab(this, emptySet())
+        stopped.manager.refresh()
+        advanceUntilIdle()
+        stopped.metaAnswer = MetaAiAnswer.NoVpn
+        stopped.manager.checkMetaAi()
+        advanceUntilIdle()
+        stopped.connected.value = false
+        stopped.manager.refresh()
+        advanceUntilIdle()
+        assertTrue("The reason must stay readable", stopped.manager.state.value.message.startsWith("The VPN stopped"))
     }
 
     @Test
@@ -412,7 +503,7 @@ class ExitRouteTest {
         lab.remoteAnswers += RemoteResult(0, mapOf("restarting" to "yes"))
         lab.manager.newAddress()
         advanceUntilIdle()
-        assertEquals(listOf("renew0a1b2c3d"), lab.actions)
+        assertEquals("The second one only reads the result", List(2) { "renew0a1b2c3d" }, lab.actions)
         assertEquals("The address stayed 104.28.0.1 (US, Cloudflare).", lab.manager.state.value.message)
     }
 }

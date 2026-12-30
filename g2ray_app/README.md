@@ -192,7 +192,7 @@ The card "Exit address" on the first screen shows the address websites see.
 
 - **Codespace** is the server's own address. It changes only with a restart of the server.
 - **Cloudflare** sends everything on from the server through Cloudflare WARP. The first
-  choice sets it up on the server (about 30 seconds) and needs a saved GitHub token. From
+  choice sets it up on the server (about a minute) and needs a saved GitHub token. From
   then on Meta AI always uses it, in both settings. Changing it does not need a disconnect
   and works with Always-on VPN and blocking.
 - **Check Meta AI** opens meta.ai in Android's browser component and says whether Meta
@@ -201,9 +201,9 @@ The card "Exit address" on the first screen shows the address websites see.
   the VPN's network: once the VPN ends, nothing in it has a connection. That process ends
   with the check, and a browser crash does not touch the VPN.
 - **New address** restarts the server (about two minutes without Internet) or, with
-  Cloudflare, asks for another Cloudflare address (about 40 seconds). It asks first whenever
+  Cloudflare, asks for another Cloudflare address (about a minute). It asks first whenever
   the server has to restart, also if Cloudflare is chosen but this account's server does not
-  have it yet.
+  have it yet. If the active Codespace changes or the VPN ends before that, nothing happens.
 - **Find an address Meta AI accepts** repeats check and new address, at most three times,
   because restarts count as activity on the GitHub account. It asks the server first: with
   Cloudflare set up, by any device, it takes a new Cloudflare address and restarts nothing.
