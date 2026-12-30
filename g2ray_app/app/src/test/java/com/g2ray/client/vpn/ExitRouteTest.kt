@@ -94,6 +94,8 @@ class ExitRouteTest {
         assertTrue("bash g2ray.sh --warp renew" in script)
         assertTrue("out=data/warp-command.0a1b2c3d" in script)
         assertTrue("grep -q -- '\"--warp\"' g2ray.sh || exit 2" in script)
+        // The connection may run through the server that restarts, so the answer has to come before that.
+        assertTrue("grep -qs '^restarting=yes' \"\$out\" && { echo \"restarting=yes\"; exit 0; }" in script)
         for ((action, id) in listOf("disable; id" to "0a1b2c3d", "enable" to "x; id")) {
             org.junit.Assert.assertThrows(IllegalArgumentException::class.java) { ExitManager.serverScript(action, id) }
         }
@@ -217,6 +219,7 @@ class ExitRouteTest {
         val lab = Lab(this, emptySet())
         lab.preferences.setExitRoute(ExitRoute.Cloudflare)
         lab.preferences.addCloudflareReady("test-space-abc123")
+        lab.remoteAnswers += RemoteResult(0, mapOf("restarting" to "yes"))
         lab.manager.newAddress()
         advanceUntilIdle()
         assertEquals(listOf("renew0a1b2c3d"), lab.actions)

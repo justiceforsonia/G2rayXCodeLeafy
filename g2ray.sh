@@ -3519,7 +3519,7 @@ refresh_warp_exit() {
     tmp=$(mktemp "${CONFIG_FILE}.warp.XXXXXX.json") || return 0
     if ! jq --argjson warp "$outbound" '
         .outbounds = ((.outbounds // []) | map(select(.tag != "warp")))
-        | .routing.rules = ((.routing.rules // []) | map(select(.balancerTag != "warp-or-direct" and .outboundTag != "warp")))
+        | .routing.rules = ((.routing.rules // []) | map(select(.balancerTag != "warp-or-direct" and .outboundTag != "warp" and .vlessRoute != "1")))
         | .routing.balancers = ((.routing.balancers // []) | map(select(.tag != "warp-or-direct")))
         | if (.observatory.subjectSelector // []) == ["warp"] then del(.observatory) else . end
         | if $warp == null or .observatory != null then . else
@@ -3529,6 +3529,8 @@ refresh_warp_exit() {
             | .routing.balancers += [{tag:"warp-or-direct", selector:["warp"], strategy:{type:"random"}, fallbackTag:"direct"}]
             | .routing.rules += [
                 {type:"field", domain:["domain:meta.ai"], balancerTag:"warp-or-direct"},
+                # Asked through WARP, public resolvers name servers on other continents.
+                {type:"field", vlessRoute:"1", ip:["1.1.1.1","1.0.0.1","8.8.8.8","8.8.4.4"], port:"53,443,853", outboundTag:"direct"},
                 {type:"field", vlessRoute:"1", balancerTag:"warp-or-direct"}]
           end
         | if .routing.balancers == [] then del(.routing.balancers) else . end
@@ -3636,7 +3638,10 @@ warp_command() {
             log_event INFO "warp_exit ${action} country=${seen#* }"
             # Only a changed identity needs a new engine; this interrupts connections for a moment.
             if ! jq -e --argjson warp "$(warp_outbound_json "$WARP_FILE")" 'any(.outbounds[]?; . == $warp) and
-                    any(.routing.rules[]?; .vlessRoute == "1")' "$CONFIG_FILE" >/dev/null 2>&1; then
+                    any(.routing.rules[]?; .vlessRoute == "1" and .outboundTag == "direct")' "$CONFIG_FILE" >/dev/null 2>&1; then
+                # The app may be connected through this engine: tell it before the line goes dead.
+                echo "restarting=yes"
+                sleep "${G2RAY_WARP_ANSWER_SEC:-2}"
                 start_xray >/dev/null 2>&1 && wait_for_port >/dev/null 2>&1 || { echo "error=The server did not restart"; return 1; }
             fi
             warp_running || { echo "error=This server's Xray is too old. Update the Codespace first"; return 1; }

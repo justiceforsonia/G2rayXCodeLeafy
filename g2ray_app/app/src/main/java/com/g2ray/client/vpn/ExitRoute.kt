@@ -198,10 +198,12 @@ internal class ExitManager(
     private suspend fun command(server: ExitTarget, action: String) {
         val script = serverScript(action, newId())
         var error = "The server did not answer."
-        // The server's Xray restarts, and this connection may run through it. Asking again only reads the result.
+        // The server says "restarting" and then restarts its Xray, through which this connection may run.
+        // If the answer is lost, asking again only reads the result.
         for (attempt in 1..4) {
-            val result = remote.run(server.token, server.codespace, script, 120) {}
+            val result = remote.run(server.token, server.codespace, script, COMMAND_LIMIT_SECONDS) {}
             result.values["error"]?.let { throw Refused("$it.") }
+            if (result.values["restarting"] == "yes") return pause(RESTART_MS)
             if (result.values["warp"] == "ready") return
             if (result.exitCode == 2) throw Refused("The server is too old for this. Update it first: Settings, Update all Codespaces.")
             error = result.error ?: error
@@ -214,6 +216,9 @@ internal class ExitManager(
     companion object {
         const val MAX_CHANGES = 3
         private const val RETURN_LIMIT_MS = 240_000L
+        private const val RESTART_MS = 5_000L
+        // Connecting takes about 20 seconds, the command itself less than 10.
+        private const val COMMAND_LIMIT_SECONDS = 60
 
         internal fun describe(seen: SeenAddress) =
             "${seen.ip} (${listOfNotNull(seen.country, if (seen.cloudflare) "Cloudflare" else "Codespace").joinToString(", ")})"
@@ -233,11 +238,16 @@ internal class ExitManager(
                 grep -q -- '"--warp"' g2ray.sh || exit 2
                 out=data/warp-command.$id
                 if [ ! -e "${'$'}out" ] && [ ! -e "${'$'}out.done" ]; then
+                    umask 077
                     rm -f data/warp-command.*
                     : > "${'$'}out"
                     setsid nohup bash -c 'bash g2ray.sh --warp $action > "${'$'}1" 2>/dev/null </dev/null; echo "code=${'$'}?" >> "${'$'}1"; mv "${'$'}1" "${'$'}1.done"' _ "${'$'}out" >/dev/null 2>&1 </dev/null &
                 fi
-                for i in ${'$'}(seq 1 100); do [ -e "${'$'}out.done" ] && break; sleep 1; done
+                for i in ${'$'}(seq 1 45); do
+                    [ -e "${'$'}out.done" ] && break
+                    grep -qs '^restarting=yes' "${'$'}out" && { echo "restarting=yes"; exit 0; }
+                    sleep 1
+                done
                 [ -e "${'$'}out.done" ] || { echo "error=The server is still working on it. Try again in a minute"; exit 1; }
                 cat "${'$'}out.done"
                 exit "${'$'}(sed -n 's/^code=//p' "${'$'}out.done")"

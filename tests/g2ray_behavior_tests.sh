@@ -288,7 +288,8 @@ test_warp_exit_is_added_once_removed_cleanly_and_never_blocks_a_start() (
         (.outbounds[-1].settings | .address == ["172.16.0.2/32"] and .noKernelTun and .reserved == [1,2,3]) and
         .routing.rules[0].outboundTag == "block" and .routing.rules[1].domain == ["domain:own.example"] and
         .routing.rules[2] == {"type":"field","domain":["domain:meta.ai"],"balancerTag":"warp-or-direct"} and
-        .routing.rules[3] == {"type":"field","vlessRoute":"1","balancerTag":"warp-or-direct"} and
+        (.routing.rules[3] | .vlessRoute == "1" and .outboundTag == "direct" and (.ip | index("8.8.8.8")) and .port == "53,443,853") and
+        .routing.rules[4] == {"type":"field","vlessRoute":"1","balancerTag":"warp-or-direct"} and (.routing.rules | length) == 5 and
         .routing.balancers[0].fallbackTag == "direct" and .observatory.subjectSelector == ["warp"]' \
         "$CONFIG_FILE" >/dev/null || fail 'the WARP exit is incomplete or comes before the blocking rules'
     [[ "$(stat -c %a "$CONFIG_FILE")" == 600 || "$OSTYPE" == msys* ]] || fail 'the config with the WARP key is readable by others'
@@ -297,7 +298,7 @@ test_warp_exit_is_added_once_removed_cleanly_and_never_blocks_a_start() (
     upgrade_config_dns && upgrade_config_dns
     refresh_warp_exit
     jq -e '([.outbounds[] | select(.tag == "warp")] | length) == 1 and (.routing.balancers | length) == 1 and
-        ([.routing.rules[] | select(.balancerTag == "warp-or-direct")] | length) == 2' \
+        (.routing.rules | length) == 6 and ([.routing.rules[] | select(.balancerTag == "warp-or-direct")] | length) == 2' \
         "$CONFIG_FILE" >/dev/null || fail 'a second start changed the WARP exit'
 
     # An Xray that does not know these fields refuses the file; the server must start without them.
@@ -316,7 +317,7 @@ test_warp_exit_is_added_once_removed_cleanly_and_never_blocks_a_start() (
 
 test_warp_command_keeps_the_working_identity_until_a_new_one_answers() (
     reset_runtime_paths
-    local output started="$TMP_ROOT/warp-started" removed="$TMP_ROOT/warp-removed"
+    local output started="$TMP_ROOT/warp-started" removed="$TMP_ROOT/warp-removed" G2RAY_WARP_ANSWER_SEC=0
     rm -f "$started" "$removed"
     write_test_vless_config
     xray_validate_config_file() { return 0; }
@@ -335,7 +336,7 @@ test_warp_command_keeps_the_working_identity_until_a_new_one_answers() (
 
     warp_try() { printf '104.28.0.9 US\n'; }
     output=$(warp_command renew) || fail 'renewal failed'
-    [[ "$output" == $'warp=ready\naddress=104.28.0.9\ncountry=US' && -e "$started" ]] || fail "unexpected answer: $output"
+    [[ "$output" == $'restarting=yes\nwarp=ready\naddress=104.28.0.9\ncountry=US' && -e "$started" ]] || fail "unexpected answer: $output"
     [[ "$(jq -r .id "$WARP_FILE")" == t.device-2 ]] || fail 'the new identity was not kept'
     rm -f "$started"
     output=$(warp_command enable) || fail 'enable failed'
