@@ -329,11 +329,14 @@ class GitHubCodespaceCoordinator(
         var firstRegularPollAtMs: Long? = null
         var pendingSession: String? = null
         suspend fun sleepBeforePoll(requestedMs: Long) {
-            // Nobody asks again after the last attempt, so whoever goes on from here need not wait.
-            if (attempts >= maxAttempts) return
             val remainingMs = (maxWaitMs - (nowMs() - startedAt)).coerceAtLeast(0L)
             val delayMs = minOf(requestedMs, remainingMs)
             if (delayMs > 0) sleep(delayMs)
+        }
+        // After the last attempt nobody asks here again, so whoever goes on need not wait. Not for a lost
+        // or refused start: the next one would follow at once, and GitHub refuses those.
+        suspend fun sleepUnlessLast(requestedMs: Long) {
+            if (attempts < maxAttempts) sleepBeforePoll(requestedMs)
         }
 
         while (attempts < maxAttempts && nowMs() - startedAt < maxWaitMs) {
@@ -547,7 +550,7 @@ class GitHubCodespaceCoordinator(
                                     // Check early once after an acknowledged start. Keep the
                                     // normal cadence for later polls and ambiguous POST replies.
                                     firstRegularPollAtMs = nowMs() + POLL_INTERVAL_MS
-                                    sleepBeforePoll(FIRST_CONFIRMED_START_POLL_MS)
+                                    sleepUnlessLast(FIRST_CONFIRMED_START_POLL_MS)
                                     continue
                                 }
                             }
@@ -600,7 +603,7 @@ class GitHubCodespaceCoordinator(
                     TRANSITION_POLL_INTERVAL_MS
                 } else POLL_INTERVAL_MS
             firstRegularPollAtMs = null
-            sleepBeforePoll(pollDelay)
+            sleepUnlessLast(pollDelay)
         }
 
         return GitHubCodespaceOutcome.TimedOut(

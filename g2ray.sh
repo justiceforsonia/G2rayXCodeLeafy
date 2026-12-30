@@ -999,7 +999,8 @@ sweep_stale_temp_files() {
            -o -name 'route_stats.??????' \
            -o -name 'dns-resolve.??????' \
            -o -name 'support-bundle.??????' \
-           -o -name 'warp.json.new.*' \) \
+           -o -name 'warp.json.new.*' \
+           -o -name 'config.json.warp.*' \) \
         -mmin +10 -exec rm -rf -- {} + 2>/dev/null || true
 }
 

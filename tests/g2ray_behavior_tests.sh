@@ -1476,12 +1476,21 @@ test_stale_temp_sweep_removes_only_old_owned_artifacts() {
     printf 'keep\n' > "$unrelated"
     mkdir -p "$old_dns"
     printf 'old dns\n' > "$old_dns/result"
-    touch -d '20 minutes ago' "$old_probe" "$old_dns" 2>/dev/null \
+    # Both hold the private key of WARP.
+    local old_identity="$DATA_DIR/warp.json.new.ABC123"
+    local old_copy="$DATA_DIR/config.json.warp.ABC123.json"
+    printf '{}\n' > "$old_identity"
+    printf '{}\n' > "$old_copy"
+    printf '{}\n' > "$DATA_DIR/config.json"
+    touch -d '20 minutes ago' "$old_probe" "$old_dns" "$old_identity" "$old_copy" "$DATA_DIR/config.json" 2>/dev/null \
         || fail "test environment cannot age temp artifacts"
 
     sweep_stale_temp_files
     [[ ! -e "$old_probe" ]] || fail "old route probe temp file was not swept"
     [[ ! -e "$old_dns" ]] || fail "old DNS temp directory was not swept"
+    [[ ! -e "$old_identity" ]] || fail "an identity that was never used was not swept"
+    [[ ! -e "$old_copy" ]] || fail "a trial copy of the config was not swept"
+    [[ -e "$DATA_DIR/config.json" ]] || fail "the config itself was swept"
     [[ -e "$fresh_probe" ]] || fail "fresh route probe temp file was swept"
     [[ -e "$unrelated" ]] || fail "unrelated file was swept"
     pass "stale temp sweep removes only old owned artifacts"

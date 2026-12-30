@@ -68,6 +68,22 @@ class GitHubCodespacesApiTest {
     }
 
     @Test
+    fun aLostOrRefusedEarlyStartIsNotFollowedByTheNextOneAtOnce() = runTest {
+        for (refused in listOf(true, false)) {
+            var now = 0L
+            val api = FakeGitHubApi(
+                ArrayDeque(listOf(Response.success(GitHubCodespaceResponse("demo", "Shutdown", false)))),
+                ArrayDeque(listOf(error(400, "Too many codespaces starting at the same time.")))
+            )
+            if (!refused) api.startIOException = java.io.IOException("lost")
+            GitHubCodespaceCoordinator(api, nowMs = { now }, sleep = { now += it })
+                .ensureAvailable("demo", "token", maxAttempts = 1, requireExactIdentity = true)
+            assertEquals(1, api.startCalls)
+            assertEquals("refused=$refused", 3_000L, now)
+        }
+    }
+
+    @Test
     fun aCancelBeforeTheStartIsNoStart() = runTest {
         var lost = 0
         val api = FakeGitHubApi(ArrayDeque(listOf(Response.success(GitHubCodespaceResponse("demo", "Shutdown", false)))))

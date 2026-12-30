@@ -196,12 +196,18 @@ separate engine on the real server, and tests that failed before each fix.
 
 ## Tests of this round
 
-- App: 1,175 of 1,175 and lint. With the old code put back, exactly the 9 cases with new checks failed.
+- App: 1,176 of 1,176 and lint. With the old code put back, exactly the 9 cases with new checks failed.
+- A last look at this round's own changes found two mistakes in them, both fixed with a test that fails on the
+  version before. After a lost or refused start the pause before the next one was skipped as well, and GitHub
+  refuses starts that follow at once. And a config copy of an interrupted WARP command, readable only for the
+  server's own user, stayed in `data`; old ones are swept now.
 - Release build with R8: `Codespace` and `Cloudflare` keep their names, the wider build check passes, 44 of 44
   tests of the build logic.
-- Server: behaviour 241 of 241 (the WARP cases again after the last change), static 67, hosting policy 11, exit
-  location 10, Python 71, Worker. The WARP, lock and update cases also passed on the Codespace's own
-  Linux, in a temporary folder. The old server code fails the three WARP cases.
+- Server: behaviour 241 of 241, static 67, hosting policy 11, exit location 10, Python 71, Worker. In the last
+  run of the behaviour suite one deadline test stopped its part on the overloaded PC: its helper had not
+  written anything within the one second it gets. It passed 5 of 5 without that load, and so did the tests
+  after it. The WARP, lock and update cases also passed on the Codespace's own Linux, in a temporary
+  folder. The old server code fails the three WARP cases.
 - Emulator with Android 16 and packets recorded: the real Meta page was read and its refusal recognised
   (the PC left through Australia that night). Browser process killed: "no clear answer", VPN still
   connected. Browser crashed: the same. VPN stopped while the page loaded, twice: the check ended within
