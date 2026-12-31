@@ -96,7 +96,7 @@ bash ./g2ray.sh --warp disable   # remove the registration and the exit
   `0001` into the third group of the user ID, which Xray offers to the routing rules as
   `vlessRoute`. Other clients can use a link changed in the same way.
 - If WARP stops answering, the server uses its own address again within about a minute.
-  An engine keeps one port towards Cloudflare, and sometimes nothing ever comes back to it.
+  An engine keeps one port towards Cloudflare, and to about one port in five nothing ever comes back.
   The server notices that within about seven minutes and starts its engine again, which
   interrupts connections for a moment. It does so only if Cloudflare answers another
   engine at the same time, and at most every ten minutes.

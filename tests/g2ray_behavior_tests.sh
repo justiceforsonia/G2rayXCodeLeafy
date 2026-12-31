@@ -447,11 +447,18 @@ test_warp_change_that_does_not_start_is_taken_back() (
 
 test_warp_is_judged_by_what_the_running_engine_does() (
     reset_runtime_paths
-    local page url_file="$TMP_ROOT/asked-url" outbound_file="$TMP_ROOT/asked-outbound" result
+    local page curl_code=0 plain='' url_file="$TMP_ROOT/asked-url" outbound_file="$TMP_ROOT/asked-outbound" result
     write_test_vless_config
     jq '.inbounds[0].port = 8443 | .inbounds[0].streamSettings.xhttpSettings.path = "/own"' "$CONFIG_FILE" > "$CONFIG_FILE.new"
     mv "$CONFIG_FILE.new" "$CONFIG_FILE"
-    warp_trace() { printf '%s' "$1" > "$outbound_file"; printf '%s' "$2" > "$url_file"; printf '%s' "$page"; }
+    # "plain" is the answer to the same question without the wish for Cloudflare.
+    warp_trace() {
+        if [[ "$1" != *11111111-2222-0001-8444-555555555555* ]]; then
+            [[ "$1" == *11111111-2222-4333-8444-555555555555* && -n "$plain" ]] || return 35
+            printf '%s' "$plain"; return 0
+        fi
+        printf '%s' "$1" > "$outbound_file"; printf '%s' "$2" > "$url_file"; printf '%s' "$page"; return "$curl_code"
+    }
     page=$'ip=104.28.0.9\nloc=US\nwarp=on'
     [[ "$(warp_seen)" == '104.28.0.9 US' ]] || fail 'a working exit was not recognised'
     # The way of the app: its user ID with the mark of the route, and an address the server does send through WARP.
@@ -467,6 +474,17 @@ test_warp_is_judged_by_what_the_running_engine_does() (
         warp_seen >/dev/null || result=$?
         [[ "$result" == 2 ]] || fail "no usable answer counted as an answer: $result"
     done
+    # Right after a start, a silent Cloudflare swallows the question. That was once taken for "nothing is known".
+    page='' curl_code=35 plain=$'ip=20.0.0.1\nloc=US\nwarp=off' result=0
+    warp_seen >/dev/null || result=$?
+    [[ "$result" == 1 ]] || fail "a Cloudflare that swallows everything was not recognised: $result"
+    # A website that refuses WARP visitors did get the question, and an engine that answers nobody says nothing about WARP.
+    curl_code=22 result=0
+    warp_seen >/dev/null || result=$?
+    [[ "$result" == 2 ]] || fail "a website that refused counted against WARP: $result"
+    curl_code=35 plain='' result=0
+    warp_seen >/dev/null || result=$?
+    [[ "$result" == 2 ]] || fail "an engine that answers nobody counted against WARP: $result"
     pass 'WARP is judged by what the running engine does'
 )
 
@@ -513,11 +531,12 @@ test_warp_change_goes_on_until_the_new_engine_gets_through() (
 
 test_warp_that_went_silent_gets_a_new_engine_but_rarely() (
     reset_runtime_paths
-    local starts="$TMP_ROOT/warp-starts" tries="$TMP_ROOT/warp-tries" seen=1
+    local starts="$TMP_ROOT/warp-starts" tries="$TMP_ROOT/warp-tries" seen=1 dead=0
     write_test_vless_config
     xray_validate_config_file() { return 0; }
     xray_listener_ready() { return 0; }
-    start_xray() { echo start >> "$starts"; }
+    # "dead" new engines get a port without an answer as well, the next one gets through.
+    start_xray() { echo start >> "$starts"; refresh_warp_exit; if (( dead > 0 )); then dead=$((dead - 1)); else seen=0; fi; }
     wait_for_port() { return 0; }
     warp_seen() { return "$seen"; }
     warp_try() { echo try >> "$tries"; echo '104.28.0.9 US'; }
@@ -536,23 +555,30 @@ test_warp_that_went_silent_gets_a_new_engine_but_rarely() (
     [[ "$(count "$starts")" == 0 && ! -e "$DATA_DIR/warp-silent" ]] || fail 'no answer at all counted against WARP'
 
     seen=1; warp_keep_alive; warp_keep_alive
-    [[ "$(count "$starts")" == 1 && "$(count "$tries")" == 1 ]] || fail 'an engine that is stuck was not replaced'
+    [[ "$(count "$starts")" == 1 && "$(count "$tries")" == 1 && "$seen" == 0 ]] || fail 'an engine that is stuck was not replaced'
+    # The next one goes silent within ten minutes, and its first successor gets a silent port as well.
+    seen=1 dead=1
     for _ in 1 2 3 4 5; do warp_keep_alive; done
     [[ "$(count "$starts")" == 1 && "$(count "$tries")" == 1 ]] || fail 'the engine was replaced again within ten minutes'
     echo $(( $(date +%s) - 601 )) > "$DATA_DIR/warp-tried"
     warp_keep_alive
-    [[ "$(count "$starts")" == 2 ]] || fail 'nobody tried again after ten minutes'
+    [[ "$(count "$starts")" == 3 && "$seen" == 0 ]] || fail 'the repair ended with an engine that is stuck as well'
+    # Trying another entrance changed the identity file. The engine still needs its repair.
+    jq '.endpoint = "162.159.192.1:500"' "$WARP_FILE" > "$WARP_FILE.x" && mv "$WARP_FILE.x" "$WARP_FILE"
+    rm -f "$DATA_DIR/warp-tried"
+    seen=1; warp_keep_alive; warp_keep_alive
+    [[ "$(count "$starts")" == 4 ]] && warp_in_config || fail 'an engine with another entrance was never repaired'
 
     # Cloudflare is down for everybody: a new engine would not help.
     warp_try() { echo try >> "$tries"; return 1; }
-    rm -f "$DATA_DIR/warp-tried"; : > "$tries"
+    rm -f "$DATA_DIR/warp-tried"; : > "$tries"; seen=1
     for _ in 1 2 3 4 5; do warp_keep_alive; done
-    [[ "$(count "$starts")" == 2 && "$(count "$tries")" == 1 ]] || fail 'an outage at Cloudflare interrupted everybody'
+    [[ "$(count "$starts")" == 4 && "$(count "$tries")" == 1 ]] || fail 'an outage at Cloudflare interrupted everybody'
     # The engine itself is down: that is not about WARP.
     xray_listener_ready() { return 1; }
     rm -f "$DATA_DIR/warp-tried"
     warp_keep_alive
-    [[ "$(count "$starts")" == 2 && ! -e "$DATA_DIR/warp-silent" ]] || fail 'WARP was blamed for an engine that is down'
+    [[ "$(count "$starts")" == 4 && ! -e "$DATA_DIR/warp-silent" ]] || fail 'WARP was blamed for an engine that is down'
     pass 'WARP that went silent gets a new engine, but rarely'
 )
 
@@ -645,9 +671,24 @@ SH
     [[ "$(wc -l < "$log")" -eq 2 ]] || fail 'an entrance was tried twice'
     ! grep -q ' held ' "$log" || fail 'the trial engine holds the lock of the command'
 
+    # One port in five stays without an answer, so one silent port at every entrance says little.
+    rm -f "$log" "$log.last"
+    curl() {
+        while [[ ! -s "$log" || "$(tail -n 1 "$log")" == "$(cat "$log.last" 2>/dev/null)" ]]; do sleep 0.1; done
+        tail -n 1 "$log" > "$log.last"
+        [[ "$(wc -l < "$log")" -ge 3 ]] || return 35
+        printf 'ip=104.28.0.9\nloc=US\nwarp=on\n'
+    }
+    seen=$(warp_try "$WARP_FILE") || fail 'gave up after one silent port at every entrance'
+    [[ "$seen" == '104.28.0.9 US' && "$(wc -l < "$log")" -eq 3 ]] || fail "unexpected second round: $seen"
+
     # Cut off in the middle, as by a lost connection.
     rm -f "$log"
-    curl() { while [[ ! -s "$log" ]]; do sleep 0.1; done; : > "$log.asked"; command sleep 3; return 1; }
+    curl() {
+        [[ ! -e "$log.asked" ]] || return 1
+        while [[ ! -s "$log" ]]; do sleep 0.1; done
+        : > "$log.asked"; command sleep 3; return 1
+    }
     warp_try "$WARP_FILE" >/dev/null 2>&1 &
     for _i in {1..100}; do [[ -e "$log.asked" ]] && break; sleep 0.1; done
     read -r engine trial _i < "$log"

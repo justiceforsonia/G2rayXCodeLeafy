@@ -277,5 +277,16 @@ shows the phone's address, as the review says itself. How likely each one is, is
 - Fix: the server asks through its running engine, the way the app does. `renew` and `enable` start the engine
   again, up to three times, until websites see Cloudflare, and otherwise say that they do not. The supervisor looks
   every five minutes. The app no longer calls the server's own address a "new address".
-- Tests: 3 new ones for the server (247) and 1 for the app (1,181). On the real server the new question
-  recognised the fault while it lasted.
+- Tests: 3 new ones for the server (247) and 1 for the app (1,181). On the real server the supervisor found the
+  fault and repaired it by itself, 2 minutes and 27 seconds after its start.
+
+The same button on the phone then showed that this was not enough. Measured on the server:
+
+- About one port in five never gets an answer from Cloudflare (10 of 46 new ports at two entrances, asked four
+  times each). A port that works keeps working: 90 of 90 questions in four minutes. So a new engine is a new
+  draw. The entrance 162.159.193.10 never answered here and now comes last.
+- Right after its start, an engine sends everything into a silent port, and the question dies there. The first fix
+  took that for "nothing is known" and said "ready". Now the same question is asked without Cloudflare: if that
+  gets through, Cloudflare is the silent one.
+- The supervisor's repair stopped after one new engine, which has the same risk. It now goes on, up to three.
+- Trying a new address on one silent port took about 45 seconds, as long as the app waits. Now it moves on after 5.

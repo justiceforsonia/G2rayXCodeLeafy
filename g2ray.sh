@@ -3493,7 +3493,7 @@ upgrade_config_dns() {
 # Xray ignores that group when it checks the user and offers it to the routing rules.
 WARP_FILE="$DATA_DIR/warp.json"
 WARP_API="https://api.cloudflareclient.com/v0a4005/reg"
-WARP_ENDPOINTS="${G2RAY_WARP_ENDPOINTS:-162.159.192.1:2408 162.159.193.10:2408 162.159.192.1:500 162.159.193.10:4500}"
+WARP_ENDPOINTS="${G2RAY_WARP_ENDPOINTS:-162.159.192.1:2408 162.159.192.1:500 162.159.193.10:2408 162.159.193.10:4500}"
 
 warp_identity_valid() {
     [[ -f "${1:-$WARP_FILE}" ]] && jq -e '
@@ -3592,7 +3592,7 @@ warp_unregister() {
 
 # Reads Cloudflare's page about its visitor through this outbound, in an engine of its own.
 warp_trace() (
-    outbound="$1" url="$2" dir="" pid=""
+    outbound="$1" url="$2" limit="$3" dir="" pid=""
     # However this ends: no key and no engine may stay behind.
     trap '[[ -z "$pid" ]] || kill "$pid" 2>/dev/null; [[ -z "$dir" ]] || rm -rf -- "$dir"' EXIT
     dir=$(mktemp -d "${TMPDIR:-/tmp}/g2ray-warp.XXXXXX") || return 1
@@ -3602,7 +3602,8 @@ warp_trace() (
     # 9 is the lock of the caller. A leftover engine must not hold it.
     "$XRAY_BIN" run -c "$dir/config.json" >/dev/null 2>&1 9>&- &
     pid=$!
-    curl -fsS -m 8 --retry "${WARP_RETRIES:-4}" --retry-delay 1 --retry-connrefused --socks5-hostname "127.0.0.1:$port" "$url" 2>/dev/null
+    # The first try mostly comes before the engine listens. After the limit there is no other try.
+    curl -fsS -m "$limit" --retry 5 --retry-delay 1 --retry-connrefused --retry-max-time "$limit" --socks5-hostname "127.0.0.1:$port" "$url" 2>/dev/null
 )
 
 # "address country" out of that page, if it came through WARP.
@@ -3616,29 +3617,46 @@ warp_visitor() {
 # Whether Cloudflare answers this identity at all. The running engine is not asked.
 # Prints "address country" and keeps the first Cloudflare entrance that works.
 warp_try() {
-    local file="$1" known endpoint identity
+    local file="$1" known endpoint endpoints identity
     known=$(jq -r '.endpoint' "$file" | tr -d '\r') || return 1
-    for endpoint in $(printf '%s\n' "$known" $WARP_ENDPOINTS | awk '!seen[$0]++'); do
+    endpoints=$(printf '%s\n' "$known" $WARP_ENDPOINTS | awk '!seen[$0]++')
+    # Twice: every try takes a new port, and about one port in five stays without an answer. One that works answers
+    # within a second, so a short limit is enough. The app waits 45 seconds for all of this.
+    for endpoint in $endpoints $endpoints; do
         identity=$(jq --arg endpoint "$endpoint" '.endpoint = $endpoint' "$file") || return 1
-        warp_visitor "$(warp_trace "$(warp_outbound_json <<< "$identity")" https://1.1.1.1/cdn-cgi/trace)" || continue
+        warp_visitor "$(warp_trace "$(warp_outbound_json <<< "$identity")" https://1.1.1.1/cdn-cgi/trace 4)" || continue
         [[ "$endpoint" == "$known" ]] || _atomic_write "$file" "$identity" || return 1
         return 0
     done
     return 1
 }
 
-# What websites see when an app chooses Cloudflare: asks through the running engine, like the app.
-# Fails with 1 if the server's own address took over, and with 2 if there is no answer, which says nothing about WARP.
-warp_seen() {
-    local outbound trace
-    outbound=$(jq -ce --arg port "$XRAY_PORT" 'first(.inbounds[]? | select(.tag == "vless-in")) | {protocol:"vless",
+# What websites see through the running engine, asked like the app does. "0001" in the user ID is the wish for Cloudflare.
+engine_trace() {
+    local outbound
+    outbound=$(jq -ce --arg port "$XRAY_PORT" --arg wish "${1:-}" 'first(.inbounds[]? | select(.tag == "vless-in")) | {protocol:"vless",
         settings:{vnext:[{address:"127.0.0.1", port:(.port // ($port | tonumber)),
-            users:[{id:(.settings.clients[0].id | .[0:14] + "0001" + .[18:]), encryption:"none"}]}]},
+            users:[{id:(.settings.clients[0].id | if $wish == "" then . else .[0:14] + $wish + .[18:] end), encryption:"none"}]}]},
         streamSettings:{network:"xhttp", xhttpSettings:{mode:"packet-up", path:(.streamSettings.xhttpSettings.path // "/")}}}' \
-        "$CONFIG_FILE" 2>/dev/null) || return 2
+        "$CONFIG_FILE" 2>/dev/null) || return 22 # like a page without an answer: nothing is known
     # Not 1.1.1.1: the server never sends its own resolvers through WARP.
-    trace=$(WARP_RETRIES=2 warp_trace "$outbound" https://www.cloudflare.com/cdn-cgi/trace)
-    grep -q '^warp=' <<< "$trace" || return 2
+    warp_trace "$outbound" https://www.cloudflare.com/cdn-cgi/trace 8
+}
+
+# Prints "address country" if websites see Cloudflare when an app chooses it. Fails with 1 if Cloudflare is silent,
+# and with 2 if there is no usable answer, which says nothing about WARP.
+warp_seen() {
+    local trace code=0
+    trace=$(engine_trace 0001) || code=$?
+    if ! grep -q '^warp=' <<< "$trace"; then
+        # 22: a website did answer, only not with this page.
+        [[ "$code" != 0 && "$code" != 22 ]] || return 2
+        # A new engine sends everything to a silent Cloudflare until its own first check has failed, and the question dies there.
+        # If the same question gets through without WARP, Cloudflare is the silent one.
+        trace=$(engine_trace) || return 2
+        grep -q '^warp=' <<< "$trace" || return 2
+        return 1
+    fi
     grep -qx 'warp=on' <<< "$trace" || return 1
     warp_visitor "$trace" || return 2
 }
@@ -3663,14 +3681,14 @@ warp_start() {
 warp_keep_alive() {
     local silent="$DATA_DIR/warp-silent" tried="$DATA_DIR/warp-tried" result=0
     [[ ! -e "$silent" ]] || (( $(stamp_age_sec "$tried") >= 600 )) || return 0
-    if warp_identity_valid && warp_in_config && xray_listener_ready; then warp_seen >/dev/null || result=$?; fi
+    if warp_identity_valid && warp_running && xray_listener_ready; then warp_seen >/dev/null || result=$?; fi
     if [[ "$result" != 1 ]]; then rm -f "$silent"; return 0; fi
     if [[ ! -e "$silent" ]]; then : > "$silent"; return 0; fi
     date +%s > "$tried"
-    WARP_RETRIES=1 warp_try "$WARP_FILE" >/dev/null || return 0
+    warp_try "$WARP_FILE" >/dev/null || return 0
     rm -f "$silent"
     log_event WARN "warp_exit silent action=restart_engine"
-    start_xray >/dev/null 2>&1 && wait_for_port >/dev/null 2>&1
+    warp_start >/dev/null
 }
 
 # Whether the config already has exactly this identity.
