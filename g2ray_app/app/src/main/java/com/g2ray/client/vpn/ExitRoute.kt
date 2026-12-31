@@ -167,8 +167,7 @@ internal class ExitManager(
         val server = target()
         for (attempt in 0..MAX_CHANGES) {
             say("Opening meta.ai")
-            var answer = askMetaAi()
-            if (answer == MetaAiAnswer.Unclear) { pause(3_000L); answer = askMetaAi() }
+            val answer = askMetaAi()
             if (answer != MetaAiAnswer.Refused) return@run say(describe(answer))
             if (attempt == MAX_CHANGES) break
             if (attempt == 0) {

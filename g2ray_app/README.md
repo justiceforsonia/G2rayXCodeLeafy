@@ -199,7 +199,8 @@ The card "Exit address" on the first screen shows the address websites see.
   refuses the address. Everything the check stored is deleted afterwards. Android never blocks
   the VPN app itself, so the browser runs in a process of its own (`:probe`) that is tied to
   the VPN's network: once the VPN ends, nothing in it has a connection. That process ends
-  with the check, and a browser crash does not touch the VPN.
+  with the check, and a browser crash does not touch the VPN. If the page gets stuck, a new
+  browser asks once more after 20 seconds.
 - **New address** restarts the server (about two minutes without Internet) or, with
   Cloudflare, asks for another Cloudflare address (about a minute). It asks first whenever
   the server has to restart, also if Cloudflare is chosen but this account's server does not

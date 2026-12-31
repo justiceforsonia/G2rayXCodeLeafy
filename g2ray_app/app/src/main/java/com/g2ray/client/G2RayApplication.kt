@@ -79,7 +79,9 @@ class G2RayApplication : Application() {
             remote = codespaceRemote(),
             stopServer = ::stopCodespace,
             readAddress = { ExitManager.readAddress(this) },
-            askMetaAi = { MetaAiCheck.run(this, VpnStateRepository.state.map { it.tunnelState }) },
+            askMetaAi = {
+                MetaAiCheck.askTwice { limit -> MetaAiCheck.run(this, VpnStateRepository.state.map { it.tunnelState }, limit) }
+            },
             connected = VpnStateRepository.state.map { it.tunnelVerified && it.tunnelState == TunnelState.Connected }
                 .distinctUntilChanged(),
             reconnect = {

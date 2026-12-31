@@ -48,6 +48,9 @@ internal fun ConnectivityManager.activeVpn(): Network? =
 internal object MetaAiCheck {
     private const val PAGE = "https://www.meta.ai/"
     private const val LIMIT_MS = 45_000L
+    private const val FIRST_LIMIT_MS = 15_000L
+    // Until the old browser process is gone.
+    private const val PAUSE_MS = 3_000L
     private const val LOOK = "(function(){var h=document.documentElement.innerHTML;" +
         "return [document.readyState==='complete',h.indexOf('ECTO_GEO_REFUSAL')>=0," +
         "/isAllowed\\\\?\":true/.test(h)].join()})()"
@@ -65,8 +68,19 @@ internal object MetaAiCheck {
 
     internal fun staysOnPage(host: String?) = host != null && (host == "meta.ai" || host.endsWith(".meta.ai"))
 
+    /**
+     * The page normally answers within five seconds, but once in a while a connection gets stuck and never does.
+     * So a new browser with new connections asks again, and that one gets the time a slow line needs.
+     */
+    internal suspend fun askTwice(ask: suspend (limitMs: Long) -> MetaAiAnswer): MetaAiAnswer {
+        val first = ask(FIRST_LIMIT_MS)
+        if (first != MetaAiAnswer.Unclear) return first
+        delay(PAUSE_MS)
+        return ask(LIMIT_MS)
+    }
+
     /** Asks the [MetaAiProbe]. The process of the VPN never opens a page itself. */
-    suspend fun run(context: Context, states: Flow<TunnelState>): MetaAiAnswer = coroutineScope {
+    suspend fun run(context: Context, states: Flow<TunnelState>, limitMs: Long = LIMIT_MS): MetaAiAnswer = coroutineScope {
         val answer = CompletableDeferred<MetaAiAnswer>()
         val replies = Messenger(Handler(Looper.getMainLooper()) { message ->
             answer.complete(MetaAiAnswer.entries.getOrElse(message.what) { MetaAiAnswer.Unclear })
@@ -89,7 +103,7 @@ internal object MetaAiCheck {
         }
         try {
             if (!context.bindService(Intent(context, MetaAiProbe::class.java), connection, Context.BIND_AUTO_CREATE)) MetaAiAnswer.Unclear
-            else withTimeoutOrNull(LIMIT_MS + 5_000L) {
+            else withTimeoutOrNull(limitMs + 5_000L) {
                 select { ended.onAwait { it }; answer.onAwait { it } }
             } ?: MetaAiAnswer.Unclear
         } finally {

@@ -290,3 +290,10 @@ The same button on the phone then showed that this was not enough. Measured on t
   gets through, Cloudflare is the silent one.
 - The supervisor's repair stopped after one new engine, which has the same risk. It now goes on, up to three.
 - Trying a new address on one silent port took about 45 seconds, as long as the app waits. Now it moves on after 5.
+
+After a cold start of the server, its engine and the first new one both got a silent port. The supervisor went on to
+the third, which got through, 2 minutes and 32 seconds after the start. The phone was not cut off meanwhile.
+
+"Check Meta AI" gave no clear answer after 45 seconds in 2 of about 30 checks, where 5 seconds are normal. The line was
+fine: 287 of 287 single requests answered within 1.6 seconds. Most likely one connection of the browser got stuck; it
+could not be provoked again. Now a new browser with new connections asks again after 20 seconds (1 new app test, 1,182).

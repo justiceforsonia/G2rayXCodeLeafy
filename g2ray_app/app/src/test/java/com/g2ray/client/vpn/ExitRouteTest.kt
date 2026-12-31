@@ -172,6 +172,30 @@ class ExitRouteTest {
     }
 
     @Test
+    fun aPageThatGetsStuckIsOpenedOnceMoreInANewBrowser() = runTest {
+        for ((answers, expected) in listOf(
+            listOf(MetaAiAnswer.Unclear, MetaAiAnswer.Accepted) to MetaAiAnswer.Accepted,
+            listOf(MetaAiAnswer.Unclear, MetaAiAnswer.Unclear) to MetaAiAnswer.Unclear,
+            // These are answers. Asking again would only cost time, and without the VPN nobody may ask.
+            listOf(MetaAiAnswer.Accepted) to MetaAiAnswer.Accepted,
+            listOf(MetaAiAnswer.Refused) to MetaAiAnswer.Refused,
+            listOf(MetaAiAnswer.NoVpn) to MetaAiAnswer.NoVpn
+        )) {
+            val limits = mutableListOf<Long>()
+            assertEquals(expected, MetaAiCheck.askTwice { limit -> answers[limits.size].also { limits += limit } })
+            assertEquals(answers.size, limits.size)
+            assertEquals("the second one is for slow lines", limits.sorted().distinct(), limits)
+        }
+        // The limit counts from the outside: a browser that says nothing at all is let go as well.
+        shadowOf(app).setComponentNameAndServiceForBindService(ComponentName(app, MetaAiProbe::class.java),
+            Messenger(Handler(Looper.getMainLooper()) { true }).binder)
+        val started = testScheduler.currentTime
+        assertEquals(MetaAiAnswer.Unclear, MetaAiCheck.run(app, MutableStateFlow(TunnelState.Connected), 15_000L))
+        assertEquals(20_000L, testScheduler.currentTime - started)
+        assertEquals(emptyList<ServiceConnection>(), shadowOf(app).boundServiceConnections)
+    }
+
+    @Test
     fun theSearchStopsWithTheVpn() = runTest {
         val lab = Lab(this, emptySet())
         lab.metaAnswer = MetaAiAnswer.NoVpn
