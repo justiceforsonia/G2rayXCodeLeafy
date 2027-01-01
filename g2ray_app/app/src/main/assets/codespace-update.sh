@@ -31,15 +31,25 @@ engine_state() {
     (G2RAY_SOURCE_ONLY=1; source ./g2ray.sh >/dev/null 2>&1; xray_running) && echo running || echo stopped
 }
 
-# A connected phone keeps about twenty connections open, the server's own checks keep one or two.
-# Only those that are still there three seconds later count.
-peers() { ss -Htn state established '( sport = :443 )' 2>/dev/null | awk '{print $4}' | sort; }
+# The server tests its own public routes after every start and every few minutes. That leaves up to sixteen
+# connections open for more than a minute, each with less than 5 KB. A server in use has dozens with over 16 KB.
+# So only those count, and only if they are still there three seconds later.
+peers() {
+    ss -Htin state established '( sport = :443 )' 2>/dev/null | awk '
+        /^[[:space:]]/ {
+            bytes = 0
+            for (i = 1; i <= NF; i++) if ($i ~ /^bytes_(sent|received):/) { split($i, part, ":"); bytes += part[2] }
+            if (bytes > 16384) print peer
+            next
+        }
+        { peer = $4 }' | sort
+}
 somebody_connected() {
     command -v ss >/dev/null 2>&1 || return 1
     local before
     before=$(peers)
     sleep "${G2RAY_UPDATE_LOOK_SEC:-3}"
-    (( $(comm -12 <(printf '%s\n' "$before") <(peers) | grep -c .) >= 4 ))
+    (( $(comm -12 <(printf '%s\n' "$before") <(peers) | grep -c .) >= 2 ))
 }
 # The new files are in place. What still has to follow would cut off everybody who is connected.
 still_due() { # restart or rebuild, exit code

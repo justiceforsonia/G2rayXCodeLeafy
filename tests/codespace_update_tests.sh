@@ -13,6 +13,12 @@ git config --global core.autocrlf false
 git config --global uploadpack.allowAnySHA1InWant true
 fail() { printf 'FAIL: %s\n--- output\n%s\n' "$1" "${out:-}" >&2; exit 1; }
 
+# Nobody is connected, whatever the machine that runs these tests is doing.
+mkdir -p "$TMP/quiet"
+printf '#!/bin/sh\n' > "$TMP/quiet/ss"
+chmod +x "$TMP/quiet/ss"
+export PATH="$TMP/quiet:$PATH"
+
 # A tiny project whose image state and engine are read from files.
 seed="$TMP/seed"
 git init --quiet "$seed"
@@ -167,10 +173,19 @@ PATH="$TMP/bin:$PATH" run hangs "$new"
 [[ $code == 1 && "$out" == *'Download failed: no answer'* ]] || fail "a silent timeout must be called a failed download"
 printf 'PASS: a download without an answer is reported as such\n'
 
-# Somebody is connected: twenty lasting connections. The server's own checks: one that stays, and always new ones.
+# Somebody is connected: lasting connections with traffic, also if most of it goes one way.
+# The server's own checks: fourteen that last, but are nearly empty, and some with traffic that are always new ones.
 mkdir -p "$TMP/people" "$TMP/checks"
-printf '#!/bin/bash\nfor i in {1..20}; do echo "0 0 127.0.0.1:443 127.0.0.1:$((50000 + i))"; done\n' > "$TMP/people/ss"
-printf '#!/bin/bash\necho "0 0 127.0.0.1:443 127.0.0.1:50000"\nfor i in {1..9}; do echo "0 0 127.0.0.1:443 127.0.0.1:${RANDOM}$i"; done\n' > "$TMP/checks/ss"
+cat > "$TMP/people/ss" <<'FAKE'
+#!/bin/bash
+echo "0 0 [::1]:443 [::1]:50001"; printf '\t cubic bytes_sent:900000 bytes_acked:900000 bytes_received:780 segs_out:9\n'
+echo "0 0 [::1]:443 [::1]:50002"; printf '\t cubic bytes_sent:505 bytes_acked:505 bytes_received:20399 segs_out:9\n'
+FAKE
+cat > "$TMP/checks/ss" <<'FAKE'
+#!/bin/bash
+for i in {1..14}; do echo "0 0 [::1]:443 [::1]:$((50000 + i))"; printf '\t cubic bytes_sent:3019 bytes_acked:3019 bytes_received:1492 segs_out:5\n'; done
+for i in {1..5}; do echo "0 0 [::1]:443 [::1]:$i$RANDOM"; printf '\t cubic bytes_sent:90000 bytes_received:90000\n'; done
+FAKE
 chmod +x "$TMP/people/ss" "$TMP/checks/ss"
 for due in restart:new:10 rebuild:image:42; do
     IFS=: read -r what version normal <<< "$due"
