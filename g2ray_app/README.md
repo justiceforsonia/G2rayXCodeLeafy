@@ -262,6 +262,11 @@ app defers an always-on Stop request to the system settings rather than closing
 the interface behind Android's policy. Change or disable always-on in those
 settings when you intentionally want to disconnect.
 
+Installing a new version of the app ends its VPN in every profile of the phone.
+G2Ray connects again by itself, unless you had pressed Disconnect or another VPN
+app took over. Until then, apps in a profile without **Block connections without
+VPN** go out with the phone's real address, so close them before an update.
+
 Full-device routing is different from being undetectable: a datacenter exit,
 accounts, cookies, browser characteristics, and granted location permissions can
 still identify you or suggest VPN use. See the [leak-protection review and

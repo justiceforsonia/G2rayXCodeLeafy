@@ -343,7 +343,7 @@ class G2RayVpnService : VpnService() {
         const val CHANNEL_ID = "g2ray_vpn_channel"
         const val ACTION_START = "com.g2ray.client.vpn.START"
         const val ACTION_STOP = "com.g2ray.client.vpn.STOP"
-        /** Sent by [TunKeeperService] after the process of a running VPN died. */
+        /** Sent by [TunKeeperService] after the process of a running VPN died, and by [AppUpdatedReceiver]. */
         const val ACTION_RESTORE = "com.g2ray.client.vpn.RESTORE"
         const val ACTION_REVERIFY = "com.g2ray.client.vpn.REVERIFY"
         const val ACTION_REFRESH_POLICY = "com.g2ray.client.vpn.REFRESH_POLICY"
@@ -354,7 +354,7 @@ class G2RayVpnService : VpnService() {
         internal const val EXTRA_DIAGNOSTIC_SESSION = "com.g2ray.client.extra.DIAGNOSTIC_SESSION"
         const val EXTRA_VPN_ENGINE_MODE = "com.g2ray.client.extra.VPN_ENGINE_MODE"
         private const val PREF_LAST_RAW_PROFILE_URI = "last_raw_profile_uri"
-        private const val PREF_DESIRED_CONNECTED = "vpn_desired_connected"
+        internal const val PREF_DESIRED_CONNECTED = "vpn_desired_connected"
         private const val PREF_LAST_ACCOUNT_ID = "last_account_id"
         private const val CORE_STATE_CHECK_INTERVAL_MS = 5_000L
         private const val ROUTE_HEALTH_CHECK_INTERVAL_MS = 30_000L

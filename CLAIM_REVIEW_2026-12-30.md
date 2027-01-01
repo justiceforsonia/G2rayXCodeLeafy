@@ -297,3 +297,27 @@ the third, which got through, 2 minutes and 32 seconds after the start. The phon
 "Check Meta AI" gave no clear answer after 45 seconds in 2 of about 30 checks, where 5 seconds are normal. The line was
 fine: 287 of 287 single requests answered within 1.6 seconds. Most likely one connection of the browser got stuck; it
 could not be provoked again. Now a new browser with new connections asks again after 20 seconds (1 new app test, 1,182).
+
+## Updating the app ended the VPN for good
+
+Seen on the phone on 2026-12-31: after an installation, main and work profile were connected again at once, because Android's
+always-on setting is on there. A third profile without that setting stayed without VPN, and its apps used the phone's
+real address without a word.
+
+- Cause: Android ends every process of an app that it replaces, the one that guards the VPN interface included. Only
+  always-on starts the VPN again.
+- Fix: the new version is told about its own installation and connects again (`AppUpdatedReceiver`), unless the user
+  had disconnected, never connected, or another VPN app took over. It works from the first update onwards, because the
+  wish is stored by the old version and the message goes to the new one.
+- Measured with packets on an emulator (Android 16, a slow one), each time a real installation over the connected app:
+
+| Installed over 9d2eedd or itself | VPN 25 seconds later | Went past the VPN |
+| --- | --- | --- |
+| 9d2eedd, the version before | none | from the installation to the end of the run |
+| this version | back 8 and 17 seconds after the installation, a website answers through it | until then, nothing afterwards |
+| this version, always-on and blocking | back, started by Android, the interface opened once | nothing at any time |
+| this version, after "Disconnect" | none, as wished | everything, as without any VPN |
+
+- What stays: nothing of an app runs while Android replaces it. Those seconds are covered only by **Block connections
+  without VPN**. In a profile without it, close the apps before an update.
+- Tests: 4 new ones (1,186).

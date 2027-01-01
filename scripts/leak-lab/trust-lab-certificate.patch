@@ -1,9 +1,9 @@
 --- a/g2ray_app/app/src/main/java/com/g2ray/client/G2RayApplication.kt
 +++ b/g2ray_app/app/src/main/java/com/g2ray/client/G2RayApplication.kt
-@@ -26,6 +26,13 @@
+@@ -34,6 +34,13 @@ class G2RayApplication : Application() {
          super.onCreate()
-         // The keeper process only holds the VPN interface. Saved data has one reader and writer.
-         if (isKeeperProcess()) return
+         // ":keeper" only holds the VPN interface and ":probe" opens one page. Saved data has one reader and writer.
+         if (isHelperProcess()) return
 +        // LAB ONLY, never in a package for a phone: trust the lab certificate in every process of the app.
 +        val labCa = File(filesDir, "leak-lab-ca.pem")
 +        if (labCa.exists()) com.g2ray.client.vpn.ReflectionXrayBridge().run {

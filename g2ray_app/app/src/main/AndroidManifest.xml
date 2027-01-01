@@ -76,6 +76,11 @@
                 <action android:name="android.net.VpnService" />
             </intent-filter>
         </service>
+        <receiver
+            android:name=".vpn.AppUpdatedReceiver"
+            android:exported="false">
+            <intent-filter><action android:name="android.intent.action.MY_PACKAGE_REPLACED" /></intent-filter>
+        </receiver>
     </application>
 
 </manifest>

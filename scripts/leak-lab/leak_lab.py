@@ -198,6 +198,23 @@ def stops(server, times=5):
     print('damaged after', bad, 'of', times, 'stops'); p.terminate(); return marks
 
 
+def update(server, package, wanted='on'):
+    """Installs a package over the app, with the VPN on or after "Disconnect". Android ends the VPN with the old version."""
+    there = '/data/local/tmp/update.apk'; subprocess.run([ADB, '-s', SERIAL, 'push', package, there], check=True, capture_output=True)
+    on = wanted == 'on'; marks = Marks(); p = probe(150)
+    if bool(tunnel()) != on:
+        tap = button('Start VPN' if on else 'Disconnect VPN'); marks.add('button tapped'); sh(tap); end = time.time() + 40
+        while bool(tunnel()) != on and time.time() < end: pass
+        if bool(tunnel()) != on: sys.exit('The button did nothing, so this run says nothing.')
+    time.sleep(6); sh('input keyevent 3'); time.sleep(2); was = (tunnel(), pid()); marks.add(f'update starts, interface {was[0] or "none"}')
+    install = subprocess.Popen([ADB, '-s', SERIAL, 'shell', f'pm install -r {there}; rm {there}'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    end = time.time() + 100
+    while install.poll() is None and time.time() < end: watch(marks, .1, was); was = (tunnel(), pid())
+    marks.add('install: ' + install.stdout.read().strip().splitlines()[-1]); watch(marks, 25, was)
+    marks.add(f'25 s later, interface {tunnel() or "none"}, website: {website() or "NO ANSWER"}')
+    time.sleep(5); marks.add('end'); p.terminate(); return marks
+
+
 def boot(server, blocking):
     """Reboots the emulator with always-on VPN, and with blocking if the argument is 1."""
     sh(f'settings put secure always_on_vpn_app {APP}; settings put secure always_on_vpn_lockdown {int(blocking)}')
@@ -273,12 +290,12 @@ def report(marks):
 
 
 if __name__ == '__main__':
-    what, *args = sys.argv[1:] or sys.exit(__doc__ + '\nsetup | serve | select | phases <xray_native|hev> [ms between probes] | kill [seconds] | stops [times] | boot <0|1> | evade | meta [open,kill,crash,stop]')
+    what, *args = sys.argv[1:] or sys.exit(__doc__ + '\nsetup | serve | select | phases <xray_native|hev> [ms between probes] | kill [seconds] | stops [times] | update <apk> [on|off] | boot <0|1> | evade | meta [open,kill,crash,stop]')
     if what == 'setup': setup(); sys.exit()
     if what == 'serve': Server().p.wait(); sys.exit()
     server = Server()
     try:
-        marks = {'select': select, 'phases': phases, 'kill': kill, 'stops': stops, 'boot': boot, 'evade': evade, 'meta': meta}[what](server, *args)
+        marks = {'select': select, 'phases': phases, 'kill': kill, 'stops': stops, 'update': update, 'boot': boot, 'evade': evade, 'meta': meta}[what](server, *args)
         if marks: time.sleep(1); report(marks)
     finally:
         server.kill()

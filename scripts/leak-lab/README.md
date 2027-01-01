@@ -29,6 +29,7 @@ lab only.
 | `select` | leaves the lab server selected in the app; needed for the runs below |
 | `kill 15` | the app's process dies 15 seconds after the app left the screen |
 | `stops 5` | stops the VPN under traffic five times; the app's settings file must stay whole |
+| `update app.apk`, `update app.apk off` | a package is installed over the app, with the VPN on or after "Disconnect" |
 | `boot 0`, `boot 1` | reboot with always-on VPN, without and with Android's blocking |
 | `evade` | a program asks for the network card itself |
 | `meta` | the browser behind "Check Meta AI": opens the page, is killed, crashes, and the VPN stops while it loads |
