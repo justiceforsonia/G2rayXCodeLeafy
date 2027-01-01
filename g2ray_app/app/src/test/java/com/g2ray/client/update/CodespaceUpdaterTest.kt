@@ -76,6 +76,41 @@ class CodespaceUpdaterTest {
         assertTrue(world.status.message, world.status.message.contains("left running"))
     }
 
+    /** A friend, or the other profile of this phone. */
+    @Test
+    fun whoeverIsConnectedToAServerIsNotCutOff() = runTest {
+        val due = mapOf("before" to old, "repository" to "updated", "pending" to "restart")
+        for (running in listOf(true, false)) {
+            val world = World(this, running = running, RemoteResult(12, due))
+            world.updater.start(listOf(world.target), recheck = true)
+            advanceUntilIdle()
+            assertEquals(listOf("start", "update").drop(if (running) 1 else 0), world.calls)
+            assertTrue(world.running)
+            assertEquals(UpdateStep.Done, world.status.step)
+            assertEquals("Version ${newest.take(7)} is installed, but somebody is using this server right now. " +
+                "It runs the new version after its next start.", world.status.message)
+            assertNull("only a check proves what it runs", world.updater.verifiedVersion("space"))
+        }
+        val world = World(this, running = true, RemoteResult(12, due + ("pending" to "rebuild")))
+        world.updater.start(listOf(world.target), recheck = true)
+        advanceUntilIdle()
+        assertEquals(listOf("update"), world.calls)
+        assertEquals(UpdateStep.Failed, world.status.step)
+        assertTrue(world.status.message, world.status.message.endsWith("It must be rebuilt. Update it again later."))
+    }
+
+    @Test
+    fun aServerThatSomebodyJoinedDuringTheUpdateIsNotStopped() = runTest {
+        val joined = verified.copy(values = verified.values + ("connected" to "yes"))
+        val world = World(this, running = false, RemoteResult(0, mapOf("repository" to "updated")), joined)
+        world.updater.start(listOf(world.target), recheck = true)
+        advanceUntilIdle()
+        assertEquals(listOf("start", "update", "verify"), world.calls)
+        assertTrue(world.running)
+        assertEquals(newest, world.updater.verifiedVersion("space"))
+        assertTrue(world.status.message, world.status.message.endsWith("It was left running, because somebody is using it."))
+    }
+
     /** GitHub mostly answers so. The button once left a server on for it, until the idle limit. */
     @Test
     fun aServerIsStoppedAlsoWhenTheAnswerToItsStartShowsTheOldState() = runTest {

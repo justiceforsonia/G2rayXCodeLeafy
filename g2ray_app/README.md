@@ -162,8 +162,8 @@ sync does not block the VPN or clear saved profiles.
 
 **On the same phone**, for example from the main to the work profile:
 
-1. In the G2Ray that has everything: **Settings > Send to another G2Ray**. It
-   shows six digits, also in a notification.
+1. In the G2Ray that has everything: **Settings > Send to another G2Ray >
+   For me: everything**. It shows six digits, also in a notification.
 2. In the other G2Ray: **Settings > Receive from another G2Ray**, type the
    digits, tap **Add everything**.
 
@@ -185,6 +185,38 @@ ten minutes, after **Done**, or after five wrong codes. Device timings,
 diagnostics and Android settings are not included. Android VPN permission,
 Always-on and lockdown must be set on the new device. Android 17 can block
 connections between profiles; use the file there.
+
+### Sharing with somebody else
+
+Several people can use the VPN at the same time. The best way is one pair of
+Codespaces for each person: every account has its own free hours, and a restart
+by one person does not interrupt the other.
+
+1. Install the same G2Ray package on the other phone.
+2. On your phone: **Settings > Send to another G2Ray > For somebody else**. Tick two
+   Codespaces that you do not use yourself. The first becomes the main server there,
+   the second its standby.
+3. On the other phone: **Receive from another G2Ray**. In the same Wi-Fi or hotspot
+   scan the QR code. Otherwise use **Save as file**, and send file and code on
+   different ways.
+4. There, turn on **Always-on VPN** and **Block connections without VPN** and run the
+   leak check.
+
+Only the chosen accounts, their configs, pairings and GitHub tokens are sent. Your
+other accounts, the shared Worker and your settings (they name your apps and websites)
+are not. The other phone can then start, update and repair its servers by itself. A
+GitHub token allows more than the VPN, so give it only to somebody you trust. To end
+it, delete the token of these accounts on GitHub, create a new one for yourself, and
+replace the key of the server (`bash g2ray.sh generate --new-uuid`, then import its
+configs again).
+
+Both can also use the same Codespace. Then they share its speed, its address and its
+free hours. **Share** on a config gives only the VPN connection, without a token. It
+works in other VLESS/XHTTP apps as well, but cannot start a stopped server.
+
+**Update all Codespaces** never cuts off somebody who is connected. It installs the
+files, and the server runs them after its next start. **New address** does restart
+the server for everybody, and says so first.
 
 ### Exit address
 

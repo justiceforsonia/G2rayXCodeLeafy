@@ -49,7 +49,7 @@ boot=1
 run() { # name, target, mode
     code=0
     out=$({ printf 'SOURCE=owner/project TARGET=%s MODE=%s\n' "$2" "${3:-update}"; cat "$SCRIPT"; } |
-        G2RAY_UPDATE_ROOT="$TMP/$1" G2RAY_UPDATE_URL="$seed" G2RAY_UPDATE_STARTED="boot-$boot" bash -s 2>&1) || code=$?
+        G2RAY_UPDATE_ROOT="$TMP/$1" G2RAY_UPDATE_URL="$seed" G2RAY_UPDATE_STARTED="boot-$boot" G2RAY_UPDATE_LOOK_SEC=0 bash -s 2>&1) || code=$?
 }
 head_of() { git -C "$1" rev-parse "${2:-HEAD}"; }
 
@@ -166,6 +166,29 @@ chmod +x "$TMP/bin/timeout"
 PATH="$TMP/bin:$PATH" run hangs "$new"
 [[ $code == 1 && "$out" == *'Download failed: no answer'* ]] || fail "a silent timeout must be called a failed download"
 printf 'PASS: a download without an answer is reported as such\n'
+
+# Somebody is connected: twenty lasting connections. The server's own checks: one that stays, and always new ones.
+mkdir -p "$TMP/people" "$TMP/checks"
+printf '#!/bin/bash\nfor i in {1..20}; do echo "0 0 127.0.0.1:443 127.0.0.1:$((50000 + i))"; done\n' > "$TMP/people/ss"
+printf '#!/bin/bash\necho "0 0 127.0.0.1:443 127.0.0.1:50000"\nfor i in {1..9}; do echo "0 0 127.0.0.1:443 127.0.0.1:${RANDOM}$i"; done\n' > "$TMP/checks/ss"
+chmod +x "$TMP/people/ss" "$TMP/checks/ss"
+for due in restart:new:10 rebuild:image:42; do
+    IFS=: read -r what version normal <<< "$due"
+    make_space "busy-$what" "$old"
+    PATH="$TMP/people:$PATH" run "busy-$what" "${!version}"
+    [[ $code == 12 && "$out" == *pending=$what* && "$(head_of "$TMP/busy-$what")" == "${!version}" ]] ||
+        fail "a $what must wait while somebody is connected"
+    PATH="$TMP/checks:$PATH" run "busy-$what" "${!version}"
+    [[ $code == "$normal" && "$out" != *pending=* ]] || fail "the server's own checks are nobody"
+done
+touch "$TMP/busy-restart/data/engine"
+boot=next
+PATH="$TMP/people:$PATH" run busy-restart "$new" verify
+[[ $code == 0 && "$out" == *connected=yes* ]] || fail "verify must tell that somebody is connected"
+PATH="$TMP/checks:$PATH" run busy-restart "$new" verify
+[[ $code == 0 && "$out" != *connected=* ]] || fail "verify must not take its own checks for somebody"
+boot=3
+printf 'PASS: nobody who is connected gets cut off\n'
 
 run plain "$app" verify
 [[ $code == 0 && "$out" == *image=matches* && "$out" == *engine=stopped* ]] || fail "verify must report the state"

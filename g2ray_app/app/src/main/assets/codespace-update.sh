@@ -1,7 +1,8 @@
 # Sent by the Android app to a running Codespace and executed there by "bash -l -s".
 # It must not rely on anything in the checkout, because that can be months old.
 # The app puts SOURCE (owner/repository), TARGET (commit) and MODE (update or verify) in front.
-# Results are "key=value" lines. Exit codes: 0 done, 10 restart needed, 42 container rebuild needed.
+# Results are "key=value" lines. Exit codes: 0 done, 10 restart needed, 42 container rebuild needed,
+# 12 restart or rebuild needed, but somebody is using the server right now.
 set -uo pipefail
 export GIT_TERMINAL_PROMPT=0 GH_PROMPT_DISABLED=1
 
@@ -30,6 +31,22 @@ engine_state() {
     (G2RAY_SOURCE_ONLY=1; source ./g2ray.sh >/dev/null 2>&1; xray_running) && echo running || echo stopped
 }
 
+# A connected phone keeps about twenty connections open, the server's own checks keep one or two.
+# Only those that are still there three seconds later count.
+peers() { ss -Htn state established '( sport = :443 )' 2>/dev/null | awk '{print $4}' | sort; }
+somebody_connected() {
+    command -v ss >/dev/null 2>&1 || return 1
+    local before
+    before=$(peers)
+    sleep "${G2RAY_UPDATE_LOOK_SEC:-3}"
+    (( $(comm -12 <(printf '%s\n' "$before") <(peers) | grep -c .) >= 4 ))
+}
+# The new files are in place. What still has to follow would cut off everybody who is connected.
+still_due() { # restart or rebuild, exit code
+    if somebody_connected; then printf 'pending=%s\n' "$1"; exit 12; fi
+    exit "$2"
+}
+
 # Different after every start of the container. Until then the old version keeps running, and
 # this note tells so even if the connection of an earlier run was lost halfway.
 started="${G2RAY_UPDATE_STARTED:-$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)/$(awk '{print $22}' /proc/1/stat 2>/dev/null)}"
@@ -50,6 +67,8 @@ if [[ "${MODE:-update}" == verify ]]; then
         printf 'pending=%s\n' "${pending##* }"
         exit 10
     fi
+    # Whoever started this server only for the update must not stop it then.
+    if somebody_connected; then printf 'connected=yes\n'; fi
     exit 0
 fi
 
@@ -128,7 +147,7 @@ g branch --quiet --set-upstream-to=origin/main main 2>/dev/null || true
 image=$(image_state)
 printf 'checkout=%s\nimage=%s\n' "$TARGET" "${image:-unknown}"
 pending=$(cat "$PENDING" 2>/dev/null)
-if [[ "$image" != matches || "$pending" == "$started rebuild" ]]; then exit 42; fi
-if [[ "$pending" == "$started restart" ]]; then exit 10; fi
+if [[ "$image" != matches || "$pending" == "$started rebuild" ]]; then still_due rebuild 42; fi
+if [[ "$pending" == "$started restart" ]]; then still_due restart 10; fi
 rm -f "$PENDING"
 exit 0

@@ -6,6 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -18,6 +19,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -29,6 +31,8 @@ import com.g2ray.client.data.DirectTransfer
 import com.g2ray.client.data.PhoneTransfer
 import com.g2ray.client.data.PortableSetup
 import com.g2ray.client.data.counted
+import com.g2ray.client.model.ApiKeyKind
+import com.g2ray.client.model.G2RayAccount
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.CancellationException
@@ -66,13 +70,17 @@ private fun SendDialog(vm: G2RayViewModel, close: () -> Unit) {
     val resolver = LocalContext.current.contentResolver
     val scope = rememberCoroutineScope()
     val offer by vm.transferOffer.collectAsStateWithLifecycle()
+    var step by remember { mutableStateOf(SendStep.Ask) }
+    var chosen by remember { mutableStateOf<List<String>>(emptyList()) }
+    val forSomebodyElse = chosen.isNotEmpty()
     var opened by remember { mutableStateOf(false) }
     var fileCode by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val failed = "The setup could not be read. Check the saved configs."
-    LaunchedEffect(Unit) {
-        try { vm.openTransfer(); opened = true }
+    LaunchedEffect(step) {
+        if (step != SendStep.Send) return@LaunchedEffect
+        try { vm.openTransfer(chosen.takeIf { forSomebodyElse }); opened = true }
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { error = failed }
     }
@@ -85,7 +93,7 @@ private fun SendDialog(vm: G2RayViewModel, close: () -> Unit) {
             try {
                 fileCode = withContext(Dispatchers.IO) {
                     require(uri.scheme == "content")
-                    val setup = vm.repository.transferSnapshot()
+                    val setup = vm.transferSetup(chosen.takeIf { forSomebodyElse })
                     requireNotNull(resolver.openOutputStream(uri, "wt")).use { PhoneTransfer.write(setup, it) }
                 }
             } catch (e: CancellationException) {
@@ -104,11 +112,27 @@ private fun SendDialog(vm: G2RayViewModel, close: () -> Unit) {
     AlertDialog(
         properties = secureDialog,
         onDismissRequest = { if (!busy && fileCode.isEmpty()) finish() },
-        title = { Text(if (fileCode.isNotEmpty()) "File code" else "Send everything") },
+        title = { Text(when {
+            fileCode.isNotEmpty() -> "File code"
+            step == SendStep.Ask -> "Who is it for?"
+            step == SendStep.Choose -> "Codespaces to share"
+            forSomebodyElse -> "Send ${counted(chosen.size, "Codespace")}"
+            else -> "Send everything"
+        }) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 val current = offer
                 when {
+                    step == SendStep.Ask -> {
+                        Button(onClick = { step = SendStep.Send }, modifier = Modifier.fillMaxWidth()) { Text("For me: everything") }
+                        Text("All accounts, configs, GitHub tokens, pairings and settings.", style = MaterialTheme.typography.bodySmall)
+                        OutlinedButton(onClick = { step = SendStep.Choose }, modifier = Modifier.fillMaxWidth()) {
+                            Text("For somebody else")
+                        }
+                        Text("Only the Codespaces you choose. Your other accounts and your settings stay here.",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    step == SendStep.Choose -> ChooseCodespaces(vm, chosen) { chosen = it }
                     fileCode.isNotEmpty() -> {
                         Text("File saved. In the other G2Ray tap Receive, open the file and scan or type this code. It disappears when you close.")
                         QrImage(fileCode)
@@ -126,24 +150,71 @@ private fun SendDialog(vm: G2RayViewModel, close: () -> Unit) {
                             style = MaterialTheme.typography.bodySmall)
                         Text(if (current.sent > 0) "Sent." else "Waiting for the other G2Ray...",
                             color = MaterialTheme.colorScheme.primary)
-                        Text("Sends all accounts, configs, GitHub tokens, pairings and settings.",
+                        Text(if (forSomebodyElse) "Sends only the chosen Codespaces with their configs and GitHub tokens."
+                            else "Sends all accounts, configs, GitHub tokens, pairings and settings.",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     opened -> Text("Closed. Open it again to send.")
                 }
-                if (busy || (!opened && error == null)) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (busy || (step == SendStep.Send && !opened && error == null)) LinearProgressIndicator(Modifier.fillMaxWidth())
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         },
         dismissButton = {
-            if (fileCode.isEmpty()) TextButton(enabled = !busy, onClick = {
+            if (step != SendStep.Send) TextButton(onClick = ::finish) { Text("Cancel") }
+            else if (fileCode.isEmpty()) TextButton(enabled = !busy, onClick = {
                 error = null
                 try { save.launch("G2Ray-${System.currentTimeMillis()}.g2raybackup") }
                 catch (_: Exception) { error = "File picker unavailable." }
             }) { Text("Save as file") }
         },
-        confirmButton = { Button(enabled = !busy, onClick = ::finish) { Text("Done") } }
+        confirmButton = {
+            when (step) {
+                SendStep.Ask -> Unit
+                SendStep.Choose -> Button(enabled = forSomebodyElse, onClick = { step = SendStep.Send }) { Text("Continue") }
+                SendStep.Send -> Button(enabled = !busy, onClick = ::finish) { Text("Done") }
+            }
+        }
     )
+}
+
+private enum class SendStep { Ask, Choose, Send }
+
+@Composable
+private fun ChooseCodespaces(vm: G2RayViewModel, chosen: List<String>, onChange: (List<String>) -> Unit) {
+    val accounts by vm.accounts.collectAsStateWithLifecycle()
+    val profiles by vm.profiles.collectAsStateWithLifecycle()
+    val keys by vm.apiKeys.collectAsStateWithLifecycle()
+    val selection by vm.activeSelection.collectAsStateWithLifecycle()
+    val standby by vm.standbyAccountId.collectAsStateWithLifecycle()
+    Text("Best take two that you do not use yourself: each has its own free hours, and nobody interrupts the other. " +
+        "The first one you tick becomes the main server there, the second its standby.")
+    Text("The other person also gets the GitHub tokens of these accounts and can do with them whatever the tokens allow.",
+        color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+    G2RayAccount.newestFirst(accounts).filter { account -> profiles.any { it.accountId == account.id } }.forEach { account ->
+        val place = chosen.indexOf(account.id)
+        Row(
+            Modifier.fillMaxWidth().toggleable(value = place >= 0, role = Role.Checkbox) { on ->
+                onChange(if (on) chosen + account.id else chosen - account.id)
+            }.padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Checkbox(checked = place >= 0, onCheckedChange = null)
+            Spacer(Modifier.width(12.dp))
+            Column {
+                Text(account.displayName)
+                listOfNotNull(
+                    when (place) { 0 -> "Main server there"; 1 -> "Standby there"; else -> null },
+                    "You use it now".takeIf { account.id == selection.accountId },
+                    "Your standby".takeIf { account.id == standby },
+                    "No GitHub token: works only while it is running"
+                        .takeIf { keys.none { it.accountId == account.id && it.enabled && it.kind == ApiKeyKind.GITHUB_TOKEN } }
+                ).takeIf { it.isNotEmpty() }?.let {
+                    Text(it.joinToString(". "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
 }
 
 @Composable

@@ -967,8 +967,12 @@ class G2RayViewModel internal constructor(
     private val directSender get() = getApplication<G2RayApplication>().directSender
     internal val transferOffer get() = directSender.offer
 
-    internal suspend fun openTransfer() {
-        withContext(Dispatchers.IO) { directSender.open(repository.transferSnapshot()) }
+    /** @param chosen accounts for somebody else, or null for a full copy */
+    internal fun transferSetup(chosen: List<String>?): PortableSetup =
+        repository.transferSnapshot().let { if (chosen == null) it else it.only(chosen) }
+
+    internal suspend fun openTransfer(chosen: List<String>?) {
+        withContext(Dispatchers.IO) { directSender.open(transferSetup(chosen)) }
         TransferService.show(getApplication())
     }
 

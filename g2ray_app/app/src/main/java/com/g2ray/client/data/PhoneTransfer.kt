@@ -27,6 +27,31 @@ internal class PortableSetup(
     val bindings: Map<String, SyncBinding>,
     val settings: VpnSettingsSnapshot
 ) {
+    /**
+     * The part for somebody else: these accounts with their configs, GitHub tokens and pairings. The shared Worker can
+     * start the other Codespaces as well, and the settings name apps and websites of this phone, so both stay here.
+     * @param chosen the first one is selected there, the second one is its standby
+     */
+    fun only(chosen: List<String>): PortableSetup {
+        require(chosen.isNotEmpty() && chosen.distinct().size == chosen.size)
+        val owners = chosen.map { id -> accounts.single { it.id == id } }
+        val main = owners.first()
+        return PortableSetup(
+            accounts = owners.map {
+                it.copy(workerBaseUrl = "", fallbackWorkerBaseUrl = null, workerCodespaceId = null,
+                    lastWorkerMessage = null, isDefault = it === main,
+                    wakeMode = if (it.wakeMode == CodespaceWakeMode.WORKER) CodespaceWakeMode.AUTO else it.wakeMode)
+            },
+            keys = keys.filter { it.accountId in chosen && it.kind == ApiKeyKind.GITHUB_TOKEN },
+            profiles = profiles.filter { it.accountId in chosen },
+            selection = ActiveSelection(main.id, main.lastSelectedProfileId
+                ?: profiles.filter { it.accountId == main.id }.let { own -> own.firstOrNull { it.isDefault } ?: own.firstOrNull() }?.id, null),
+            worker = null,
+            bindings = bindings.filterKeys { it in chosen },
+            settings = VpnSettingsSnapshot(standbyAccountId = chosen.getOrNull(1))
+        ).also(PortableSetup::validate)
+    }
+
     fun validate() {
         fun <T> index(items: List<T>, id: (T) -> String) = items.associateBy(id).also { map ->
             require(map.size == items.size && map.keys.none { it.isBlank() })

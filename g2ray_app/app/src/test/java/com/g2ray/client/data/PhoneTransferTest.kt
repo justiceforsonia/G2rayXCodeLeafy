@@ -97,6 +97,46 @@ class PhoneTransferTest {
         }
     }
 
+    @Test fun somebodyElseGetsOnlyTheChosenCodespaces() {
+        populated()
+        val third = repo.addAccount("Third", "", "third-space").id
+        repo.addApiKey(other, "API", "token-of-the-other", kind = ApiKeyKind.GITHUB_TOKEN)
+        repo.addApiKey(third, "API", "token-of-the-third", kind = ApiKeyKind.GITHUB_TOKEN)
+        repo.addApiKey(owner, "Wake", "wake-key", kind = ApiKeyKind.WORKER_WAKE_SECRET)
+        val shared = repo.transferSnapshot().only(listOf(owner, third))
+        val (code, bytes) = encrypted(shared)
+        val dest = InMemorySecureStore()
+        AccountRepository(dest).restoreTransfer(PhoneTransfer.read(bytes.inputStream(), code))
+        val got = AccountRepository(dest).transferSnapshot()
+        assertEquals(listOf("Home", "Third"), got.accounts.map { it.displayName })
+        assertEquals(listOf(true, false), got.accounts.map { it.isDefault })
+        assertEquals(setOf(token, "token-of-the-third"), got.keys.map { it.encryptedValue }.toSet())
+        assertEquals(repo.profiles.value.filter { it.accountId == owner }.map { it.rawUri }, got.profiles.map { it.rawUri })
+        assertEquals(setOf(owner), got.bindings.keys)
+        assertNull(got.worker)
+        // It can be started at once, and neither the apps nor the websites of this phone are in it.
+        assertEquals(owner, got.selection.accountId)
+        assertNotNull(got.selection.profileId)
+        assertEquals(com.g2ray.client.vpn.VpnSettingsSnapshot(standbyAccountId = third), got.settings)
+        for (bad in listOf(emptyList(), listOf(owner, owner), listOf("unknown"))) {
+            assertTrue(runCatching { repo.transferSnapshot().only(bad) }.isFailure)
+        }
+    }
+
+    @Test fun aSharedCodespaceDoesNotChangeTheSettingsOfAnAppInUse() {
+        populated()
+        val dest = InMemorySecureStore()
+        val to = AccountRepository(dest)
+        val own = to.addAccount("Own", "", "own-space").id
+        VpnEnginePreferences(dest).setIpv4OnlyEnabled(true)
+        to.restoreTransfer(repo.transferSnapshot().only(listOf(owner)))
+        val got = to.transferSnapshot()
+        assertEquals(setOf("Own", "Home"), got.accounts.map { it.displayName }.toSet())
+        assertEquals(own, got.selection.accountId)
+        assertTrue(got.settings.ipv4OnlyEnabled)
+        assertNull(got.settings.standbyAccountId)
+    }
+
     @Test fun aSetupInUseIsCompletedAndKeepsItsOwnChoices() {
         val saved = populated()
         // The token that was saved last is the valid one.

@@ -150,6 +150,7 @@ internal class CodespaceUpdater(
         }
         var wasStopped = false
         var startedHere = false
+        var usedByOthers = false
         try {
             if (busy(target)) return checkInUse(target, version)
             working("Checking")
@@ -160,6 +161,15 @@ internal class CodespaceUpdater(
             remember(target.codespace, null)
             val outcome = replaceFiles(target, version) { working(it) }
             when (outcome.exitCode) {
+                SCRIPT_IN_USE -> {
+                    // Another person or another profile of this phone. They must not lose the connection.
+                    usedByOthers = true
+                    startedHere = false
+                    val restart = outcome.values["pending"] == "restart"
+                    return report(target, if (restart) UpdateStep.Done else UpdateStep.Failed,
+                        "Version ${version.short} is installed, but somebody is using this server right now. " +
+                            if (restart) "It runs the new version after its next start." else "It must be rebuilt. Update it again later.")
+                }
                 SCRIPT_REBUILD -> {
                     working("Rebuilding the server. This takes about 5 minutes")
                     waitForRebuild(target)
@@ -176,7 +186,7 @@ internal class CodespaceUpdater(
                 }
             }
             working("Checking that the new server runs")
-            verify(target, version)
+            usedByOthers = verify(target, version).values["connected"] == "yes"
             // A repository that could not be changed gets another try with the next update.
             val complete = !outcome.values["repository"].orEmpty().startsWith("failed")
             if (complete) remember(target.codespace, version.commit)
@@ -193,6 +203,7 @@ internal class CodespaceUpdater(
             val leftOn = if (busy(target)) null else withContext(NonCancellable) {
                 when {
                     vpnEnded -> "It may still be running until its idle limit.".takeIf { startedHere }
+                    usedByOthers -> "It was left running, because somebody is using it.".takeIf { startedHere }
                     startedHere -> if (stopReliably(target)) null
                         else "It may still be running, because GitHub did not confirm the stop."
                     wasStopped && readState(target)?.let { it !in DOWN } == true ->
@@ -299,7 +310,7 @@ internal class CodespaceUpdater(
             })
         }
         result.values["error"]?.let { throw Refused(it) }
-        if (result.exitCode !in setOf(0, SCRIPT_RESTART, SCRIPT_REBUILD) ||
+        if (result.exitCode !in setOf(0, SCRIPT_RESTART, SCRIPT_IN_USE, SCRIPT_REBUILD) ||
             (result.exitCode == SCRIPT_REBUILD && !result.rebuilding)
         ) throw Refused(explain(result))
         return result
@@ -335,12 +346,12 @@ internal class CodespaceUpdater(
         throw Refused("The rebuild did not finish within ${REBUILD_LIMIT_MS / 60_000L} minutes.")
     }
 
-    private suspend fun verify(target: UpdateTarget, version: ProjectVersion) {
+    private suspend fun verify(target: UpdateTarget, version: ProjectVersion): RemoteResult {
         val text = header(version, "verify") + script()
         var last = RemoteResult(null)
         for (attempt in 1..VERIFY_ATTEMPTS) {
             last = askRepeatedly(target, text, attempts = 2, timeoutSeconds = 120) { }
-            if (isRunning(last)) return
+            if (isRunning(last)) return last
             // A wrong version or a refused token does not become right by waiting.
             if (last.values["error"] != null || last.httpCode in 400..499) break
             if (attempt < VERIFY_ATTEMPTS) sleep(15_000L)
@@ -398,6 +409,7 @@ internal class CodespaceUpdater(
         val DOWN = setOf("shutdown", "shuttingdown", "stopped", "failed", "deleted", "archived")
         const val STOP_ATTEMPTS = 3
         const val SCRIPT_RESTART = 10
+        const val SCRIPT_IN_USE = 12
         const val SCRIPT_REBUILD = 42
         const val PARALLEL = 3
         const val POLL_MS = 10_000L
