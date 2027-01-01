@@ -117,9 +117,10 @@ internal class ExitManager(
                 say(refused.message.orEmpty())
             } catch (error: Exception) {
                 say("Failed: ${error.message ?: error.javaClass.simpleName}")
-            } finally {
-                _state.update { it.copy(busy = false, route = savedRoute()) }
             }
+        }.apply {
+            // Also if it was cancelled before its first step.
+            invokeOnCompletion { _state.update { it.copy(busy = false, route = savedRoute()) } }
         }
     }
 
@@ -147,8 +148,12 @@ internal class ExitManager(
     }
 
     fun choose(route: ExitRoute, server: String? = activeServer()) = run {
+        // Another one may be active by now, also one that has Cloudflare already. Nobody asked to cut its connection.
+        if (route == ExitRoute.Cloudflare && activeServer() != server) throw Refused(OTHER_SERVER)
         if (route == ExitRoute.Cloudflare && needsSetup()) {
             val approved = requireTarget(server)
+            // Without the VPN this would leave from the phone's own address.
+            if (!connected.first()) throw Refused(NOT_CONNECTED)
             say("Setting up Cloudflare on the server. This takes about a minute")
             command(approved, "enable")
             preferences.addCloudflareReady(approved.codespace)
@@ -173,15 +178,17 @@ internal class ExitManager(
 
     fun checkMetaAi() = run {
         say("Opening meta.ai")
-        sayVerdict(askMetaAi())
+        val asked = activeServer()
+        sayVerdict(askMetaAi(), asked)
     }
 
-    /** An answer counts only as long as the VPN is on: without it, this address is no longer in use. */
-    private suspend fun sayVerdict(answer: MetaAiAnswer) {
+    /** An answer counts only for the server that was [asked], and only as long as the VPN is on. */
+    private suspend fun sayVerdict(answer: MetaAiAnswer, asked: String?) {
         val seen = readAddress()
         val on = connected.first()
         _state.update { it.sees(seen ?: it.seen.takeIf { on }) }
-        say(describe(if (on) answer else MetaAiAnswer.NoVpn))
+        say(if (on && activeServer() != asked) "Another Codespace is active now. Check again."
+            else describe(if (on) answer else MetaAiAnswer.NoVpn))
     }
 
     fun newAddress(server: String? = activeServer()) = run { changeAddress(server) }
@@ -191,8 +198,9 @@ internal class ExitManager(
         var cloudflare = false
         for (attempt in 0..MAX_CHANGES) {
             say("Opening meta.ai")
+            val asked = activeServer()
             val answer = askMetaAi()
-            if (answer != MetaAiAnswer.Refused) return@run sayVerdict(answer)
+            if (answer != MetaAiAnswer.Refused) return@run sayVerdict(answer, asked)
             if (attempt == MAX_CHANGES) break
             if (attempt == 0) {
                 say("Meta AI refuses this address. Asking the server")
@@ -212,8 +220,9 @@ internal class ExitManager(
      */
     private suspend fun opensMetaAiThroughCloudflare(server: ExitTarget): Boolean {
         val reply = remote.run(server.token, server.codespace, serverScript("status", newId()), COMMAND_LIMIT_SECONDS) {}
-        val answer = reply.values["warp"] ?: return when {
-            !needsSetup() -> true
+        // Without an end it is not the whole answer.
+        val answer = reply.values["warp"].takeIf { reply.exitCode != null } ?: return when {
+            server.codespace.lowercase() in preferences.getCloudflareReady() -> true
             reply.exitCode == TOO_OLD -> false
             // Two minutes without Internet need a better reason than a lost answer.
             else -> throw Refused(reply.values["error"]?.let { "$it." } ?: reply.error ?: "The server did not answer.")
@@ -234,7 +243,7 @@ internal class ExitManager(
         val before = readAddress()
         // All this took time. Nobody agreed to a change of another server, and without a VPN nobody starts this one again.
         val server = requireTarget(approved)
-        if (!connected.first()) throw Refused("The VPN is not connected, so nothing was changed.")
+        if (!connected.first()) throw Refused(NOT_CONNECTED)
         if (cloudflare) {
             say("${prefix}asking Cloudflare".replaceFirstChar(Char::uppercase))
             command(server, "renew")
@@ -273,7 +282,7 @@ internal class ExitManager(
     /** Also takes the newest token, if the saved one was changed meanwhile. */
     private fun requireTarget(approved: String?): ExitTarget {
         val now = target() ?: throw Refused("This needs a GitHub token for the active Codespace. Add it in Settings.")
-        if (now.codespace != approved) throw Refused("Another Codespace is active now, so nothing was changed.")
+        if (now.codespace != approved) throw Refused(OTHER_SERVER)
         return now
     }
 
@@ -287,7 +296,7 @@ internal class ExitManager(
             result.values["error"]?.let { throw Refused("$it.") }
             // Anything but a clean end is asked again.
             if (result.values["warp"] == "ready" && result.exitCode == 0) return
-            if (result.values["restarting"] == "yes") {
+            if (result.values["restarting"] == "yes" && "code" !in result.values) {
                 error = UNCONFIRMED
                 pause(RESTART_MS)
                 continue
@@ -306,6 +315,8 @@ internal class ExitManager(
         private const val RESTART_MS = 8_000L
         // GitHub needs 40-50 s to stop a server, and the VPN up to a minute more to be sure of it.
         private const val STOP_LIMIT_MS = 150_000L
+        private const val OTHER_SERVER = "Another Codespace is active now, so nothing was changed."
+        private const val NOT_CONNECTED = "The VPN is not connected, so nothing was changed."
         private const val UNCONFIRMED = "The server restarts, but has not confirmed it yet. Try again in a minute."
         private val VERDICTS by lazy { setOf(describe(MetaAiAnswer.Accepted), describe(MetaAiAnswer.Refused)) }
         private const val TOO_OLD = 2
@@ -339,10 +350,12 @@ internal class ExitManager(
                     find data -maxdepth 1 -name 'warp-command.*' -mmin +10 -delete
                     : > "${'$'}out"
                     setsid nohup bash -c 'bash g2ray.sh --warp $action > "${'$'}1" 2>/dev/null </dev/null; echo "code=${'$'}?" >> "${'$'}1"; mv "${'$'}1" "${'$'}1.done"' _ "${'$'}out" >/dev/null 2>&1 </dev/null &
+                    first=1
                 fi
                 for i in ${'$'}(seq 1 45); do
                     [ -e "${'$'}out.done" ] && break
-                    grep -qs '^restarting=yes' "${'$'}out" && { echo "restarting=yes"; exit 0; }
+                    # Said at once the first time, before the line goes dead. Whoever asks again waits for the end.
+                    [ -n "${'$'}{first:-}" ] && grep -qs '^restarting=yes' "${'$'}out" && { echo "restarting=yes"; exit 0; }
                     sleep 1
                 done
                 [ -e "${'$'}out.done" ] || { echo "error=The server is still working on it. Try again in a minute"; exit 1; }

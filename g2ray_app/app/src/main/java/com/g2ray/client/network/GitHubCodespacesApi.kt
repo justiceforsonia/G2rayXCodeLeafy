@@ -23,8 +23,10 @@ import retrofit2.http.Header
 import retrofit2.http.POST
 import retrofit2.http.Path
 import java.io.IOException
+import java.net.ConnectException
 import java.net.InetAddress
 import java.net.Socket
+import java.net.UnknownHostException
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -499,7 +501,7 @@ class GitHubCodespaceCoordinator(
                             sleepBeforePoll(POLL_INTERVAL_MS)
                             continue
                         } catch (error: IOException) {
-                            onStartLikelyOurs()
+                            if (!neverSent(error)) onStartLikelyOurs()
                             currentCoroutineContext().ensureActive()
                             // The server may have accepted the POST even if its response was lost.
                             // Check status before allowing a later recovery attempt to retry it.
@@ -519,7 +521,8 @@ class GitHubCodespaceCoordinator(
                             val startedState = started?.state.orEmpty().trim().lowercase()
                             // GitHub took this start, often still showing the old state. Only a server
                             // that is already up may have been started by someone else.
-                            if (startedState !in setOf("available", "running")) onStartLikelyOurs()
+                            if (startedState !in setOf("available", "running") &&
+                                (started?.name ?: normalizedName) == normalizedName) onStartLikelyOurs()
                             pendingSession = if (requireExactIdentity) {
                                 pendingStartSession(normalizedName, codespace, startResponse)
                             } else null
@@ -613,6 +616,13 @@ class GitHubCodespaceCoordinator(
 
     private fun identifiesCodespace(response: GitHubCodespaceResponse, expectedName: String): Boolean =
         !response.state.isNullOrBlank() && (response.name == null || response.name == expectedName)
+
+    /**
+     * Without a connection GitHub got nothing. If the server runs then, somebody else started it. OkHttp tries
+     * again by itself and keeps what failed before, which can be a request that did arrive.
+     */
+    private fun neverSent(error: IOException): Boolean =
+        (listOf<Throwable>(error) + error.suppressed).all { it is UnknownHostException || it is ConnectException }
 
     /** GitHub sends this as a 400, like a request that can never succeed. */
     private fun refusedBecauseOthersStart(response: Response<GitHubCodespaceResponse>): Boolean =

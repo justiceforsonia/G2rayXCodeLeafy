@@ -168,7 +168,7 @@ internal fun ConnectionSettingsScreen(vm: G2RayViewModel, onBack: () -> Unit) {
             HorizontalDivider()
             val connected = vpn.tunnelVerified && vpn.tunnelState == TunnelState.Connected
             // A result says nothing about another server.
-            key(vpn.activeProfileId, vpn.usingStandby) {
+            key(vpn.activeAccountId, vpn.usingStandby) {
                 ConnectedCheck(connected, "Check for IP and location leaks", "Copy result") {
                     LeakCheck.run(it, vm.routingPolicy.value)
                 }

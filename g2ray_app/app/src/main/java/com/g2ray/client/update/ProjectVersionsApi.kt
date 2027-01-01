@@ -59,9 +59,12 @@ internal class NewestVersion(private val api: ProjectVersionsApi, private val pu
         }
         val base = appCommit
         val newest = if (base == null) published else heads.values.mapNotNull { version ->
-            // One of the accounts can be suspended, and GitHub then refuses its token everywhere.
-            (listOfNotNull(repositories[version.repository]) + tokens).distinct()
-                .firstNotNullOfOrNull { stepsAfter(base, version, it) }?.let { version to it }
+            // One of the accounts can be suspended, and GitHub then refuses its token everywhere, so any other may ask
+            // about the publisher. An account's own repository is asked about only by itself: anything else would
+            // tell GitHub which accounts belong together.
+            val own = listOfNotNull(repositories[version.repository])
+            val asking = if (version.repository.equals(publisher, ignoreCase = true)) (own + tokens).distinct() else own
+            asking.firstNotNullOfOrNull { stepsAfter(base, version, it) }?.takeIf { it != BEHIND }?.let { version to it }
         }.maxByOrNull { it.second }?.first
         return newest ?: throw IOException(
             if (heads.isEmpty()) "The newest version could not be read from GitHub. Check the internet connection."
@@ -75,11 +78,12 @@ internal class NewestVersion(private val api: ProjectVersionsApi, private val pu
         return ProjectVersion(repository, commit).takeIf { COMMIT.matches(commit) }
     }
 
+    /** Null without an answer, [BEHIND] if this version does not continue [base]. */
     private suspend fun stepsAfter(base: String, version: ProjectVersion, token: String): Int? {
         if (base == version.commit) return 0
         val (owner, name) = split(version.repository) ?: return null
-        val answer = read { api.compare(owner, name, "$base...${version.commit}", bearer(token)) }
-        return answer?.ahead_by?.takeIf { answer.status == "ahead" && it > 0 }
+        val answer = read { api.compare(owner, name, "$base...${version.commit}", bearer(token)) } ?: return null
+        return answer.ahead_by?.takeIf { answer.status == "ahead" && it > 0 } ?: BEHIND
     }
 
     private suspend fun <T> read(request: suspend () -> Response<T>): T? = try {
@@ -91,6 +95,7 @@ internal class NewestVersion(private val api: ProjectVersionsApi, private val pu
     }
 
     companion object {
+        private const val BEHIND = -1
         private val COMMIT = Regex("[0-9a-f]{40}")
         private val REPOSITORY = Regex("([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100})")
         fun bearer(token: String) = "Bearer ${token.trim()}"

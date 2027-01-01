@@ -42,6 +42,14 @@ class LeakCheckTest {
         assertEquals(listOf("Websites", "IPv6"), lines(found, "CHECK").take(2).map { it.split(' ').filter(String::isNotEmpty)[1] })
     }
 
+    /** A tablet without a SIM card whose clock is set to UTC. Its own address would be "another country" as well. */
+    @Test fun withoutACountryOfItsOwnNothingIsCalledGood() {
+        val nowhere = clean.copy(simCountries = emptySet(), timeZone = "UTC", timeZoneCountry = null,
+            ipv6 = SeenAddress("2001:db8::1", "US"))
+        assertEquals(report(nowhere), 2, lines(nowhere, "CHECK").size)
+        assertTrue(lines(nowhere, "OK").none { "Websites" in it || "IPv6" in it })
+    }
+
     @Test fun aTimeZoneSetToTheServersCountryIsNoFalseAlarm() {
         assertEquals(4, lines(clean, "OK").size)
         assertTrue(lines(clean, "CHECK").isEmpty())

@@ -98,7 +98,7 @@ internal object MetaAiCheck {
             override fun onServiceDisconnected(name: ComponentName?) { answer.complete(MetaAiAnswer.Unclear) }
         }
         val ended = async {
-            states.first { it in setOf(TunnelState.Stopping, TunnelState.Disconnected, TunnelState.Disabled, TunnelState.Error) }
+            states.first { !it.holdsTraffic }
             MetaAiAnswer.NoVpn
         }
         try {

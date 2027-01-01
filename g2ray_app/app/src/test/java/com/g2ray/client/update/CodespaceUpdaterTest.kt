@@ -1,11 +1,13 @@
 package com.g2ray.client.update
 
 import com.g2ray.client.data.AccountRepositoryTest.InMemorySecureStore
+import com.g2ray.client.model.TunnelState
 import com.g2ray.client.network.GitHubCodespaceCoordinator
 import com.g2ray.client.network.GitHubCodespaceResponse
 import com.g2ray.client.network.GitHubCodespacesApiService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
@@ -91,12 +93,132 @@ class CodespaceUpdaterTest {
 
     @Test
     fun aServerIsStoppedAlsoWhenTheAnswerToItsStartWasLost() = runTest {
+        // The second one arrived as well. OkHttp then asked once more by itself and got no connection.
+        val again = java.net.ConnectException("refused").apply { addSuppressed(java.io.IOException("unexpected end of stream")) }
+        for (error in listOf(java.io.IOException("lost"), again)) {
+            val world = World(this, running = false, RemoteResult(0, mapOf("repository" to "updated")), verified)
+            world.startError = error
+            world.updater.start(listOf(world.target), recheck = true)
+            advanceUntilIdle()
+            assertEquals(listOf("start", "update", "verify", "stop"), world.calls)
+            assertFalse(world.running)
+        }
+    }
+
+    /** Nothing reached GitHub, or the answer is about another one: then it is somebody else's server that runs. */
+    @Test
+    fun aStartThatWasNeverSentGivesNoRightToStop() = runTest {
+        for (error in listOf(java.net.UnknownHostException("api.github.com"), java.net.ConnectException("refused"), null)) {
+            val world = World(this, running = false, RemoteResult(0, mapOf("repository" to "updated")), verified)
+            world.startError = error
+            if (error == null) world.startName = "another"
+            world.updater.start(listOf(world.target), recheck = true)
+            advanceUntilIdle()
+            assertEquals(listOf("start", "update", "verify"), world.calls)
+            assertTrue(world.running)
+            assertTrue(world.status.message, world.status.message.contains("left running"))
+        }
+    }
+
+    /** GitHub must not see all accounts at the phone's own address, not even for the cleanup. */
+    @Test
+    fun anUpdateThatBeganInsideTheVpnEndsWithIt() = runTest {
+        for (end in listOf(TunnelState.Stopping, TunnelState.Error)) {
+            val world = World(this, running = false)
+            world.hang = true
+            world.updater.start(listOf(world.target, UpdateTarget("2", "Second", "space2", "token2")), recheck = true)
+            testScheduler.advanceTimeBy(60_000)
+            runCurrent()
+            // A reconnect keeps the interface, so nothing gets past it.
+            world.tunnel.value = TunnelState.Starting
+            runCurrent()
+            assertTrue(world.updater.state.value.running)
+            val before = world.calls.toList() to world.versions.reads.toList()
+            world.tunnel.value = end
+            advanceUntilIdle()
+            assertEquals("nothing may be asked any more", before, world.calls to world.versions.reads)
+            val run = world.updater.state.value
+            assertFalse(run.running)
+            val message = "Stopped, because the VPN ended. Connect it and update again."
+            assertEquals(List(2) { UpdateStep.Failed }, run.accounts.values.map { it.step })
+            // Only the first one was started by the update.
+            assertEquals(listOf("$message It may still be running until its idle limit.", message),
+                run.accounts.values.map { it.message })
+        }
+    }
+
+    @Test
+    fun anUpdateWithoutTheVpnIsTheUsersOwnChoice() = runTest {
         val world = World(this, running = false, RemoteResult(0, mapOf("repository" to "updated")), verified)
-        world.startAnswerLost = true
+        world.tunnel.value = TunnelState.Disconnected
         world.updater.start(listOf(world.target), recheck = true)
         advanceUntilIdle()
         assertEquals(listOf("start", "update", "verify", "stop"), world.calls)
-        assertFalse(world.running)
+        assertEquals(UpdateStep.Done, world.status.step)
+    }
+
+    @Test
+    fun aCancelDoesNotHideThatTheServerMayStillRun() = runTest {
+        val world = World(this, running = false)
+        world.hang = true
+        world.stopWorks = false
+        world.updater.start(listOf(world.target), recheck = true)
+        testScheduler.advanceTimeBy(60_000)
+        runCurrent()
+        world.updater.cancel()
+        advanceUntilIdle()
+        assertEquals("Cancelled. Update it again to finish. It may still be running, because GitHub did not confirm the stop.",
+            world.status.message)
+    }
+
+    @Test
+    fun aCancelBeforeTheFirstStepEndsTheUpdate() = runTest {
+        val world = World(this, running = true)
+        world.updater.start(listOf(world.target), recheck = true)
+        world.updater.cancel()
+        advanceUntilIdle()
+        assertFalse(world.updater.state.value.running)
+        assertEquals(UpdateStep.Failed, world.status.step)
+        assertEquals(emptyList<String>(), world.calls)
+    }
+
+    /** A check that failed says more than one that passed earlier. */
+    @Test
+    fun aFailedCheckOfTheVpnsCodespaceWithdrawsTheEarlierOne() = runTest {
+        val due = RemoteResult(10, mapOf("before" to newest, "image" to "matches", "engine" to "running", "pending" to "restart"))
+        val lost = RemoteResult(null, error = "lost")
+        val world = World(this, running = true, verified, lost, lost, due, due)
+        world.inUse += "space"
+        world.updater.start(listOf(world.target), recheck = true)
+        advanceUntilIdle()
+        world.updater.start(listOf(world.target), recheck = true)
+        advanceUntilIdle()
+        assertEquals("no answer changes nothing", newest, world.updater.verifiedVersion("space"))
+        world.updater.start(listOf(world.target), recheck = true)
+        advanceUntilIdle()
+        assertNull(world.updater.verifiedVersion("space"))
+        world.updater.start(listOf(world.target), recheck = false)
+        advanceUntilIdle()
+        assertEquals(UpdateStep.Failed, world.status.step)
+    }
+
+    @Test
+    fun aServerThatStillHasToRestartIsNotCalledUpdated() = runTest {
+        val due = RemoteResult(10, mapOf("before" to newest, "image" to "matches", "engine" to "running", "pending" to "restart"))
+        val world = World(this, running = true, RemoteResult(0, mapOf("before" to old)), *Array(12) { due })
+        world.updater.start(listOf(world.target), recheck = false)
+        advanceUntilIdle()
+        assertEquals(UpdateStep.Failed, world.status.step)
+        assertTrue(world.status.message, world.status.message.contains("still has to be restarted"))
+        assertNull(world.updater.verifiedVersion("space"))
+    }
+
+    @Test
+    fun oneCodespaceWrittenInTwoWaysIsUpdatedOnce() = runTest {
+        val world = World(this, running = true, RemoteResult(0, mapOf("repository" to "current")), verified)
+        world.updater.start(listOf(world.target, world.target.copy(accountId = "2", codespace = "SPACE")), recheck = true)
+        advanceUntilIdle()
+        assertEquals(listOf("update", "verify"), world.calls)
     }
 
     @Test
@@ -132,8 +254,11 @@ class CodespaceUpdaterTest {
         val answers = ArrayDeque(answers.toList())
         var startCode = 200
         var startState = "Starting"
-        var startAnswerLost = false
         var startHangs = false
+        /** The server runs all the same, started by us or by somebody else. */
+        var startError: java.io.IOException? = null
+        var startName: String? = null
+        val tunnel = MutableStateFlow(TunnelState.Connected)
         var hang = false
         var vpnStartsDuringUpdate = false
         var stopWorks = true
@@ -152,8 +277,8 @@ class CodespaceUpdaterTest {
                 if (startCode != 200) return Response.error(startCode, "{\"message\":\"no\"}".toResponseBody())
                 running = true
                 if (startHangs) awaitCancellation()
-                if (startAnswerLost) throw java.io.IOException("lost")
-                return Response.success(GitHubCodespaceResponse(codespaceName, startState, pending_operation = false))
+                startError?.let { throw it }
+                return Response.success(GitHubCodespaceResponse(startName ?: codespaceName, startState, pending_operation = false))
             }
         }
         val updater = CodespaceUpdater(
@@ -173,7 +298,7 @@ class CodespaceUpdaterTest {
                 if (stopWorks) running = false
                 stopWorks
             },
-            script = { "true\n" }, inUse = { inUse }, store = store, scope = CoroutineScope(scope.coroutineContext)
+            script = { "true\n" }, inUse = { inUse }, tunnel = tunnel, store = store, scope = CoroutineScope(scope.coroutineContext)
         )
         val target = UpdateTarget("id", "Old account", "space", "token")
         val status get() = updater.state.value.accounts.getValue("id")

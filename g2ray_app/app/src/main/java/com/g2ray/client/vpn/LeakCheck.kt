@@ -77,14 +77,14 @@ internal object LeakCheck {
                 val answers = Triple(website.await(), ipv6.await(), call.await())
                 val now = VpnStateRepository.state.value
                 // Half of the answers would be about the old connection.
-                if (cm.activeNetwork != vpn || !now.tunnelVerified || now.activeProfileId != state.activeProfileId ||
+                if (cm.activeNetwork != vpn || !now.tunnelVerified || now.activeAccountId != state.activeAccountId ||
                     now.usingStandby != state.usingStandby) return@coroutineScope "The connection changed during the check. Try again."
                 report(LeakFindings(
                     website = answers.first,
                     ipv6 = answers.second,
                     callAddress = answers.third,
                     ownAddresses = ownAddresses(cm.getLinkProperties(vpn)?.interfaceName),
-                    blocking = VpnStateRepository.state.value.blockConnectionsWithoutVpn,
+                    blocking = now.blockConnectionsWithoutVpn,
                     policy = policy,
                     timeZone = java.util.TimeZone.getDefault().id,
                     timeZoneCountry = countryOf(java.util.TimeZone.getDefault().id),
@@ -118,6 +118,8 @@ internal object LeakCheck {
             site.country in home -> "CHECK  Websites see ${short(site.ip)} in ${site.country}, the country of this phone. " +
                 "If your server is elsewhere, this is a leak."
             site.country == null -> "CHECK  Websites see ${short(site.ip)}, but its country is unknown. Try again."
+            home.isEmpty() -> "CHECK  Websites see ${short(site.ip)} in ${site.country}. Without a SIM card or a time zone " +
+                "with a country, this phone's own country is unknown. If it is that one, this is a leak."
             else -> "OK  Websites see ${short(site.ip)} in ${site.country}, another country than this phone's."
         })
         add(when {
@@ -128,6 +130,7 @@ internal object LeakCheck {
             own(found.ipv6.ip) -> "LEAK  Websites see this phone's own IPv6 address."
             found.ipv6.country in home -> "CHECK  IPv6 shows ${short(found.ipv6.ip)} in ${found.ipv6.country}, the country of this phone."
             found.ipv6.country == null -> "CHECK  IPv6 shows ${short(found.ipv6.ip)}, but its country is unknown. Try again."
+            home.isEmpty() -> "CHECK  IPv6 shows ${short(found.ipv6.ip)} in ${found.ipv6.country}. This phone's own country is unknown."
             else -> "OK  IPv6 shows ${short(found.ipv6.ip)} in ${found.ipv6.country}, another country than this phone's."
         })
         add(when (found.callAddress) {

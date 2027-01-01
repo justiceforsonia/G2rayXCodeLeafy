@@ -521,6 +521,20 @@ test_warp_change_goes_on_until_the_new_engine_gets_through() (
     [[ "$(wc -l < "$starts")" -eq 3 ]] || fail 'the engine was started without end'
     warp_in_config && warp_identity_valid || fail 'nothing is left that could go on trying'
 
+    # The trial came out in the right country, the running engine does not: back to the exit from before.
+    good=1; cp "$TMP_ROOT/first.json" "$WARP_FILE"; refresh_warp_exit
+    warp_seen() { [[ "$(jq -r .id "$WARP_FILE" | tr -d '\r')" == t.device-2 ]] && echo '104.28.0.5 CA' || echo '104.28.0.9 US'; }
+    rm -f "$removed"
+    if output=$(warp_command renew); then fail "an exit in another country counted as success: $output"; fi
+    [[ "$output" == $'restarting=yes\nerror=Cloudflare shows websites an address in CA instead of US, so the server uses the one before' ]] ||
+        fail "unclear answer: $output"
+    diff --strip-trailing-cr "$WARP_FILE" "$TMP_ROOT/first.json" >/dev/null && warp_in_config || fail 'the exit from before did not come back'
+    [[ "$(cat "$removed")" == t.device-2 ]] || fail 'the exit in the other country is still registered'
+    rm -f "$WARP_FILE"; refresh_warp_exit
+    if output=$(warp_command enable); then fail 'a first set-up in another country counted as success'; fi
+    [[ ! -e "$WARP_FILE" ]] && ! warp_running || fail 'a first set-up in another country stayed'
+    cp "$TMP_ROOT/first.json" "$WARP_FILE"; refresh_warp_exit
+
     # No answer to the question is no reason to interrupt everybody again.
     : > "$starts"
     warp_seen() { return 2; }
@@ -540,6 +554,9 @@ test_warp_that_went_silent_gets_a_new_engine_but_rarely() (
     wait_for_port() { return 0; }
     warp_seen() { return "$seen"; }
     warp_try() { echo try >> "$tries"; echo '104.28.0.9 US'; }
+    # Whether another engine can open the page by which an engine judges WARP.
+    local probe=0
+    warp_trace() { [[ "$2" == "$(jq -r .observatory.probeURL "$CONFIG_FILE" | tr -d '\r')" ]] || fail "asked another page: $2"; return "$probe"; }
     count() { wc -l < "$1" | tr -d ' '; }
     : > "$starts"; : > "$tries"
     warp_keep_alive; warp_keep_alive
@@ -568,6 +585,18 @@ test_warp_that_went_silent_gets_a_new_engine_but_rarely() (
     rm -f "$DATA_DIR/warp-tried"
     seen=1; warp_keep_alive; warp_keep_alive
     [[ "$(count "$starts")" == 4 ]] && warp_in_config || fail 'an engine with another entrance was never repaired'
+
+    # One bad look, then a repair that was not long ago. WARP comes back meanwhile, so the bad look must not count later.
+    date +%s > "$DATA_DIR/warp-tried"
+    seen=1; warp_keep_alive; warp_keep_alive; seen=0; warp_keep_alive
+    echo $(( $(date +%s) - 601 )) > "$DATA_DIR/warp-tried"
+    seen=1; warp_keep_alive
+    [[ "$(count "$starts")" == 4 ]] || fail 'two bad looks with a good one in between interrupted everybody'
+    # No engine can open that page through WARP: each new one would soon be called silent as well, without end.
+    rm -f "$DATA_DIR/warp-tried"; probe=22
+    for _ in 1 2 3 4 5; do warp_keep_alive; done
+    [[ "$(count "$starts")" == 4 ]] || fail 'the engine was replaced although another one would not do better'
+    probe=0
 
     # Cloudflare is down for everybody: a new engine would not help.
     warp_try() { echo try >> "$tries"; return 1; }
@@ -1764,10 +1793,16 @@ test_stale_temp_sweep_removes_only_old_owned_artifacts() {
     printf '{}\n' > "$old_identity"
     printf '{}\n' > "$old_copy"
     printf '{}\n' > "$DATA_DIR/config.json"
-    touch -d '20 minutes ago' "$old_probe" "$old_dns" "$old_identity" "$old_copy" "$DATA_DIR/config.json" 2>/dev/null \
+    # The same key, left by a trial engine that was killed outright.
+    local trial_root="$TMP_ROOT/trials"
+    mkdir -p "$trial_root/g2ray-warp.ABC123" "$trial_root/g2ray-warp.DEF456" "$trial_root/other.ABC123"
+    touch -d '20 minutes ago' "$old_probe" "$old_dns" "$old_identity" "$old_copy" "$DATA_DIR/config.json" \
+        "$trial_root/g2ray-warp.ABC123" "$trial_root/other.ABC123" 2>/dev/null \
         || fail "test environment cannot age temp artifacts"
 
-    sweep_stale_temp_files
+    TMPDIR="$trial_root" sweep_stale_temp_files
+    [[ ! -e "$trial_root/g2ray-warp.ABC123" ]] || fail "the folder of a killed trial engine was not swept"
+    [[ -e "$trial_root/g2ray-warp.DEF456" && -e "$trial_root/other.ABC123" ]] || fail "a running trial or a foreign folder was swept"
     [[ ! -e "$old_probe" ]] || fail "old route probe temp file was not swept"
     [[ ! -e "$old_dns" ]] || fail "old DNS temp directory was not swept"
     [[ ! -e "$old_identity" ]] || fail "an identity that was never used was not swept"

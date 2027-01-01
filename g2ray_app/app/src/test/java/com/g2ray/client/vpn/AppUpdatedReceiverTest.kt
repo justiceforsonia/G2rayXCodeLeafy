@@ -1,5 +1,6 @@
 package com.g2ray.client.vpn
 
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -10,6 +11,7 @@ import com.g2ray.client.data.EncryptedPrefsStore
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -66,6 +68,20 @@ class AppUpdatedReceiverTest {
         store.putString("vpn_desired_connected", "true")
         ShadowVpnService.setPrepareResult(Intent(VpnService.SERVICE_INTERFACE))
         assertNull(startedAfter(Intent.ACTION_MY_PACKAGE_REPLACED))
+    }
+
+    @Test
+    fun aRefusedStartIsNotKeptSilent() {
+        val notifications = shadowOf(app.getSystemService(NotificationManager::class.java))
+        store.putString("vpn_desired_connected", "true")
+        AppUpdatedReceiver().connectAgain(app) { }
+        assertEquals(0, notifications.size())
+        for (refusal in listOf(IllegalStateException("background"), SecurityException("restricted"))) {
+            AppUpdatedReceiver().connectAgain(app) { throw refusal }
+            val shown = shadowOf(notifications.allNotifications.single())
+            assertTrue(shown.contentText.toString(), "real address" in shown.contentText)
+            app.getSystemService(NotificationManager::class.java).cancelAll()
+        }
     }
 
     @Test

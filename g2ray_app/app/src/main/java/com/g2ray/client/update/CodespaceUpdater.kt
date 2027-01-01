@@ -1,6 +1,7 @@
 package com.g2ray.client.update
 
 import com.g2ray.client.data.SecureKeyValueStore
+import com.g2ray.client.model.TunnelState
 import com.g2ray.client.network.GitHubCodespaceCoordinator
 import com.g2ray.client.network.GitHubCodespaceOutcome
 import java.io.IOException
@@ -13,8 +14,10 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -55,6 +58,7 @@ internal class CodespaceUpdater(
     private val script: () -> String,
     /** Codespaces that carry the VPN right now. A rebuild would cut it off. */
     private val inUse: () -> Set<String>,
+    private val tunnel: Flow<TunnelState>,
     private val store: SecureKeyValueStore,
     private val scope: CoroutineScope,
     private val sleep: suspend (Long) -> Unit = { delay(it) }
@@ -62,6 +66,8 @@ internal class CodespaceUpdater(
     private val _state = MutableStateFlow(UpdateRun())
     val state = _state.asStateFlow()
     private var job: Job? = null
+    /** The running update began inside the VPN, which then ended. Nothing may leave the phone for it any more. */
+    @Volatile private var vpnEnded = false
 
     /** The version that this Codespace was last seen running, if any. */
     fun verifiedVersion(codespace: String): String? = saved().optString(codespace).takeIf { it.isNotEmpty() }
@@ -71,27 +77,45 @@ internal class CodespaceUpdater(
     fun start(targets: List<UpdateTarget>, recheck: Boolean): Boolean {
         // A cancelled run may still be stopping the Codespaces that it started.
         if (job?.isCompleted == false || targets.isEmpty()) return false
-        val accounts = targets.distinctBy { it.codespace }
+        val accounts = targets.distinctBy { it.codespace.lowercase() }
         _state.value = UpdateRun(running = true, accounts = accounts.associate {
             it.accountId to UpdateStatus(it.title, UpdateStep.Waiting, "Waiting")
         })
+        vpnEnded = false
         job = scope.launch {
+            val guard = launch { cancelWhenTheVpnEnds() }
             try {
                 run(accounts, recheck)
             } catch (cancelled: CancellationException) {
-                _state.update { state -> state.copy(accounts = state.accounts.mapValues { (_, item) ->
-                    if (item.step == UpdateStep.Done || item.step == UpdateStep.Failed) item
-                    else item.copy(step = UpdateStep.Failed, message = "Cancelled. Update it again to finish.")
-                }) }
                 throw cancelled
             } catch (error: Exception) {
                 _state.update { it.copy(error = error.message ?: "The update could not start.", accounts = emptyMap()) }
             } finally {
-                _state.update { it.copy(running = false) }
+                guard.cancel()
             }
+        }.apply {
+            // Also if it was cancelled before its first step.
+            invokeOnCompletion { _state.update { state -> state.copy(running = false, accounts = state.accounts.mapValues { (_, item) ->
+                if (item.step == UpdateStep.Done || item.step == UpdateStep.Failed) item
+                else item.copy(step = UpdateStep.Failed, message = cancelledMessage())
+            }) } }
         }
         return true
     }
+
+    /**
+     * The requests are about every account, and GitHub must not see all of them together at the phone's own address.
+     * Who starts an update without the VPN was warned and wants it so.
+     */
+    private suspend fun cancelWhenTheVpnEnds() {
+        if (tunnel.first() != TunnelState.Connected) return
+        tunnel.first { !it.holdsTraffic }
+        vpnEnded = true
+        cancel()
+    }
+
+    private fun cancelledMessage() = if (vpnEnded) "Stopped, because the VPN ended. Connect it and update again."
+        else "Cancelled. Update it again to finish."
 
     @Synchronized
     fun cancel() {
@@ -158,6 +182,7 @@ internal class CodespaceUpdater(
             if (complete) remember(target.codespace, version.commit)
             report(target, if (complete) UpdateStep.Done else UpdateStep.Failed, summary(outcome, version))
         } catch (cancelled: CancellationException) {
+            report(target, UpdateStep.Failed, cancelledMessage())
             throw cancelled
         } catch (refused: Refused) {
             report(target, UpdateStep.Failed, refused.message.orEmpty())
@@ -167,9 +192,10 @@ internal class CodespaceUpdater(
             // It would use up the account's free hours for nothing.
             val leftOn = if (busy(target)) null else withContext(NonCancellable) {
                 when {
+                    vpnEnded -> "It may still be running until its idle limit.".takeIf { startedHere }
                     startedHere -> if (stopReliably(target)) null
                         else "It may still be running, because GitHub did not confirm the stop."
-                    wasStopped && readState(target) == "available" ->
+                    wasStopped && readState(target)?.let { it !in DOWN } == true ->
                         "It was left running, because something else seems to have started it."
                     else -> null
                 }
@@ -185,7 +211,11 @@ internal class CodespaceUpdater(
         report(target, UpdateStep.Working, "In use by the VPN. Only checking it")
         // The helper never starts a Codespace, so a stopped standby stays as it is.
         val seen = askRepeatedly(target, header(version, "verify") + script(), attempts = 2, timeoutSeconds = 120) { }
-        if (!isRunning(seen)) throw Refused(IN_USE)
+        if (!isRunning(seen)) {
+            // An answer that says otherwise counts more than an earlier one.
+            if (seen.exitCode != null) remember(target.codespace, null)
+            throw Refused(IN_USE)
+        }
         remember(target.codespace, version.commit)
         report(target, UpdateStep.Done, "Runs the newest version (${version.short}). In use by the VPN, so it was only checked.")
     }
@@ -317,6 +347,7 @@ internal class CodespaceUpdater(
         }
         throw Refused(when {
             last.exitCode == null || last.values["error"] != null -> explain(last)
+            last.values["pending"] != null -> "The files are new, but the server still has to be restarted. Update it again."
             last.values["image"] != "matches" -> "The files are new, but the server program is not (${last.values["image"]})."
             else -> "The files are new, but the VPN server does not run."
         })
@@ -364,6 +395,7 @@ internal class CodespaceUpdater(
         const val PREF_VERIFIED = "codespace_versions_json"
         const val IN_USE = "In use by the VPN. Connect through another Codespace, then update this one."
         const val NOT_RESTARTED = "The new files are installed, but GitHub did not restart the Codespace."
+        val DOWN = setOf("shutdown", "shuttingdown", "stopped", "failed", "deleted", "archived")
         const val STOP_ATTEMPTS = 3
         const val SCRIPT_RESTART = 10
         const val SCRIPT_REBUILD = 42

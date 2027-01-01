@@ -44,6 +44,12 @@ printf 'before=%s\n' "$before"
 if [[ "${MODE:-update}" == verify ]]; then
     printf 'image=%s\nengine=%s\n' "$(image_state)" "$(engine_state)"
     [[ "$before" == "$TARGET" ]] || fail "The Codespace is at ${before:0:9}, not at ${TARGET:0:9}."
+    # New files alone are not enough: until the restart the old server goes on.
+    pending=$(cat "$PENDING" 2>/dev/null)
+    if [[ "$pending" == "$started restart" || "$pending" == "$started rebuild" ]]; then
+        printf 'pending=%s\n' "${pending##* }"
+        exit 10
+    fi
     exit 0
 fi
 

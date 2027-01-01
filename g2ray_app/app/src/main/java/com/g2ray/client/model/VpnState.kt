@@ -16,7 +16,10 @@ enum class TunnelState {
     Connected,
     Stopping,
     Error,
-    Blocked
+    Blocked;
+
+    /** Android hands the traffic of all apps to the VPN. Not any more while it stops. */
+    val holdsTraffic: Boolean get() = this !in setOf(Disabled, Disconnected, Stopping, Error)
 }
 
 data class AppConnectionState(

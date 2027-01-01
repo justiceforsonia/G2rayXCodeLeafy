@@ -216,7 +216,8 @@ class ExitRouteTest {
         assertTrue("find data -maxdepth 1 -name 'warp-command.*' -mmin +10 -delete" in script)
         assertTrue("grep -q -- '\"--warp\"' g2ray.sh || exit 2" in script)
         // The connection may run through the server that restarts, so the answer has to come before that.
-        assertTrue("grep -qs '^restarting=yes' \"\$out\" && { echo \"restarting=yes\"; exit 0; }" in script)
+        // Only the first one: whoever asks again wants to know how it ended.
+        assertTrue("[ -n \"\${first:-}\" ] && grep -qs '^restarting=yes' \"\$out\" && { echo \"restarting=yes\"; exit 0; }" in script)
         for ((action, id) in listOf("disable; id" to "0a1b2c3d", "enable" to "x; id")) {
             org.junit.Assert.assertThrows(IllegalArgumentException::class.java) { ExitManager.serverScript(action, id) }
         }
@@ -479,6 +480,70 @@ class ExitRouteTest {
         assertEquals("the work is not lost", setOf("test-space-abc123"), lab.preferences.getCloudflareReady())
         assertEquals(ExitRoute.Codespace, lab.preferences.getExitRoute())
         assertTrue(lab.manager.state.value.message.startsWith("Cloudflare is set up, but another Codespace is active now."))
+    }
+
+    /** The other one can have Cloudflare already, so nothing would have to be set up there. */
+    @Test
+    fun aYesToOneServerDoesNotCutTheConnectionOfAnother() = runTest {
+        val lab = Lab(this, emptySet())
+        val asked = lab.manager.activeServer()
+        lab.codespace = "other-space-xyz789"
+        lab.preferences.addCloudflareReady("other-space-xyz789")
+        lab.manager.choose(ExitRoute.Cloudflare, asked)
+        advanceUntilIdle()
+        assertEquals(emptyList<String>(), lab.actions)
+        assertEquals(ExitRoute.Codespace, lab.preferences.getExitRoute())
+        assertEquals("Another Codespace is active now, so nothing was changed.", lab.manager.state.value.message)
+    }
+
+    @Test
+    fun withoutTheVpnNothingIsSetUp() = runTest {
+        val lab = Lab(this, emptySet())
+        lab.connected.value = false
+        lab.manager.choose(ExitRoute.Cloudflare)
+        advanceUntilIdle()
+        assertEquals("GitHub would see the phone's own address", emptyList<String>(), lab.actions)
+        assertEquals("The VPN is not connected, so nothing was changed.", lab.manager.state.value.message)
+    }
+
+    @Test
+    fun anAnswerOfMetaIsNotShownForAnotherServer() = runTest {
+        val lab = Lab(this, emptySet())
+        lab.beforeAddress = { lab.codespace = "other-space-xyz789"; lab.address = 2 }
+        lab.manager.checkMetaAi()
+        advanceUntilIdle()
+        assertEquals("20.0.0.2", lab.manager.state.value.seen?.ip)
+        assertEquals("Another Codespace is active now. Check again.", lab.manager.state.value.message)
+    }
+
+    @Test
+    fun aHalfAnswerOfTheServerRestartsNothing() = runTest {
+        val lab = Lab(this, emptySet())
+        lab.statusReply = RemoteResult(null, mapOf("warp" to "off"), error = "The connection to the Codespace was lost.")
+        lab.manager.findForMetaAi()
+        advanceUntilIdle()
+        assertEquals(listOf("status0a1b2c3d"), lab.actions)
+        assertEquals("The connection to the Codespace was lost.", lab.manager.state.value.message)
+    }
+
+    @Test
+    fun aCancelBeforeTheFirstStepFreesTheCard() = runTest {
+        val lab = Lab(this, emptySet())
+        lab.manager.checkMetaAi()
+        lab.manager.cancel()
+        advanceUntilIdle()
+        assertFalse(lab.manager.state.value.busy)
+    }
+
+    /** The server's command was killed: it ended, but without a reason. */
+    @Test
+    fun aCommandThatEndedIsNotTakenForOneThatRestarts() = runTest {
+        val lab = Lab(this, emptySet())
+        repeat(5) { lab.remoteAnswers += RemoteResult(137, mapOf("restarting" to "yes", "code" to "137")) }
+        lab.manager.choose(ExitRoute.Cloudflare)
+        advanceUntilIdle()
+        assertTrue(lab.manager.needsSetup())
+        assertEquals("The server did not answer.", lab.manager.state.value.message)
     }
 
     @Test

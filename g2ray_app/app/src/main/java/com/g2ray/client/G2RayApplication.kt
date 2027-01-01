@@ -86,8 +86,7 @@ class G2RayApplication : Application() {
             connected = VpnStateRepository.state.map { it.tunnelVerified && it.tunnelState == TunnelState.Connected }
                 .distinctUntilChanged(),
             reconnect = {
-                val running = VpnStateRepository.state.value.tunnelState !in
-                    setOf(TunnelState.Disabled, TunnelState.Disconnected, TunnelState.Error, TunnelState.Stopping)
+                val running = VpnStateRepository.state.value.tunnelState.holdsTraffic
                 if (running) startService(Intent(this, G2RayVpnService::class.java).setAction(G2RayVpnService.ACTION_APPLY_EXIT))
                 running
             },
@@ -109,6 +108,7 @@ class G2RayApplication : Application() {
             stop = { name, token -> stopCodespace(stopper, name, token) },
             script = { assets.open("codespace-update.sh").bufferedReader().use { it.readText() } },
             inUse = ::codespacesInUse,
+            tunnel = VpnStateRepository.state.map { it.tunnelState },
             store = secureStore,
             scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         )
@@ -119,6 +119,6 @@ class G2RayApplication : Application() {
         if (state.tunnelState in setOf(TunnelState.Disabled, TunnelState.Disconnected, TunnelState.Error)) return emptySet()
         val standby = runCatching { VpnEnginePreferences(secureStore).getStandbyAccountId() }.getOrNull()
         val accounts = setOf(state.activeAccountId, accountRepository.activeSelection.value.accountId, standby)
-        return accountRepository.accounts.value.filter { it.id in accounts }.mapNotNullTo(hashSetOf()) { it.codespaceName }
+        return accountRepository.accounts.value.filter { it.id in accounts }.mapNotNullTo(hashSetOf()) { it.codespaceName?.trim() }
     }
 }

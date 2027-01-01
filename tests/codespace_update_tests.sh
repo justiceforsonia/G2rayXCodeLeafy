@@ -174,4 +174,16 @@ run plain "$app" verify
 [[ "$out" == *engine=running* ]] || fail "verify must see the engine"
 run plain "$new" verify
 [[ $code == 1 && "$(head_of "$TMP/plain")" == "$app" ]] || fail "verify must fail on another version and change nothing"
+# The files are new and the engine runs, but it is still the old one.
+for due in restart rebuild; do
+    echo "boot-$boot $due" > "$TMP/plain/data/app-update-pending"
+    run plain "$app" verify
+    [[ $code == 10 && "$out" == *pending=$due* && -s "$TMP/plain/data/app-update-pending" ]] || fail "verify must name a $due that is still due"
+    echo "boot-before $due" > "$TMP/plain/data/app-update-pending"
+    run plain "$app" verify
+    [[ $code == 0 && "$out" != *pending=* ]] || fail "a $due that happened is not due any more"
+done
+echo "boot-$boot nothing" > "$TMP/plain/data/app-update-pending"
+run plain "$app" verify
+[[ $code == 0 && "$out" != *pending=* ]] || fail "nothing is due"
 printf 'PASS: verification only reads\n'

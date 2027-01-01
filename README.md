@@ -341,10 +341,11 @@ configs, pairing) stays as it is. Commits that only this account had are kept in
 a `before-update-...` branch, changed files in a Git stash. A Codespace that was
 made directly from somebody else's repository leaves that repository alone.
 
-The saved token must be a classic one with the `codespace` permission. The
-Codespace that carries the VPN is skipped: disconnect first. GitHub does not
-start Codespaces of accounts whose free hours are used up or that it suspended;
-the screen says so and the rest continues. Codespaces made before June 2026 have
+If the VPN ends during an update, the update stops as well.
+
+The saved token must be a classic one with the `codespace` permission. GitHub
+does not start Codespaces of accounts whose free hours are used up or that it
+suspended; the screen says so and the rest continues. Codespaces made before June 2026 have
 no remote access and must be created anew. The APK itself is not updated here.
 
 ### Checkout updates without the app

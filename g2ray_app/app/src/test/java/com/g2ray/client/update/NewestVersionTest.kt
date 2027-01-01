@@ -17,6 +17,8 @@ internal class FakeVersions(
     val codespaces = mutableMapOf<String, ArrayDeque<String>>()
     var repositories = mutableMapOf<String, String>()
     val reads = mutableListOf<String>()
+    /** repository and token of every comparison */
+    val compared = mutableListOf<String>()
 
     override suspend fun codespace(codespace: String, auth: String): Response<CodespaceDocument> {
         reads += codespace
@@ -30,6 +32,7 @@ internal class FakeVersions(
             ?: Response.error(404, "".toResponseBody())
 
     override suspend fun compare(owner: String, repo: String, range: String, auth: String): Response<CompareDocument> {
+        compared += "$owner ${auth.removePrefix("Bearer ")}"
         val head = range.substringAfter("...")
         if (head !in ahead || auth == "Bearer $refusedToken") return Response.error(404, "".toResponseBody())
         val steps = ahead[head]
@@ -82,6 +85,23 @@ class NewestVersionTest {
         val api = FakeVersions(heads = mapOf("pub/G2" to commit('b')), ahead = mapOf(commit('b') to 1), refusedToken = "suspended")
         assertEquals(ProjectVersion("pub/G2", commit('b')),
             NewestVersion(api, "pub/G2", app).find(listOf("suspended", "good"), emptyMap()))
+    }
+
+    /** Otherwise GitHub could tell from the tokens which accounts belong together. */
+    @Test
+    fun noAccountAsksAboutTheRepositoryOfAnotherOne() = runTest {
+        val api = FakeVersions(
+            heads = mapOf("pub/G2" to app, "old/G2" to commit('c'), "own/G2" to commit('d'), "lost/G2" to commit('e')),
+            ahead = mapOf(commit('c') to 0, commit('d') to null))
+        val accounts = mapOf("old/G2" to "t1", "own/G2" to "t2", "lost/G2" to "t3")
+        assertEquals("pub/G2", NewestVersion(api, "pub/G2", app).find(accounts.values.toList(), accounts).repository)
+        assertEquals(listOf("old t1", "own t2", "lost t3"), api.compared)
+        // A clear answer about the publisher is not asked for again with the next token either.
+        val behind = FakeVersions(heads = mapOf("pub/G2" to commit('b')), ahead = mapOf(commit('b') to 0))
+        assertThrows(IOException::class.java) {
+            kotlinx.coroutines.runBlocking { NewestVersion(behind, "pub/G2", app).find(listOf("t1", "t2"), emptyMap()) }
+        }
+        assertEquals(listOf("pub t1"), behind.compared)
     }
 
     @Test

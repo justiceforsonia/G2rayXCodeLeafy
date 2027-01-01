@@ -1002,6 +1002,8 @@ sweep_stale_temp_files() {
            -o -name 'warp.json.new.*' \
            -o -name 'config.json.warp.*' \) \
         -mmin +10 -exec rm -rf -- {} + 2>/dev/null || true
+    # Killed outright, a trial engine leaves its folder behind, with the WARP key in it.
+    find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'g2ray-warp.??????' -mmin +10 -exec rm -rf -- {} + 2>/dev/null || true
 }
 
 write_boot_status() {
@@ -3493,6 +3495,7 @@ upgrade_config_dns() {
 # Xray ignores that group when it checks the user and offers it to the routing rules.
 WARP_FILE="$DATA_DIR/warp.json"
 WARP_API="https://api.cloudflareclient.com/v0a4005/reg"
+WARP_PROBE="https://www.gstatic.com/generate_204"
 WARP_ENDPOINTS="${G2RAY_WARP_ENDPOINTS:-162.159.192.1:2408 162.159.192.1:500 162.159.193.10:2408 162.159.193.10:4500}"
 
 warp_identity_valid() {
@@ -3529,7 +3532,7 @@ refresh_warp_exit() {
     # Not set up and never was: leave the file alone.
     [[ "$outbound" != null ]] || grep -qE '"warp(-or-direct)?"' "$CONFIG_FILE" || return 0
     tmp=$(mktemp "${CONFIG_FILE}.warp.XXXXXX.json") || return 0
-    if ! jq --argjson warp "$outbound" --argjson rules "$WARP_RULES" '
+    if ! jq --argjson warp "$outbound" --argjson rules "$WARP_RULES" --arg probe "$WARP_PROBE" '
         # Without WARP, the user rules that name it must go as well, or the engine would not start.
         (if $warp == null or (.observatory // null | . != null and .subjectSelector != ["warp"]) then null else $warp end) as $warp
         | def ours: . as $rule | any($rules[]; . == $rule) or
@@ -3541,7 +3544,7 @@ refresh_warp_exit() {
         | if $warp == null then . else
             .outbounds += [$warp]
             # Whenever WARP does not answer, the server itself takes over.
-            | .observatory = {subjectSelector:["warp"], probeURL:"https://www.gstatic.com/generate_204", probeInterval:"1m"}
+            | .observatory = {subjectSelector:["warp"], probeURL:$probe, probeInterval:"1m"}
             | .routing.balancers += [{tag:"warp-or-direct", selector:["warp"], strategy:{type:"random"}, fallbackTag:"direct"}]
             | .routing.rules += $rules
           end
@@ -3683,12 +3686,14 @@ warp_start() {
 # without WARP and a Cloudflare that does answer another engine. After that it leaves both alone for ten minutes.
 warp_keep_alive() {
     local silent="$DATA_DIR/warp-silent" tried="$DATA_DIR/warp-tried" result=0
-    [[ ! -e "$silent" ]] || (( $(stamp_age_sec "$tried") >= 600 )) || return 0
     if warp_identity_valid && warp_running && xray_listener_ready; then warp_seen >/dev/null || result=$?; fi
     if [[ "$result" != 1 ]]; then rm -f "$silent"; return 0; fi
     if [[ ! -e "$silent" ]]; then : > "$silent"; return 0; fi
-    date +%s > "$tried"
+    (( $(stamp_age_sec "$tried") >= 600 )) || return 0
+    write_epoch_stamp "$tried"
     warp_try "$WARP_FILE" >/dev/null || return 0
+    # The engine judges WARP by this page. If another engine cannot open it either, a new start would not help.
+    warp_trace "$(warp_outbound_json "$WARP_FILE")" "$WARP_PROBE" 4 >/dev/null || return 0
     rm -f "$silent"
     log_event WARN "warp_exit silent action=restart_engine"
     warp_start >/dev/null
@@ -3730,7 +3735,7 @@ warp_running() { jq -e 'any(.outbounds[]?; .tag == "warp")' "$CONFIG_FILE" >/dev
 
 # The lines "word=value" are read by the app.
 warp_command() {
-    local action="$1" seen candidate="" old="" new="" own running=false outcome=0
+    local action="$1" seen live candidate="" old="" new="" own running=false outcome=0
     command -v jq >/dev/null 2>&1 || { echo "error=jq is missing on the server"; return 1; }
     case "$action" in
         status)
@@ -3777,14 +3782,22 @@ warp_command() {
                 # The app may be connected through this engine: tell it before the line goes dead.
                 echo "restarting=yes"
                 sleep "${G2RAY_WARP_ANSWER_SEC:-2}"
-                own=$(warp_start) || outcome=$?
-                [[ -z "$own" ]] || seen="$own"
+                live=$(warp_start) || outcome=$?
+                [[ -z "$live" ]] || seen="$live"
                 if [[ "$outcome" == 2 ]]; then
                     if [[ -n "$candidate" ]]; then
                         new=$(cat "$WARP_FILE" 2>/dev/null || true)
                         if with_runtime_lock warp_take_back "$old"; then warp_unregister "$new"; fi
                     fi
                     echo "error=The server did not restart"; return 1
+                fi
+                if [[ -n "$live" && -n "$own" && "${live#* }" != "$own" ]]; then
+                    # The trial came out in the right country, this engine does not. Back to what was there before.
+                    new=$(cat "$WARP_FILE" 2>/dev/null || true)
+                    if [[ -n "$old" ]]; then _atomic_write "$WARP_FILE" "$old"; else rm -f "$WARP_FILE"; fi
+                    start_xray >/dev/null 2>&1 && wait_for_port >/dev/null 2>&1 || log_event ERROR "warp_exit restart_failed"
+                    warp_unregister "$new"
+                    echo "error=Cloudflare shows websites an address in ${live#* } instead of ${own}, so the server uses the one before"; return 1
                 fi
             fi
             # Only now does nothing use it any more.
