@@ -3,7 +3,6 @@ package com.g2ray.client.update
 import com.g2ray.client.data.SecureKeyValueStore
 import com.g2ray.client.network.GitHubCodespaceCoordinator
 import com.g2ray.client.network.GitHubCodespaceOutcome
-import com.g2ray.client.network.GitHubStartProvenance
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
@@ -125,11 +124,12 @@ internal class CodespaceUpdater(
         if (!recheck && verifiedVersion(target.codespace) == version.commit) {
             return report(target, UpdateStep.Done, "Already on the newest version (${version.short}).")
         }
+        var wasStopped = false
         var startedHere = false
         try {
             if (busy(target)) return checkInUse(target, version)
             working("Checking")
-            bringUp(target, { working("Starting the Codespace") }) { startedHere = true }
+            bringUp(target, { wasStopped = true; working("Starting the Codespace") }) { startedHere = true }
             // The start can take minutes, in which the user may have connected through it.
             requireFree(target)
             // From here on only the check at the end tells what it runs.
@@ -165,10 +165,17 @@ internal class CodespaceUpdater(
             report(target, UpdateStep.Failed, "Failed: ${error.message ?: error.javaClass.simpleName}")
         } finally {
             // It would use up the account's free hours for nothing.
-            if (startedHere && !busy(target) && !withContext(NonCancellable) { stopReliably(target) }) {
-                _state.value.accounts[target.accountId]?.let {
-                    report(target, it.step, "${it.message} It may still be running, because GitHub did not confirm the stop.")
+            val leftOn = if (busy(target)) null else withContext(NonCancellable) {
+                when {
+                    startedHere -> if (stopReliably(target)) null
+                        else "It may still be running, because GitHub did not confirm the stop."
+                    wasStopped && readState(target) == "available" ->
+                        "It was left running, because something else seems to have started it."
+                    else -> null
                 }
+            }
+            if (leftOn != null) _state.value.accounts[target.accountId]?.let {
+                report(target, it.step, "${it.message} $leftOn")
             }
         }
     }
@@ -211,9 +218,7 @@ internal class CodespaceUpdater(
             val outcome = coordinator.ensureAvailable(
                 target.codespace, target.token, maxWaitMs = START_LIMIT_MS, maxAttempts = 400, requireExactIdentity = true,
                 mayStart = { requireFree(target); onRequest(); true },
-                onStartProvenance = { if (it == GitHubStartProvenance.START_SENT_ACKNOWLEDGED) onOurs() },
-                // Probably ours as well. Left running, it would use up free hours.
-                onStartAnswerLost = onOurs
+                onStartLikelyOurs = onOurs
             )
             when (outcome) {
                 is GitHubCodespaceOutcome.Ready -> return

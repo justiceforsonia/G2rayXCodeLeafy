@@ -289,7 +289,7 @@ class GitHubCodespaceCoordinator(
         requireExactIdentity: Boolean = false,
         mayStart: suspend () -> Boolean = { true },
         onStartProvenance: (GitHubStartProvenance) -> Unit = {},
-        onStartAnswerLost: () -> Unit = {},
+        onStartLikelyOurs: () -> Unit = {},
         onProgress: (GitHubCodespaceProgress) -> Unit = {}
     ): GitHubCodespaceOutcome {
         val normalizedName = codespaceName.trim()
@@ -489,17 +489,17 @@ class GitHubCodespaceCoordinator(
                         val startResponse = try {
                             apiService.startCodespace(normalizedName, authorization)
                         } catch (cancelled: CancellationException) {
-                            onStartAnswerLost()
+                            onStartLikelyOurs()
                             throw cancelled
                         } catch (_: JsonDataException) {
-                            onStartAnswerLost()
+                            onStartLikelyOurs()
                             startRequested = true
                             recordStartProvenance(GitHubStartProvenance.START_OUTCOME_AMBIGUOUS)
                             uncertainStartFailure = "GitHub returned an invalid start response"
                             sleepBeforePoll(POLL_INTERVAL_MS)
                             continue
                         } catch (error: IOException) {
-                            onStartAnswerLost()
+                            onStartLikelyOurs()
                             currentCoroutineContext().ensureActive()
                             // The server may have accepted the POST even if its response was lost.
                             // Check status before allowing a later recovery attempt to retry it.
@@ -517,6 +517,9 @@ class GitHubCodespaceCoordinator(
                             startRequested = true
                             val started = startResponse.body()
                             val startedState = started?.state.orEmpty().trim().lowercase()
+                            // GitHub took this start, often still showing the old state. Only a server
+                            // that is already up may have been started by someone else.
+                            if (startedState !in setOf("available", "running")) onStartLikelyOurs()
                             pendingSession = if (requireExactIdentity) {
                                 pendingStartSession(normalizedName, codespace, startResponse)
                             } else null
@@ -558,7 +561,7 @@ class GitHubCodespaceCoordinator(
                             // A start POST can be accepted even when its
                             // response is a 5xx. Poll status and never retry
                             // the state-changing POST in this operation.
-                            onStartAnswerLost()
+                            onStartLikelyOurs()
                             startRequested = true
                             recordStartProvenance(GitHubStartProvenance.START_OUTCOME_AMBIGUOUS)
                             uncertainStartFailure = "GitHub start returned HTTP ${startResponse.code()}"

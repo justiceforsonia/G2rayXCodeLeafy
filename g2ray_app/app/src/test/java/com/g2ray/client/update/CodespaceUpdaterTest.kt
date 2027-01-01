@@ -71,6 +71,22 @@ class CodespaceUpdaterTest {
         advanceUntilIdle()
         assertEquals(listOf("start", "update", "verify"), world.calls)
         assertTrue(world.running)
+        assertTrue(world.status.message, world.status.message.contains("left running"))
+    }
+
+    /** GitHub mostly answers so. The button once left a server on for it, until the idle limit. */
+    @Test
+    fun aServerIsStoppedAlsoWhenTheAnswerToItsStartShowsTheOldState() = runTest {
+        for (state in listOf("Shutdown", "Queued", "Provisioning")) {
+            val world = World(this, running = false, RemoteResult(10, mapOf("repository" to "updated")), verified)
+            world.startState = state
+            world.versions.codespaces["space"] = ArrayDeque(listOf("Shutdown", "ShuttingDown"))
+            world.updater.start(listOf(world.target), recheck = true)
+            advanceUntilIdle()
+            assertEquals(state, listOf("start", "update", "stop", "start", "verify", "stop"), world.calls)
+            assertFalse(state, world.running)
+            assertFalse(world.status.message, world.status.message.contains("running"))
+        }
     }
 
     @Test

@@ -30,9 +30,19 @@ together at the phone's own address, also with the VPN connected. Only the work 
 - The requests that wake, read or restart the one active Codespace still go past the VPN. GitHub sees the phone's
   address for that one in any case: the tunnel itself leads there.
 
+## Found with the real button: one server was left running
+
+On 2027-01-01 the button brought 13 of 13 Codespaces to the newest version in under ten minutes, and none of its
+requests to GitHub left the phone outside the VPN. But one server that had been stopped before kept running afterwards,
+which costs the account's free hours until the idle limit. GitHub mostly answers a start with the old state "Shutdown",
+and the button took the start for its own only if a later answer repeated the very same time stamp.
+
+- Every start that GitHub accepts now counts as the button's own, unless the server was already up.
+- If a server that was stopped before really is left running, its line says so.
+
 ## Checks
 
-- App: 1,193 of 1,193 tests (7 new), lint and package without errors.
+- App: 1,194 of 1,194 tests (8 new), lint and package without errors.
 - Server: 247 of 247 behaviour checks, static checks and ShellCheck. On a fully loaded computer one of them failed first:
   its helper process lived for 30 seconds, less than the check itself took. It now lives long enough.
 - The new rule handling on a copy of a real server's config, with that server's own jq 1.6 and Xray: the config it has

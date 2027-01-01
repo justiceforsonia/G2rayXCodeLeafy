@@ -89,7 +89,7 @@ class GitHubCodespacesApiTest {
         val api = FakeGitHubApi(ArrayDeque(listOf(Response.success(GitHubCodespaceResponse("demo", "Shutdown", false)))))
         val job = launch {
             GitHubCodespaceCoordinator(api, nowMs = { 0L }, sleep = {}).ensureAvailable("demo", "token",
-                mayStart = { kotlinx.coroutines.currentCoroutineContext().cancel(); true }, onStartAnswerLost = { lost++ })
+                mayStart = { kotlinx.coroutines.currentCoroutineContext().cancel(); true }, onStartLikelyOurs = { lost++ })
         }
         job.join()
         assertEquals("Whoever is told so stops the Codespace", 0, lost)
