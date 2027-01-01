@@ -3513,6 +3513,12 @@ warp_outbound_json() {
         peers:[{publicKey, endpoint, allowedIPs:["0.0.0.0/0"], keepAlive:25}]}}' "$@"
 }
 
+# The rules that go with it, always the last ones. Anything else for the same route or exit belongs to the user.
+# Asked through WARP, public resolvers name servers on other continents, so those are asked directly.
+WARP_RULES='[{"type":"field","domain":["domain:meta.ai"],"balancerTag":"warp-or-direct"},
+    {"type":"field","vlessRoute":"1","ip":["1.1.1.1","1.0.0.1","8.8.8.8","8.8.4.4"],"port":"53,443,853","outboundTag":"direct"},
+    {"type":"field","vlessRoute":"1","balancerTag":"warp-or-direct"}]'
+
 # Runs before every engine start. WARP is an extra: whatever is wrong with it, the
 # config without it stays as it was and the engine starts.
 refresh_warp_exit() {
@@ -3523,24 +3529,21 @@ refresh_warp_exit() {
     # Not set up and never was: leave the file alone.
     [[ "$outbound" != null ]] || grep -qE '"warp(-or-direct)?"' "$CONFIG_FILE" || return 0
     tmp=$(mktemp "${CONFIG_FILE}.warp.XXXXXX.json") || return 0
-    if ! jq --argjson warp "$outbound" '
-        # Only what this function adds itself. Other rules for the same route belong to the user.
-        def ours: .balancerTag == "warp-or-direct" or .outboundTag == "warp" or
-            (.vlessRoute == "1" and .outboundTag == "direct" and .port == "53,443,853");
+    if ! jq --argjson warp "$outbound" --argjson rules "$WARP_RULES" '
+        # Without WARP, the user rules that name it must go as well, or the engine would not start.
+        (if $warp == null or (.observatory // null | . != null and .subjectSelector != ["warp"]) then null else $warp end) as $warp
+        | def ours: . as $rule | any($rules[]; . == $rule) or
+            ($warp == null and (.balancerTag == "warp-or-direct" or .outboundTag == "warp"));
         .outbounds = ((.outbounds // []) | map(select(.tag != "warp")))
         | .routing.rules = ((.routing.rules // []) | map(select(ours | not)))
         | .routing.balancers = ((.routing.balancers // []) | map(select(.tag != "warp-or-direct")))
         | if (.observatory.subjectSelector // []) == ["warp"] then del(.observatory) else . end
-        | if $warp == null or .observatory != null then . else
+        | if $warp == null then . else
             .outbounds += [$warp]
             # Whenever WARP does not answer, the server itself takes over.
             | .observatory = {subjectSelector:["warp"], probeURL:"https://www.gstatic.com/generate_204", probeInterval:"1m"}
             | .routing.balancers += [{tag:"warp-or-direct", selector:["warp"], strategy:{type:"random"}, fallbackTag:"direct"}]
-            | .routing.rules += [
-                {type:"field", domain:["domain:meta.ai"], balancerTag:"warp-or-direct"},
-                # Asked through WARP, public resolvers name servers on other continents.
-                {type:"field", vlessRoute:"1", ip:["1.1.1.1","1.0.0.1","8.8.8.8","8.8.4.4"], port:"53,443,853", outboundTag:"direct"},
-                {type:"field", vlessRoute:"1", balancerTag:"warp-or-direct"}]
+            | .routing.rules += $rules
           end
         | if .routing.balancers == [] then del(.routing.balancers) else . end
       ' "$CONFIG_FILE" > "$tmp" 2>/dev/null; then
@@ -3693,8 +3696,8 @@ warp_keep_alive() {
 
 # Whether the config already has exactly this identity.
 warp_in_config() {
-    jq -e --argjson warp "$(warp_outbound_json "$WARP_FILE")" 'any(.outbounds[]?; . == $warp) and
-        any(.routing.rules[]?; .vlessRoute == "1" and .outboundTag == "direct" and .port == "53,443,853")' "$CONFIG_FILE" >/dev/null 2>&1
+    jq -e --argjson warp "$(warp_outbound_json "$WARP_FILE")" --argjson rules "$WARP_RULES" \
+        'any(.outbounds[]?; . == $warp) and $rules - (.routing.rules // []) == []' "$CONFIG_FILE" >/dev/null 2>&1
 }
 
 # Shows on a copy whether this server's Xray takes it, while the old engine still runs undisturbed.

@@ -328,6 +328,11 @@ saved Codespace the app, three at a time:
    refused, the next update tries it again;
 5. stops it again if it was stopped before, so it does not use up free hours.
 
+Connect the VPN first. All these requests then go through it, so GitHub does not
+see every account together at the phone's own address; the screen warns if the
+VPN is off. The Codespace that carries the VPN is only checked, never changed:
+it counts as updated if it already runs the newest version.
+
 The newest version is the newest `main` among the repository in
 `mobile-release-repo.txt` and the saved accounts' own repositories, as long as
 it continues the version from which the app was built. A newer version is never

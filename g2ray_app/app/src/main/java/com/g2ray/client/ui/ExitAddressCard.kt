@@ -26,6 +26,9 @@ internal fun ExitAddressCard(connected: Boolean) {
     val manager = (LocalContext.current.applicationContext as? G2RayApplication)?.exitManager ?: return
     val status by manager.state.collectAsStateWithLifecycle()
     var question by rememberSaveable { mutableStateOf<ExitQuestion?>(null) }
+    // While the question is open, the VPN can go over to another Codespace.
+    var server by rememberSaveable { mutableStateOf<String?>(null) }
+    fun ask(about: ExitQuestion) { server = manager.activeServer(); question = about }
     val uris = LocalUriHandler.current
     // Also without a connection: a restored backup can have changed the choice.
     LaunchedEffect(connected) { if (!manager.state.value.busy) manager.refresh() }
@@ -42,7 +45,7 @@ internal fun ExitAddressCard(connected: Boolean) {
                     // Back to the server's own address must work even if Cloudflare broke the connection.
                     enabled = !status.busy && (connected || route == ExitRoute.Codespace),
                     onClick = {
-                        if (route == ExitRoute.Cloudflare && manager.needsSetup()) question = ExitQuestion.SetUpCloudflare
+                        if (route == ExitRoute.Cloudflare && manager.needsSetup()) ask(ExitQuestion.SetUpCloudflare)
                         else if (route != status.route) manager.choose(route)
                     },
                     shape = SegmentedButtonDefaults.itemShape(index, ExitRoute.entries.size)
@@ -60,10 +63,10 @@ internal fun ExitAddressCard(connected: Boolean) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = manager::checkMetaAi, enabled = connected, modifier = Modifier.weight(1f)) { Text("Check Meta AI") }
                     OutlinedButton(onClick = {
-                        if (manager.newAddressRestartsServer()) question = ExitQuestion.Restart else manager.newAddress()
+                        if (manager.newAddressRestartsServer()) ask(ExitQuestion.Restart) else manager.newAddress()
                     }, enabled = connected, modifier = Modifier.weight(1f)) { Text("New address") }
                 }
-                TextButton(onClick = { question = ExitQuestion.Find }, enabled = connected) { Text("Find an address Meta AI accepts") }
+                TextButton(onClick = { ask(ExitQuestion.Find) }, enabled = connected) { Text("Find an address Meta AI accepts") }
             }
         }
     }
@@ -92,9 +95,9 @@ internal fun ExitAddressCard(connected: Boolean) {
             confirmButton = { TextButton(onClick = {
                 question = null
                 when (asked) {
-                    ExitQuestion.SetUpCloudflare -> manager.choose(ExitRoute.Cloudflare)
-                    ExitQuestion.Restart -> manager.newAddress()
-                    ExitQuestion.Find -> manager.findForMetaAi()
+                    ExitQuestion.SetUpCloudflare -> manager.choose(ExitRoute.Cloudflare, server)
+                    ExitQuestion.Restart -> manager.newAddress(server)
+                    ExitQuestion.Find -> manager.findForMetaAi(server)
                 }
             }) { Text("Continue") } },
             dismissButton = { TextButton(onClick = { question = null }) { Text("Cancel") } }

@@ -199,13 +199,31 @@ class CodespaceUpdaterTest {
 
     @Test
     fun theCodespaceOfTheVpnIsLeftAlone() = runTest {
-        val world = World(this, running = true)
+        val older = RemoteResult(1, mapOf("before" to old, "image" to "matches", "engine" to "running", "error" to "The Codespace is at 0123456."))
+        // The helper's own words for a standby that is not needed right now.
+        val stopped = RemoteResult(null, error = "the Codespace is not running (Shutdown)")
+        for (answers in listOf(listOf(older), listOf(stopped, stopped))) {
+            val world = World(this, running = true, *answers.toTypedArray())
+            world.inUse += "space"
+            world.updater.start(listOf(world.target), recheck = true)
+            advanceUntilIdle()
+            assertEquals("it may only be looked at", answers.map { "verify" }, world.calls)
+            assertEquals(UpdateStep.Failed, world.status.step)
+            assertTrue(world.status.message.contains("In use by the VPN"))
+            assertNull(world.updater.verifiedVersion("space"))
+        }
+    }
+
+    @Test
+    fun theCodespaceOfTheVpnCountsAsUpdatedIfItWasUpdatedFromElsewhere() = runTest {
+        val world = World(this, running = true, verified)
         world.inUse += "space"
-        world.updater.start(listOf(world.target), recheck = true)
+        world.updater.start(listOf(world.target), recheck = false)
         advanceUntilIdle()
-        assertTrue(world.calls.isEmpty())
-        assertEquals(UpdateStep.Failed, world.status.step)
-        assertTrue(world.status.message.contains("In use by the VPN"))
+        assertEquals(listOf("verify"), world.calls)
+        assertEquals(UpdateStep.Done, world.status.step)
+        assertEquals(newest, world.updater.verifiedVersion("space"))
+        assertTrue(world.running)
     }
 
     @Test
@@ -327,6 +345,15 @@ class CodespaceUpdaterTest {
         assertEquals(UpdateStep.Failed, world.status.step)
         assertTrue(world.status.message.startsWith("Cancelled"))
         assertFalse(world.updater.state.value.running)
+    }
+
+    /** They are about every account at once, so GitHub must not get them from the phone's own address. */
+    @Test
+    fun noRequestOfAnUpdateGoesPastTheVpn() {
+        val wiring = java.io.File("src/main/java/com/g2ray/client/G2RayApplication.kt").readText()
+            .substringAfter("val codespaceUpdater").substringBefore("private fun codespacesInUse")
+        assertTrue("CodespaceUpdater(" in wiring && "createProjectVersionsApi()" in wiring)
+        assertFalse("SocketProtector goes past the VPN", "SocketProtector" in wiring)
     }
 
     @Test

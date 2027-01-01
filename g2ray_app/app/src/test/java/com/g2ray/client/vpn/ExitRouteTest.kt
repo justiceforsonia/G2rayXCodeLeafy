@@ -239,6 +239,10 @@ class ExitRouteTest {
         var dropOnStop = true
         var addressAnswers = true
         var codespace = "test-space-abc123"
+        var token = "token"
+        val stoppedWith = mutableListOf<String>()
+        var onCommand: () -> Unit = {}
+        var readDelay: () -> Long = { 0L }
         var remoteAnswers = ArrayDeque<RemoteResult>()
         val ready = RemoteResult(0, mapOf("warp" to "ready"))
         private fun seen() = if (preferences.getExitRoute() == ExitRoute.Cloudflare && cloudflareAnswers)
@@ -251,14 +255,15 @@ class ExitRouteTest {
 
         val manager = ExitManager(
             preferences = preferences,
-            target = { ExitTarget(codespace, "token") },
+            target = { ExitTarget(codespace, token) },
             remote = CodespaceRemote { _, _, script, _, _ ->
                 actions += Regex("--warp (\\w+) >").find(script)!!.groupValues[1] + Regex("command\\.(\\w+)").find(script)!!.groupValues[1]
+                onCommand()
                 if (actions.last().startsWith("status")) statusReply ?: RemoteResult(0, mapOf("warp" to (cloudflareState ?: if (cloudflareOnServer) "ready" else "off")))
                 else { if (actions.last().startsWith("renew")) cloudflareAddress++; remoteAnswers.removeFirstOrNull() ?: ready }
             },
-            stopServer = { _, _ -> actions += "stop"; address++; if (dropOnStop) drop(); onStop(); true },
-            readAddress = { beforeAddress(); if (connected.value && addressAnswers) seen() else null },
+            stopServer = { name, with -> stoppedWith += "$name $with"; actions += "stop"; address++; if (dropOnStop) drop(); onStop(); true },
+            readAddress = { beforeAddress(); (if (connected.value && addressAnswers) seen() else null).also { delay(readDelay()) } },
             askMetaAi = { metaAnswer ?: if ((if (cloudflareOnServer) "104.28.0.$cloudflareAddress" else seen().ip) in accepted) MetaAiAnswer.Accepted else MetaAiAnswer.Refused },
             connected = connected,
             reconnect = { actions += "reconnect"; if (running) drop(); running },
@@ -433,6 +438,59 @@ class ExitRouteTest {
         assertEquals("The VPN is not connected, so nothing was changed.", ended.manager.state.value.message)
     }
 
+    /** The VPN can go over to the standby between the question and "Continue", or right after it. */
+    @Test
+    fun onlyTheServerOfTheQuestionIsChanged() = runTest {
+        val asked = Lab(this, emptySet())
+        val server = asked.manager.activeServer()
+        asked.codespace = "other-space-xyz789"
+        asked.manager.newAddress(server)
+        advanceUntilIdle()
+        val tapped = Lab(this, emptySet())
+        tapped.manager.newAddress()
+        tapped.codespace = "other-space-xyz789"
+        advanceUntilIdle()
+        val cloudflare = Lab(this, emptySet())
+        cloudflare.manager.choose(ExitRoute.Cloudflare)
+        cloudflare.codespace = "other-space-xyz789"
+        advanceUntilIdle()
+        for (lab in listOf(asked, tapped, cloudflare)) {
+            assertEquals(emptyList<String>(), lab.actions)
+            assertEquals("Another Codespace is active now, so nothing was changed.", lab.manager.state.value.message)
+        }
+    }
+
+    @Test
+    fun aTokenThatWasReplacedMeanwhileIsNotUsed() = runTest {
+        val lab = Lab(this, emptySet())
+        lab.beforeAddress = { lab.token = "new-token" }
+        lab.manager.newAddress()
+        advanceUntilIdle()
+        assertEquals(listOf("test-space-abc123 new-token"), lab.stoppedWith)
+    }
+
+    @Test
+    fun aSetUpThatEndsAfterASwitchLeavesTheOtherConnectionAlone() = runTest {
+        val lab = Lab(this, emptySet())
+        lab.onCommand = { lab.codespace = "other-space-xyz789" }
+        lab.manager.choose(ExitRoute.Cloudflare)
+        advanceUntilIdle()
+        assertEquals(listOf("enable0a1b2c3d"), lab.actions)
+        assertEquals("the work is not lost", setOf("test-space-abc123"), lab.preferences.getCloudflareReady())
+        assertEquals(ExitRoute.Codespace, lab.preferences.getExitRoute())
+        assertTrue(lab.manager.state.value.message.startsWith("Cloudflare is set up, but another Codespace is active now."))
+    }
+
+    @Test
+    fun onlyACleanEndCountsAsSetUp() = runTest {
+        val lab = Lab(this, emptySet())
+        repeat(5) { lab.remoteAnswers += RemoteResult(1, mapOf("warp" to "ready"), error = "cut off") }
+        lab.manager.choose(ExitRoute.Cloudflare)
+        advanceUntilIdle()
+        assertTrue(lab.manager.needsSetup())
+        assertEquals("cut off", lab.manager.state.value.message)
+    }
+
     @Test
     fun aRestartThatNobodyNoticedIsNotAskedForAgain() = runTest {
         val moved = Lab(this, emptySet())
@@ -488,6 +546,30 @@ class ExitRouteTest {
         advanceUntilIdle()
         assertEquals("", lab.manager.state.value.message)
 
+        // A lost answer in between must not hide that the address is another one.
+        val moved = Lab(this, emptySet())
+        moved.manager.checkMetaAi()
+        advanceUntilIdle()
+        moved.addressAnswers = false
+        moved.manager.refresh()
+        advanceUntilIdle()
+        moved.addressAnswers = true
+        moved.address = 2
+        moved.manager.refresh()
+        advanceUntilIdle()
+        assertEquals("20.0.0.2", moved.manager.state.value.seen?.ip)
+        assertEquals("", moved.manager.state.value.message)
+
+        // The VPN ends right after the answer, while the card is still busy and looks at nothing else.
+        val ended = Lab(this, emptySet())
+        ended.manager.refresh()
+        advanceUntilIdle()
+        ended.beforeAddress = { ended.connected.value = false }
+        ended.manager.checkMetaAi()
+        advanceUntilIdle()
+        assertTrue(ended.manager.state.value.message.startsWith("The VPN stopped"))
+        assertNull(ended.manager.state.value.seen)
+
         val stopped = Lab(this, emptySet())
         stopped.manager.refresh()
         advanceUntilIdle()
@@ -498,6 +580,19 @@ class ExitRouteTest {
         stopped.manager.refresh()
         advanceUntilIdle()
         assertTrue("The reason must stay readable", stopped.manager.state.value.message.startsWith("The VPN stopped"))
+    }
+
+    @Test
+    fun aSlowAnswerDoesNotReplaceANewerOne() = runTest {
+        val lab = Lab(this, emptySet())
+        var reads = 0
+        lab.readDelay = { if (++reads == 1) 5_000L else 0L }
+        lab.manager.refresh()
+        runCurrent()
+        lab.address = 2
+        lab.manager.refresh()
+        advanceUntilIdle()
+        assertEquals("20.0.0.2", lab.manager.state.value.seen?.ip)
     }
 
     @Test

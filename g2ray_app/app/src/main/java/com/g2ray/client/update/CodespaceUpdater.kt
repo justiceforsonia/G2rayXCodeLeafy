@@ -127,7 +127,7 @@ internal class CodespaceUpdater(
         }
         var startedHere = false
         try {
-            requireFree(target)
+            if (busy(target)) return checkInUse(target, version)
             working("Checking")
             bringUp(target, { working("Starting the Codespace") }) { startedHere = true }
             // The start can take minutes, in which the user may have connected through it.
@@ -173,10 +173,23 @@ internal class CodespaceUpdater(
         }
     }
 
+    /** Nothing is changed under a running VPN, but the Codespace may have been updated from elsewhere. */
+    private suspend fun checkInUse(target: UpdateTarget, version: ProjectVersion) {
+        report(target, UpdateStep.Working, "In use by the VPN. Only checking it")
+        // The helper never starts a Codespace, so a stopped standby stays as it is.
+        val seen = askRepeatedly(target, header(version, "verify") + script(), attempts = 2, timeoutSeconds = 120) { }
+        if (!isRunning(seen)) throw Refused(IN_USE)
+        remember(target.codespace, version.commit)
+        report(target, UpdateStep.Done, "Runs the newest version (${version.short}). In use by the VPN, so it was only checked.")
+    }
+
+    private fun isRunning(seen: RemoteResult) =
+        seen.exitCode == 0 && seen.values["image"] == "matches" && seen.values["engine"] == "running"
+
     private fun busy(target: UpdateTarget) = inUse().any { it.equals(target.codespace, ignoreCase = true) }
 
     private fun requireFree(target: UpdateTarget) {
-        if (busy(target)) throw Refused("In use by the VPN. Disconnect, then update it.")
+        if (busy(target)) throw Refused(IN_USE)
     }
 
     private suspend fun stopReliably(target: UpdateTarget): Boolean = withTimeoutOrNull(45_000L) {
@@ -292,7 +305,7 @@ internal class CodespaceUpdater(
         var last = RemoteResult(null)
         for (attempt in 1..VERIFY_ATTEMPTS) {
             last = askRepeatedly(target, text, attempts = 2, timeoutSeconds = 120) { }
-            if (last.exitCode == 0 && last.values["image"] == "matches" && last.values["engine"] == "running") return
+            if (isRunning(last)) return
             // A wrong version or a refused token does not become right by waiting.
             if (last.values["error"] != null || last.httpCode in 400..499) break
             if (attempt < VERIFY_ATTEMPTS) sleep(15_000L)
@@ -344,6 +357,7 @@ internal class CodespaceUpdater(
 
     private companion object {
         const val PREF_VERIFIED = "codespace_versions_json"
+        const val IN_USE = "In use by the VPN. Connect through another Codespace, then update this one."
         const val NOT_RESTARTED = "The new files are installed, but GitHub did not restart the Codespace."
         const val STOP_ATTEMPTS = 3
         const val SCRIPT_RESTART = 10

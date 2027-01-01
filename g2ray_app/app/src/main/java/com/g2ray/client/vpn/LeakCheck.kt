@@ -118,17 +118,17 @@ internal object LeakCheck {
             site.country in home -> "CHECK  Websites see ${short(site.ip)} in ${site.country}, the country of this phone. " +
                 "If your server is elsewhere, this is a leak."
             site.country == null -> "CHECK  Websites see ${short(site.ip)}, but its country is unknown. Try again."
-            else -> "OK  Websites see ${short(site.ip)} in ${site.country}, not this phone."
+            else -> "OK  Websites see ${short(site.ip)} in ${site.country}, another country than this phone's."
         })
         add(when {
             found.ipv6 == null && site == null -> "NOT TESTED  IPv6: no answer."
             found.ipv6 == null && found.ipv6Replied -> "CHECK  IPv6: there was an answer, but without an address. Try again."
             found.ipv6 == null && !found.vpnTakesIpv6 -> "NOT TESTED  IPv6: no answer, but Android would let it past the VPN."
-            found.ipv6 == null -> "OK  IPv6: Android lets none of it past the VPN, so no IPv6 address is visible."
+            found.ipv6 == null -> "OK  IPv6: no answer, and Android lets none of it past the VPN, so this phone's own IPv6 address stays hidden."
             own(found.ipv6.ip) -> "LEAK  Websites see this phone's own IPv6 address."
             found.ipv6.country in home -> "CHECK  IPv6 shows ${short(found.ipv6.ip)} in ${found.ipv6.country}, the country of this phone."
             found.ipv6.country == null -> "CHECK  IPv6 shows ${short(found.ipv6.ip)}, but its country is unknown. Try again."
-            else -> "OK  IPv6 shows ${short(found.ipv6.ip)}, not this phone."
+            else -> "OK  IPv6 shows ${short(found.ipv6.ip)} in ${found.ipv6.country}, another country than this phone's."
         })
         add(when (found.callAddress) {
             null -> "NOT TESTED  Calls (WebRTC): no answer. Try again."

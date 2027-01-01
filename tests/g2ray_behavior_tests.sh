@@ -589,18 +589,41 @@ test_warp_exit_leaves_the_users_own_rules_alone() (
     jq '.routing.rules = [
         {type:"field", vlessRoute:"1", domain:["domain:blocked.example"], outboundTag:"block"},
         {type:"field", vlessRoute:"1", domain:["domain:own.example"], outboundTag:"direct"},
+        {type:"field", vlessRoute:"1", port:"53,443,853", domain:["domain:personal.example"], outboundTag:"direct"},
         {type:"field", vlessRoute:"2", outboundTag:"direct"}]' "$CONFIG_FILE" > "$CONFIG_FILE.new"
     mv "$CONFIG_FILE.new" "$CONFIG_FILE"
     cp "$CONFIG_FILE" "$TMP_ROOT/own.json"
     write_test_warp_identity
     refresh_warp_exit
     refresh_warp_exit
-    jq -e --slurpfile own "$TMP_ROOT/own.json" '.routing.rules[0:3] == $own[0].routing.rules and (.routing.rules | length) == 6' \
+    jq -e --slurpfile own "$TMP_ROOT/own.json" '.routing.rules[0:4] == $own[0].routing.rules and (.routing.rules | length) == 7' \
         "$CONFIG_FILE" >/dev/null || fail 'a rule of the user was removed or moved'
     rm -f "$WARP_FILE"
     refresh_warp_exit
     jq -e --slurpfile own "$TMP_ROOT/own.json" '.routing.rules == $own[0].routing.rules' "$CONFIG_FILE" >/dev/null ||
         fail 'without WARP the rules are not the old ones'
+
+    # The user's own rules for this exit stay while it is there. Without it, the engine would not start with them.
+    write_test_warp_identity
+    jq '.routing.rules = [{type:"field", domain:["domain:one.example"], balancerTag:"warp-or-direct"}] + .routing.rules +
+        [{type:"field", domain:["domain:two.example"], outboundTag:"warp"}]' "$CONFIG_FILE" > "$CONFIG_FILE.new"
+    mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+    refresh_warp_exit
+    refresh_warp_exit
+    warp_in_config || fail 'the exit is not complete'
+    jq -e '[.routing.rules[] | .domain[0]?] | map(select(. != null)) == ["domain:one.example", "domain:blocked.example",
+        "domain:own.example", "domain:personal.example", "domain:two.example", "domain:meta.ai"]' "$CONFIG_FILE" >/dev/null ||
+        fail 'a rule of the user for the WARP exit was removed or moved'
+    cp "$CONFIG_FILE" "$TMP_ROOT/with.json"
+    jq '.observatory = {subjectSelector:["own"]}' "$CONFIG_FILE" > "$CONFIG_FILE.new" && mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+    refresh_warp_exit
+    jq -e '.observatory.subjectSelector == ["own"] and ([.. | strings | select(test("^warp"))] == [])' "$CONFIG_FILE" >/dev/null ||
+        fail 'another observatory left half an exit behind'
+    cp "$TMP_ROOT/with.json" "$CONFIG_FILE"
+    rm -f "$WARP_FILE"
+    refresh_warp_exit
+    jq -e --slurpfile own "$TMP_ROOT/own.json" '.routing.rules == $own[0].routing.rules and ([.. | strings | select(test("^warp"))] == [])' \
+        "$CONFIG_FILE" >/dev/null || fail 'without WARP something still names it'
     pass 'the WARP exit leaves other rules alone'
 )
 
@@ -1646,7 +1669,8 @@ SH
         [[ "$(cat "$BG_TASKS_TOKEN_FILE")" != "$token" ]] || fail "replacement reused the dead generation token"
         grep -Fq 'action=restart' "$LOG_FILE" || fail "watchdog restart was not observable"
 
-        command sleep 30 &
+        # Longer than the loop below can take on a busy computer.
+        command sleep 600 &
         foreign_pid=$!
         _atomic_write "$BG_TASKS_PID" "$foreign_pid"
         _atomic_write "$BG_TASKS_HEARTBEAT_FILE" "$foreign_pid $(cat "$BG_TASKS_TOKEN_FILE") $(date +%s)"
@@ -1658,6 +1682,7 @@ SH
         [[ "$p" != "$foreign_pid" ]] && bg_tasks_running "$p" && background_watchdog_running \
             || fail "watchdog did not replace an unowned stale PID record"
         kill -0 "$foreign_pid" || fail "watchdog signalled a foreign process"
+        kill "$foreign_pid"
         token=$(cat "$BG_TASKS_TOKEN_FILE")
         stop_background_tasks || fail "explicit supervisor shutdown failed"
         start_background_tasks "$token" || fail "obsolete queued restart failed to exit cleanly"

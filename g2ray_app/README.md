@@ -191,7 +191,9 @@ connections between profiles; use the file there.
 The card "Exit address" on the first screen shows the address websites see.
 
 - **Codespace** is the server's own address. It changes only with a restart of the server.
-- **Cloudflare** sends everything on from the server through Cloudflare WARP. The first
+- **Cloudflare** sends websites on from the server through Cloudflare WARP. Only lookups at
+  public DNS servers leave the server directly, and if Cloudflare is silent, the server uses
+  its own address until it is back. Neither ever uses the phone's. The first
   choice sets it up on the server (about a minute) and needs a saved GitHub token. From
   then on Meta AI always uses it, in both settings. Changing it does not need a disconnect
   and works with Always-on VPN and blocking.
@@ -204,7 +206,8 @@ The card "Exit address" on the first screen shows the address websites see.
 - **New address** restarts the server (about two minutes without Internet) or, with
   Cloudflare, asks for another Cloudflare address (about a minute). It asks first whenever
   the server has to restart, also if Cloudflare is chosen but this account's server does not
-  have it yet. If the active Codespace changes or the VPN ends before that, nothing happens.
+  have it yet. If the active Codespace changes or the VPN ends before that, also while the
+  question is on the screen, nothing happens.
 - **Find an address Meta AI accepts** repeats check and new address, at most three times,
   because restarts count as activity on the GitHub account. It asks the server first: with
   Cloudflare set up, by any device, it takes a new Cloudflare address and restarts nothing.

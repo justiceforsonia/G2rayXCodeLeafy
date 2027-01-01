@@ -58,8 +58,12 @@ internal data class ExitStatus(
     val route: ExitRoute,
     val seen: SeenAddress? = null,
     val busy: Boolean = false,
-    val message: String = ""
-)
+    val message: String = "",
+    /** The last address that was known. It outlives a lost answer, so that a new address is recognised after it. */
+    val lastIp: String? = null
+) {
+    fun sees(now: SeenAddress?) = copy(seen = now, lastIp = now?.ip ?: lastIp)
+}
 
 internal enum class MetaAiAnswer { Accepted, Refused, Unclear, NoVpn }
 
@@ -81,12 +85,16 @@ internal class ExitManager(
     private val _state = MutableStateFlow(ExitStatus(savedRoute()))
     val state: StateFlow<ExitStatus> = _state.asStateFlow()
     private var job: Job? = null
+    private var looks = 0
 
     private class Refused(message: String) : Exception(message)
 
     private fun savedRoute() = runCatching { preferences.getExitRoute() }.getOrDefault(ExitRoute.Codespace)
 
     private fun say(message: String) = _state.update { it.copy(message = message) }
+
+    /** Whom a question on the screen is about. Until it is answered, another Codespace can have become active. */
+    fun activeServer(): String? = target()?.codespace
 
     fun needsSetup(): Boolean = target()?.codespace?.lowercase()?.let { it !in preferences.getCloudflareReady() } ?: true
 
@@ -97,6 +105,7 @@ internal class ExitManager(
     private fun run(work: suspend () -> Unit) {
         // A cancelled one still has to end.
         if (job?.isCompleted == false) return
+        looks++
         _state.update { it.copy(busy = true, message = "") }
         job = scope.launch {
             try {
@@ -118,23 +127,34 @@ internal class ExitManager(
     fun cancel() { job?.cancel() }
 
     /** Only looks, so the last result stays on the screen while it is still about the same address. */
+    @Synchronized
     fun refresh() {
+        val look = ++looks
         scope.launch {
             val seen = readAddress()
             // One lost answer says nothing, but without a VPN there is no address that Meta could have judged.
             val ended = seen == null && !connected.first()
-            _state.update { if (it.busy) it else it.copy(seen = seen, route = savedRoute(),
-                message = if (seen != null && it.seen != null && seen.ip != it.seen.ip || ended && it.message in VERDICTS) ""
-                else it.message) }
+            synchronized(this@ExitManager) {
+                // A slow answer must not replace a newer one.
+                if (look != looks) return@launch
+                _state.update {
+                    val moved = seen != null && it.lastIp != null && seen.ip != it.lastIp
+                    if (it.busy) it else it.sees(seen).copy(route = savedRoute(),
+                        message = if (moved || ended && it.message in VERDICTS) "" else it.message)
+                }
+            }
         }
     }
 
-    fun choose(route: ExitRoute) = run {
+    fun choose(route: ExitRoute, server: String? = activeServer()) = run {
         if (route == ExitRoute.Cloudflare && needsSetup()) {
+            val approved = requireTarget(server)
             say("Setting up Cloudflare on the server. This takes about a minute")
-            val server = requireTarget()
-            command(server, "enable")
-            preferences.addCloudflareReady(server.codespace)
+            command(approved, "enable")
+            preferences.addCloudflareReady(approved.codespace)
+            // The one that is active now may not have Cloudflare, and nobody asked for its connection to be cut.
+            if (activeServer() != server) throw Refused("Cloudflare is set up, but another Codespace is active now. " +
+                "Choose Cloudflare again to use it there as well.")
         }
         preferences.setExitRoute(route)
         _state.update { it.copy(route = route) }
@@ -153,28 +173,32 @@ internal class ExitManager(
 
     fun checkMetaAi() = run {
         say("Opening meta.ai")
-        val answer = askMetaAi()
-        val seen = readAddress()
-        _state.update { it.copy(seen = seen ?: it.seen) }
-        say(describe(answer))
+        sayVerdict(askMetaAi())
     }
 
-    fun newAddress() = run { changeAddress() }
+    /** An answer counts only as long as the VPN is on: without it, this address is no longer in use. */
+    private suspend fun sayVerdict(answer: MetaAiAnswer) {
+        val seen = readAddress()
+        val on = connected.first()
+        _state.update { it.sees(seen ?: it.seen.takeIf { on }) }
+        say(describe(if (on) answer else MetaAiAnswer.NoVpn))
+    }
+
+    fun newAddress(server: String? = activeServer()) = run { changeAddress(server) }
 
     /** Restarts are slow and count as activity on the GitHub account, so there are only a few of them. */
-    fun findForMetaAi() = run {
+    fun findForMetaAi(server: String? = activeServer()) = run {
         var cloudflare = false
-        val server = target()
         for (attempt in 0..MAX_CHANGES) {
             say("Opening meta.ai")
             val answer = askMetaAi()
-            if (answer != MetaAiAnswer.Refused) return@run say(describe(answer))
+            if (answer != MetaAiAnswer.Refused) return@run sayVerdict(answer)
             if (attempt == MAX_CHANGES) break
             if (attempt == 0) {
                 say("Meta AI refuses this address. Asking the server")
-                cloudflare = opensMetaAiThroughCloudflare(server ?: requireTarget())
+                cloudflare = opensMetaAiThroughCloudflare(requireTarget(server))
             }
-            changeAddress(server ?: requireTarget(),
+            changeAddress(server,
                 "Meta AI refuses this address. New address ${attempt + 1} of $MAX_CHANGES: ", cloudflare)
         }
         say("Meta AI refused $MAX_CHANGES new addresses as well. " +
@@ -202,13 +226,14 @@ internal class ExitManager(
     }
 
     private suspend fun changeAddress(
-        server: ExitTarget = requireTarget(),
+        approved: String?,
         prefix: String = "",
         cloudflare: Boolean = !newAddressRestartsServer()
     ) {
+        requireTarget(approved)
         val before = readAddress()
         // All this took time. Nobody agreed to a change of another server, and without a VPN nobody starts this one again.
-        if (target()?.codespace != server.codespace) throw Refused("Another Codespace is active now, so nothing was changed.")
+        val server = requireTarget(approved)
         if (!connected.first()) throw Refused("The VPN is not connected, so nothing was changed.")
         if (cloudflare) {
             say("${prefix}asking Cloudflare".replaceFirstChar(Char::uppercase))
@@ -220,7 +245,7 @@ internal class ExitManager(
             if (withTimeoutOrNull(STOP_LIMIT_MS) { connected.first { !it } } == null) {
                 // Nobody knows what became of the restart, so the search must not ask for the next one.
                 val now = readAddress()
-                _state.update { it.copy(seen = now ?: it.seen) }
+                _state.update { it.sees(now ?: it.seen) }
                 throw Refused(if (now != null && before != null && now.ip != before.ip) "New address: ${describe(now)}."
                     else "GitHub accepted the restart, but the server still runs. Look again in a few minutes.")
             }
@@ -241,12 +266,16 @@ internal class ExitManager(
             if (seen != null) break
             pause(2_000L)
         }
-        _state.update { it.copy(seen = seen) }
+        _state.update { it.sees(seen) }
         return seen
     }
 
-    private fun requireTarget() =
-        target() ?: throw Refused("This needs a GitHub token for the active Codespace. Add it in Settings.")
+    /** Also takes the newest token, if the saved one was changed meanwhile. */
+    private fun requireTarget(approved: String?): ExitTarget {
+        val now = target() ?: throw Refused("This needs a GitHub token for the active Codespace. Add it in Settings.")
+        if (now.codespace != approved) throw Refused("Another Codespace is active now, so nothing was changed.")
+        return now
+    }
 
     private suspend fun command(server: ExitTarget, action: String) {
         val script = serverScript(action, newId())
@@ -256,7 +285,8 @@ internal class ExitManager(
         for (attempt in 1..5) {
             val result = remote.run(server.token, server.codespace, script, COMMAND_LIMIT_SECONDS) {}
             result.values["error"]?.let { throw Refused("$it.") }
-            if (result.values["warp"] == "ready") return
+            // Anything but a clean end is asked again.
+            if (result.values["warp"] == "ready" && result.exitCode == 0) return
             if (result.values["restarting"] == "yes") {
                 error = UNCONFIRMED
                 pause(RESTART_MS)

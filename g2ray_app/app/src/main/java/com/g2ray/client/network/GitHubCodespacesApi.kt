@@ -126,12 +126,8 @@ object GitHubNetwork {
         WorkerNetwork.createHttpClient(loggingEnabled, protectSocket, dnsLookup), API_BASE_URL
     ).create(GitHubCodespaceStopApiService::class.java)
 
-    internal fun createProjectVersionsApi(
-        protectSocket: (Socket) -> Boolean,
-        dnsLookup: (String) -> List<InetAddress>
-    ): ProjectVersionsApi = createRetrofit(
-        WorkerNetwork.createHttpClient(false, protectSocket, dnsLookup), API_BASE_URL
-    ).create(ProjectVersionsApi::class.java)
+    internal fun createProjectVersionsApi(): ProjectVersionsApi =
+        createRetrofit(WorkerNetwork.createHttpClient(false), API_BASE_URL).create(ProjectVersionsApi::class.java)
 
     private fun createRetrofit(httpClient: OkHttpClient, baseUrl: String): Retrofit {
         val client = httpClient.newBuilder()

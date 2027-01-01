@@ -11,6 +11,7 @@ import com.g2ray.client.model.ApiKeyKind
 import com.g2ray.client.model.TunnelState
 import com.g2ray.client.model.VpnStateRepository
 import com.g2ray.client.network.GitHubCodespaceCoordinator
+import com.g2ray.client.network.GitHubCodespaceStopApiService
 import com.g2ray.client.network.GitHubNetwork
 import com.g2ray.client.network.RouteMeasurementContext
 import com.g2ray.client.update.CodespaceRemoteProcess
@@ -59,8 +60,8 @@ class G2RayApplication : Application() {
         GitHubNetwork.createStopApiService(false, SocketProtector::protectControlPlane, SocketProtector::lookupControlPlane)
     }
 
-    private suspend fun stopCodespace(name: String, token: String): Boolean =
-        stopper.stopCodespace(name, "Bearer ${token.trim()}").let { it.errorBody()?.close(); it.isSuccessful }
+    private suspend fun stopCodespace(api: GitHubCodespaceStopApiService, name: String, token: String): Boolean =
+        api.stopCodespace(name, "Bearer ${token.trim()}").let { it.errorBody()?.close(); it.isSuccessful }
 
     private fun codespaceRemote() =
         CodespaceRemoteProcess(File(applicationInfo.nativeLibraryDir, "libg2ray_remote.so"), cacheDir)
@@ -77,7 +78,7 @@ class G2RayApplication : Application() {
                 if (name != null && token != null) ExitTarget(name, token) else null
             },
             remote = codespaceRemote(),
-            stopServer = ::stopCodespace,
+            stopServer = { name, token -> stopCodespace(stopper, name, token) },
             readAddress = { ExitManager.readAddress(this) },
             askMetaAi = {
                 MetaAiCheck.askTwice { limit -> MetaAiCheck.run(this, VpnStateRepository.state.map { it.tunnelState }, limit) }
@@ -95,16 +96,17 @@ class G2RayApplication : Application() {
     }
 
     // It lives here, because an update goes on when the screen that started it is closed.
+    // Unlike a request that brings a dead tunnel back, its requests do not go past the VPN: they are about every
+    // account, and GitHub must not see all of them together at the phone's own address.
     internal val codespaceUpdater by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        val versions = GitHubNetwork.createProjectVersionsApi(
-            SocketProtector::protectControlPlane, SocketProtector::lookupControlPlane)
+        val versions = GitHubNetwork.createProjectVersionsApi()
+        val stopper = GitHubNetwork.createStopApiService(false)
         CodespaceUpdater(
             api = versions,
             newestVersion = NewestVersion(versions, BuildConfig.PROJECT_RELEASE_REPOSITORY, BuildConfig.PROJECT_SOURCE_REVISION),
-            coordinator = GitHubCodespaceCoordinator(GitHubNetwork.createApiService(false,
-                SocketProtector::protectControlPlane, SocketProtector::lookupControlPlane)),
+            coordinator = GitHubCodespaceCoordinator(GitHubNetwork.createApiService(false)),
             remote = codespaceRemote(),
-            stop = ::stopCodespace,
+            stop = { name, token -> stopCodespace(stopper, name, token) },
             script = { assets.open("codespace-update.sh").bufferedReader().use { it.readText() } },
             inUse = ::codespacesInUse,
             store = secureStore,
